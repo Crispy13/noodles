@@ -1,0 +1,511 @@
+//! Synchronized multi-BAM parallel window streaming (Tumor/Normal & cohort `mpileup`).
+
+use std::io;
+
+use bstr::BString;
+use noodles_bam::RecordRef;
+use noodles_core::{Position, Region, region::Interval};
+use noodles_csi::{BinningIndex, binning_index::index::reference_sequence::bin::Chunk};
+use rayon::prelude::*;
+
+use crate::{
+    block_stream::BlockStream,
+    ordered::run_ordered_bounded,
+    planner::{
+        collect_bin_compressed_points, index_shift, merge_bgzf_chunks, pos_or_err,
+        push_capped_range, resolve_closed_region, sum_chunk_comp_bytes,
+    },
+    progress::CancelToken,
+    reader::ParallelReader,
+};
+
+/// Per-BAM slice of chunks and resolved reference sequence ID for one [`MultiWindowTask`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PerBamWindow {
+    /// Reference sequence ID in that BAM's header (`None` if contig is absent in that BAM).
+    pub reference_sequence_id: Option<usize>,
+    /// Merged BGZF chunks covering `fetch_interval` in that BAM.
+    pub bgzf_chunks: Vec<Chunk>,
+}
+
+/// Synchronized genomic window shared across all BAMs in a [`MultiBamReader`],
+/// load-balanced by joint compressed byte cost (`sum_i bytes_i`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MultiWindowTask {
+    /// Deterministic genomic order ordinal (`0..N`).
+    pub window_index: usize,
+    /// Reference sequence name (e.g. `"chr20"`).
+    pub reference_name: BString,
+    /// Strictly disjoint 1-based inclusive emission interval.
+    pub emit_interval: Interval,
+    /// Fetch interval (expanded by `±halo_bp`, clamped to `[1, contig_len]`).
+    pub fetch_interval: Interval,
+    /// Per-BAM chunk lists indexed identically to `readers[bam_idx]`.
+    pub per_bam: Vec<PerBamWindow>,
+    /// Total estimated compressed bytes summed across all BAMs for this window.
+    pub estimated_comp_bytes: u64,
+}
+
+/// Synchronized per-worker BAM stream handles for a single [`MultiWindowTask`].
+pub struct MultiWindowStreams<'a> {
+    streams: &'a mut [BlockStream],
+    task: &'a MultiWindowTask,
+}
+
+impl MultiWindowStreams<'_> {
+    /// Number of BAM readers attached to this multi-BAM stream.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.streams.len()
+    }
+
+    /// Returns `true` if there are no BAM readers.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.streams.is_empty()
+    }
+
+    /// Streams every matching [`RecordRef`] from BAM `bam_idx` intersecting `task.fetch_interval`.
+    pub fn for_each_record<F>(&mut self, bam_idx: usize, mut f: F) -> io::Result<()>
+    where
+        F: FnMut(RecordRef<'_>) -> io::Result<()>,
+    {
+        self.for_each_raw_record(bam_idx, |_, rec| f(rec))
+    }
+
+    /// Streams every matching record from BAM `bam_idx` passing both the raw binary bytes
+    /// (for 1-copy [`RawRecord`](crate::RawRecord)) and zero-copy [`RecordRef`].
+    pub fn for_each_raw_record<F>(&mut self, bam_idx: usize, f: F) -> io::Result<()>
+    where
+        F: FnMut(&[u8], RecordRef<'_>) -> io::Result<()>,
+    {
+        let Some(per_bam) = self.task.per_bam.get(bam_idx) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("BAM index {bam_idx} out of range"),
+            ));
+        };
+        let Some(ref_id) = per_bam.reference_sequence_id else {
+            return Ok(());
+        };
+        if per_bam.bgzf_chunks.is_empty() {
+            return Ok(());
+        }
+        let stream = self.streams.get_mut(bam_idx).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("BAM stream {bam_idx} out of range"),
+            )
+        })?;
+
+        let fetch_start = self.task.fetch_interval.start().unwrap_or(Position::MIN);
+        let fetch_end = self.task.fetch_interval.end().unwrap_or(Position::MAX);
+
+        crate::reader::stream_interval_records(
+            stream,
+            ref_id,
+            fetch_start,
+            fetch_end,
+            &per_bam.bgzf_chunks,
+            f,
+        )
+    }
+}
+
+/// Synchronized multi-BAM parallel window reader (e.g., paired Tumor/Normal or multi-sample cohort).
+///
+/// Partitions genomic windows by **joint compressed byte cost** summed across all BAMs so deep
+/// tumor regions and shallow normal regions still balance evenly across Rayon workers.
+///
+/// # Examples
+///
+/// ```no_run
+/// use noodles_bam_par::{MultiBamReader, ParallelReader, RecordFilter};
+/// use noodles_core::Region;
+///
+/// let region: Region = "chr20:1-1000000".parse()?;
+/// let filter = RecordFilter::mapped_primary();
+/// let tumor = ParallelReader::builder("tumor.bam").filter(filter).build()?;
+/// let normal = ParallelReader::builder("normal.bam").filter(filter).build()?;
+/// let multi = MultiBamReader::new(vec![tumor, normal])?;
+///
+/// let counts = multi.par_windows_with(
+///     Some(std::slice::from_ref(&region)),
+///     || (),
+///     |_, _task, streams| {
+///         let (mut t_n, mut n_n) = (0u64, 0u64);
+///         streams.for_each_record(0, |_| {
+///             t_n += 1;
+///             Ok(())
+///         })?;
+///         streams.for_each_record(1, |_| {
+///             n_n += 1;
+///             Ok(())
+///         })?;
+///         Ok((t_n, n_n))
+///     },
+/// )?;
+/// # let _ = counts;
+/// # Ok::<_, Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Debug)]
+pub struct MultiBamReader {
+    readers: Vec<ParallelReader>,
+}
+
+impl MultiBamReader {
+    /// Builds a synchronized reader from an ordered list of indexed [`ParallelReader`]s
+    /// (e.g., `[tumor, normal]`).
+    pub fn new(readers: Vec<ParallelReader>) -> io::Result<Self> {
+        if readers.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "MultiBamReader requires at least one ParallelReader",
+            ));
+        }
+        for (i, r) in readers.iter().enumerate() {
+            if r.index_arc().is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "reader {i} is missing an index (.bai/.csi required for MultiBamReader)"
+                    ),
+                ));
+            }
+        }
+        Ok(Self { readers })
+    }
+
+    /// Returns the slice of underlying [`ParallelReader`]s.
+    pub fn readers(&self) -> &[ParallelReader] {
+        &self.readers
+    }
+
+    /// Plans joint byte-weighted windows in deterministic genomic order (`0..N`).
+    pub fn plan_windows_in_order(
+        &self,
+        regions: Option<&[Region]>,
+    ) -> io::Result<Vec<MultiWindowTask>> {
+        let primary = &self.readers[0];
+        let cfg = primary.plan_config();
+        let target_bytes = cfg.target_chunk_bytes.max(1);
+
+        let mut resolved: Vec<(usize, BString, Position, Position, usize)> = match regions {
+            Some(regs) => {
+                let mut v = Vec::with_capacity(regs.len());
+                for reg in regs {
+                    let (ref_id, start, end) = resolve_closed_region(primary.header(), reg)?;
+                    let (name, rs_map) = primary
+                        .header()
+                        .reference_sequences()
+                        .get_index(ref_id)
+                        .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "missing contig")
+                    })?;
+                    v.push((ref_id, name.clone(), start, end, rs_map.length().get()));
+                }
+                v
+            }
+            None => {
+                let mut v = Vec::with_capacity(primary.header().reference_sequences().len());
+                for (ref_id, (name, rs_map)) in
+                    primary.header().reference_sequences().iter().enumerate()
+                {
+                    let len = rs_map.length().get();
+                    v.push((ref_id, name.clone(), Position::MIN, pos_or_err(len)?, len));
+                }
+                v
+            }
+        };
+
+        if resolved.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        resolved.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
+        });
+        let mut merged_spans: Vec<(usize, BString, Position, Position, usize)> =
+            Vec::with_capacity(resolved.len());
+        for (ref_id, name, start, end, contig_len) in resolved {
+            if let Some(last) = merged_spans.last_mut()
+                && last.0 == ref_id
+                && start.get() <= last.3.get().saturating_add(1)
+            {
+                if end > last.3 {
+                    last.3 = end;
+                }
+                continue;
+            }
+            merged_spans.push((ref_id, name, start, end, contig_len));
+        }
+
+        let common_shift = self
+            .readers
+            .iter()
+            .filter_map(|r| r.index_arc().map(|idx| index_shift(idx)))
+            .max()
+            .unwrap_or(14);
+        let common_window = 1usize << common_shift;
+
+        let mut windows = Vec::new();
+        for (_primary_tid, contig_name, span_start, span_end, contig_len) in merged_spans {
+            let per_bam_tids: Vec<Option<usize>> = self
+                .readers
+                .iter()
+                .map(|r| {
+                    r.header()
+                        .reference_sequences()
+                        .get_index_of(contig_name.as_slice())
+                })
+                .collect();
+
+            // Gather normalized `(common_bin_idx, bam_i, coffset)` entries across all BAMs.
+            let mut events: Vec<(usize, usize, u64)> = Vec::new();
+            for (bam_i, (reader, &tid_opt)) in
+                self.readers.iter().zip(per_bam_tids.iter()).enumerate()
+            {
+                let Some(tid) = tid_opt else { continue };
+                let Some(idx) = reader.index_arc() else {
+                    continue;
+                };
+                let (shift, pts) =
+                    collect_bin_compressed_points(idx, tid, span_start.get(), span_end.get());
+                let shift_diff = common_shift.saturating_sub(shift);
+                for (bin_idx, coff) in pts {
+                    let norm_bin = bin_idx >> shift_diff;
+                    events.push((norm_bin, bam_i, coff));
+                }
+            }
+            events.sort_unstable();
+            events.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+
+            let emit_ranges = split_multi_by_joint_bytes(
+                &events,
+                self.readers.len(),
+                span_start,
+                span_end,
+                common_window,
+                target_bytes,
+                cfg.max_window_bp,
+            )?;
+
+            for (emit_start, emit_end) in emit_ranges {
+                let fetch_start_bp = emit_start.get().saturating_sub(cfg.halo_bp).max(1);
+                let fetch_end_bp = emit_end.get().saturating_add(cfg.halo_bp).min(contig_len);
+                let fetch_interval =
+                    Interval::from(pos_or_err(fetch_start_bp)?..=pos_or_err(fetch_end_bp)?);
+                let emit_interval = Interval::from(emit_start..=emit_end);
+
+                let mut per_bam = Vec::with_capacity(self.readers.len());
+                let mut total_bytes = 0u64;
+                let mut any_chunks = false;
+
+                for (reader, &tid_opt) in self.readers.iter().zip(per_bam_tids.iter()) {
+                    if let (Some(tid), Some(idx)) = (tid_opt, reader.index_arc()) {
+                        let raw = idx.query(tid, fetch_interval)?;
+                        let bgzf_chunks = merge_bgzf_chunks(raw, 0);
+                        if !bgzf_chunks.is_empty() {
+                            any_chunks = true;
+                            total_bytes += sum_chunk_comp_bytes(&bgzf_chunks);
+                        }
+                        per_bam.push(PerBamWindow {
+                            reference_sequence_id: Some(tid),
+                            bgzf_chunks,
+                        });
+                    } else {
+                        per_bam.push(PerBamWindow {
+                            reference_sequence_id: None,
+                            bgzf_chunks: Vec::new(),
+                        });
+                    }
+                }
+
+                if !any_chunks {
+                    continue;
+                }
+
+                windows.push(MultiWindowTask {
+                    window_index: windows.len(),
+                    reference_name: contig_name.clone(),
+                    emit_interval,
+                    fetch_interval,
+                    per_bam,
+                    estimated_comp_bytes: total_bytes.max(1),
+                });
+            }
+        }
+
+        Ok(windows)
+    }
+
+    /// Streams synchronized windows across Rayon workers reusing caller state `S` and all per-BAM
+    /// [`BlockStream`]s per thread, returning results sorted in deterministic genomic order.
+    pub fn par_windows_with<S, T, Init, F>(
+        &self,
+        regions: Option<&[Region]>,
+        init: Init,
+        f: F,
+    ) -> io::Result<Vec<T>>
+    where
+        S: Send,
+        T: Send,
+        Init: Fn() -> S + Sync,
+        F: Fn(&mut S, &MultiWindowTask, &mut MultiWindowStreams<'_>) -> io::Result<T> + Sync,
+    {
+        for r in &self.readers {
+            r.source_ref().advise_sequential();
+        }
+        let mut windows = self.plan_windows_in_order(regions)?;
+        windows.sort_by(|a, b| {
+            b.estimated_comp_bytes
+                .cmp(&a.estimated_comp_bytes)
+                .then_with(|| a.window_index.cmp(&b.window_index))
+        });
+
+        let batch_cancel = CancelToken::new();
+        let make_worker = || -> io::Result<(S, Vec<BlockStream>)> {
+            let mut streams = Vec::with_capacity(self.readers.len());
+            for r in &self.readers {
+                streams.push(r.make_worker_stream(Some(&batch_cancel))?);
+            }
+            Ok((init(), streams))
+        };
+
+        let run = || {
+            windows
+                .par_iter()
+                .map_init(make_worker, |ws_res, task| {
+                    let (state, streams) = match ws_res {
+                        Ok(pair) => pair,
+                        Err(e) => return Err(io::Error::new(e.kind(), e.to_string())),
+                    };
+                    let mut mws = MultiWindowStreams { streams, task };
+                    let res = f(state, task, &mut mws);
+                    if res.is_err() {
+                        batch_cancel.cancel();
+                    }
+                    Ok((task.window_index, res?))
+                })
+                .collect::<io::Result<Vec<(usize, T)>>>()
+        };
+
+        let mut results = match self.readers[0].pool_ref() {
+            Some(pool) => pool.install(run),
+            None => run(),
+        }?;
+
+        results.sort_unstable_by_key(|(idx, _)| *idx);
+        Ok(results.into_iter().map(|(_, v)| v).collect())
+    }
+
+    /// Streams synchronized windows across Rayon workers and feeds outputs sequentially to
+    /// `consumer(window_index, item)` in strict genomic order while keeping `<= max_in_flight` buffered.
+    pub fn par_windows_ordered<S, T, Init, Prod, Cons>(
+        &self,
+        regions: Option<&[Region]>,
+        max_in_flight: usize,
+        init: Init,
+        producer: Prod,
+        consumer: Cons,
+    ) -> io::Result<()>
+    where
+        T: Send,
+        Init: Fn() -> S + Sync,
+        Prod: Fn(&mut S, &MultiWindowTask, &mut MultiWindowStreams<'_>) -> io::Result<T> + Sync,
+        Cons: FnMut(usize, T) -> io::Result<()> + Send,
+    {
+        for r in &self.readers {
+            r.source_ref().advise_sequential();
+        }
+        let windows = self.plan_windows_in_order(regions)?;
+        let batch_cancel = CancelToken::new();
+
+        run_ordered_bounded(
+            self.readers[0].pool_ref(),
+            &windows,
+            max_in_flight,
+            &batch_cancel,
+            || self.readers.iter().any(|r| r.cancel_token().is_cancelled()),
+            || {
+                let mut streams = Vec::with_capacity(self.readers.len());
+                for r in &self.readers {
+                    streams.push(r.make_worker_stream(Some(&batch_cancel))?);
+                }
+                Ok((init(), streams))
+            },
+            |(state, streams), task| {
+                let mut mws = MultiWindowStreams { streams, task };
+                producer(state, task, &mut mws)
+            },
+            consumer,
+        )
+    }
+}
+
+fn split_multi_by_joint_bytes(
+    events: &[(usize, usize, u64)],
+    num_bams: usize,
+    start: Position,
+    end: Position,
+    window_size: usize,
+    target_bytes: u64,
+    max_window_bp: Option<usize>,
+) -> io::Result<Vec<(Position, Position)>> {
+    let start_bp = start.get();
+    let end_bp = end.get();
+    if events.is_empty() {
+        let mut out = Vec::new();
+        push_capped_range(&mut out, start_bp, end_bp, max_window_bp)?;
+        return Ok(out);
+    }
+
+    let mut anchors: Vec<Option<u64>> = vec![None; num_bams];
+    let mut current: Vec<u64> = vec![0; num_bams];
+    let mut has_seen = vec![false; num_bams];
+    let mut out = Vec::new();
+    let mut cur_start = start_bp;
+
+    let mut i = 0usize;
+    while i < events.len() {
+        let bin_idx = events[i].0;
+        while i < events.len() && events[i].0 == bin_idx {
+            let bam_i = events[i].1;
+            let coff = events[i].2;
+            if anchors[bam_i].is_none() {
+                anchors[bam_i] = Some(coff);
+            }
+            current[bam_i] = coff;
+            has_seen[bam_i] = true;
+            i += 1;
+        }
+
+        let joint_delta: u64 = (0..num_bams)
+            .map(|b| match (anchors[b], has_seen[b]) {
+                (Some(anc), true) => current[b].saturating_sub(anc),
+                _ => 0,
+            })
+            .sum();
+
+        if joint_delta >= target_bytes {
+            let split_end = bin_idx.saturating_mul(window_size);
+            if split_end >= cur_start && split_end < end_bp {
+                push_capped_range(&mut out, cur_start, split_end, max_window_bp)?;
+                cur_start = split_end + 1;
+                for b in 0..num_bams {
+                    if has_seen[b] {
+                        anchors[b] = Some(current[b]);
+                    }
+                }
+            }
+        }
+    }
+
+    if cur_start <= end_bp {
+        push_capped_range(&mut out, cur_start, end_bp, max_window_bp)?;
+    }
+
+    Ok(out)
+}

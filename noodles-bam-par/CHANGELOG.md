@@ -1,0 +1,41 @@
+# Changelog
+
+## 0.1.0 - Unreleased
+
+### Added
+
+  * bam-par: Add standalone parallel BAM reader crate (`ParallelReader`) with zero
+    upstream changes to `noodles-bam`.
+
+  * bam-par/block_stream: Add L2-cache-resident per-worker `BlockStream` with
+    adaptive chunk-aware `IoMode::Pread`, opt-in Unix `IoMode::Mmap`, hardware
+    BGZF CRC32 verification (`verify_crc: true` default), and multi-block record
+    spill handling.
+
+  * bam-par/sync: Add O(1) BGZF member framing and deterministic 4-record
+    structural synchronization for unindexed and unsorted BAMs
+    (`plan_unindexed_file`).
+
+  * bam-par/planner: Support unified `.bai` and `.csi` indices, compressed
+    byte-weighted whole-file partitioning, parallel coalesced BED scheduling
+    (`plan_regions`), byte-balanced genomic windows (`plan_windows`), and
+    unplaced unmapped tail scanning (`par_unmapped`).
+
+  * bam-par/multi: Add synchronized multi-BAM windowed reader (`MultiBamReader`)
+    for paired Tumor/Normal and multi-sample cohort streaming.
+
+  * bam-par/ordered: Add deadlock-free bounded-memory ordered chunk/window
+    streaming (`par_chunks_ordered`, `par_windows_ordered`).
+
+  * bam-par/filter: Add 32-byte raw BAM header filter pushdown (`RecordFilter`)
+    covering flags, MAPQ, read length bounds, absolute template length, and
+    reference sequence ID.
+
+  * bam-par/ext, aux, simd: Add `RecordRefExt` with zero-allocation CIGAR
+    span/end (`alignment_end_fast`), zero-copy raw BAM auxiliary tag scanning,
+    and runtime-dispatched AVX2 sequence nibble unpacking, GC counting, and
+    Phred quality stats.
+
+  * bam-par/raw_record, progress: Add 1-copy owned `RawRecord` (implementing
+    `sam::alignment::Record` and `to_bam_record()`), cooperative `CancelToken`,
+    and lock-free per-block `Progress` telemetry.

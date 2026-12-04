@@ -6,9 +6,17 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use noodles_bam::{Record, bai, io::Writer};
+use noodles_bam::{
+    Record, bai,
+    index::{Format as IndexFormat, Indexer as BamIndexer},
+    io::Writer,
+};
+use noodles_bgzf as bgzf;
 use noodles_core::{Position, Region};
-use noodles_csi::binning_index::{Indexer, index::reference_sequence::bin::Chunk};
+use noodles_csi::{
+    self as csi,
+    binning_index::{Indexer, index::reference_sequence::bin::Chunk},
+};
 use noodles_sam::{
     self as sam,
     alignment::{
@@ -30,7 +38,11 @@ use noodles_sam::{
     },
 };
 
-use crate::{IoMode, ParallelReader, PlanConfig, RecordFilter, RecordRefExt};
+use crate::{
+    AuxValueRef, BlockStream, CancelToken, IoMode, MultiBamReader, ParallelReader, PlanConfig,
+    Progress, RawRecord, RecordFilter, RecordRefExt,
+    simd::{count_gc_scalar, qual_stats_scalar, unpack_lut_scalar_slice},
+};
 
 static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -70,6 +82,43 @@ impl TempBamFixture {
             bam_path,
             bai_path,
         })
+    }
+
+    fn create_with_csi(header: &sam::Header, records: &[RecordBuf]) -> io::Result<(Self, PathBuf)> {
+        let fix = Self::create(header, records, false)?;
+        let raw_bam = fs::read(&fix.bam_path)?;
+        let mut reader = noodles_bam::io::Reader::new(Cursor::new(&raw_bam));
+        let hdr = reader.read_header()?;
+        let mut indexer = BamIndexer::builder()
+            .set_format(IndexFormat::Csi)
+            .build()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let mut chunk_start = reader.get_ref().virtual_position();
+        let mut rec = Record::default();
+        while reader.read_record(&mut rec)? != 0 {
+            let chunk_end = reader.get_ref().virtual_position();
+            let ctx = match (
+                rec.reference_sequence_id().transpose()?,
+                rec.alignment_start().transpose()?,
+                rec.alignment_end().transpose()?,
+            ) {
+                (Some(id), Some(start), Some(end)) => {
+                    Some((id, start, end, !rec.flags().is_unmapped()))
+                }
+                _ => None,
+            };
+            indexer
+                .add_record(ctx, Chunk::new(chunk_start, chunk_end))
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            chunk_start = chunk_end;
+        }
+        let noodles_bam::Index::Csi(csi_idx) = indexer.build(hdr.reference_sequences().len())
+        else {
+            return Err(io::Error::other("expected CSI index"));
+        };
+        let csi_path = fix.dir.join("test.bam.csi");
+        csi::fs::write(&csi_path, &csi_idx)?;
+        Ok((fix, csi_path))
     }
 }
 
@@ -160,7 +209,7 @@ fn make_synthetic_records(include_long_read: bool) -> Vec<RecordBuf> {
             [Op::new(Kind::Match, len)].into_iter().collect()
         };
 
-        let mut flags = Flags::SEGMENTED;
+        let mut flags = Flags::SEGMENTED | Flags::PROPERLY_SEGMENTED;
         if i % 13 == 0 {
             flags |= Flags::DUPLICATE;
         }
@@ -176,14 +225,20 @@ fn make_synthetic_records(include_long_read: bool) -> Vec<RecordBuf> {
             _ => Some(MappingQuality::try_from(60).unwrap()),
         };
 
+        let tlen = if i % 2 == 0 {
+            100 + (i % 150) as i32
+        } else {
+            -(100 + (i % 150) as i32)
+        };
+
         let mut data = Data::default();
         data.insert(Tag::from(*b"NM"), Value::from(1i32));
         data.insert(Tag::from(*b"RG"), Value::from("grp1"));
+        data.insert(Tag::from(*b"MD"), Value::from("150"));
+        data.insert(Tag::from(*b"XF"), Value::from(0.75f32));
+        data.insert(Tag::from(*b"XC"), Value::Character(b'P'));
         if i % 9 == 0 {
-            data.insert(
-                Tag::from(*b"XA"),
-                Value::from(vec![10i32, 20, -3]),
-            );
+            data.insert(Tag::from(*b"XA"), Value::from(vec![10i32, 20, -3]));
         }
 
         let mut builder = RecordBuf::builder()
@@ -191,6 +246,7 @@ fn make_synthetic_records(include_long_read: bool) -> Vec<RecordBuf> {
             .set_flags(flags)
             .set_reference_sequence_id(0)
             .set_alignment_start(Position::try_from(pos).unwrap())
+            .set_template_length(tlen)
             .set_cigar(cigar)
             .set_sequence(Sequence::from(seq_bytes))
             .set_quality_scores(QualityScores::from(qual_bytes))
@@ -291,37 +347,160 @@ fn test_alignment_end_fast_matches_noodles() -> io::Result<()> {
 }
 
 #[test]
-fn test_record_filter_pushdown_parity() -> io::Result<()> {
+fn test_aux_tag_scanner_parity() -> io::Result<()> {
     let header = make_coord_sorted_header();
     let records = make_synthetic_records(false);
     let fix = TempBamFixture::create(&header, &records, true)?;
 
-    let filter = RecordFilter::mapped_primary().min_mapq(20);
-    let expected: Vec<RecordBuf> = read_all_stock(&fix.bam_path)?
-        .into_iter()
-        .filter(|r| filter.matches_fields(r.flags(), r.mapping_quality()))
-        .collect();
+    let par = ParallelReader::builder(&fix.bam_path).threads(2).build()?;
+    par.par_for_each_chunk(|_, stream| {
+        stream.for_each_record(|rec| {
+            let data = rec.data();
+            let nm_fast = rec.aux_int(*b"NM")?;
+            let nm_ref = data
+                .get(&Tag::from(*b"NM"))
+                .transpose()?
+                .and_then(|v| v.as_int());
+            assert_eq!(nm_fast, nm_ref);
 
-    for io_mode in [IoMode::Pread, IoMode::Mmap] {
-        let par = ParallelReader::builder(&fix.bam_path)
-            .threads(4)
-            .io_mode(io_mode)
-            .filter(filter)
-            .plan_config(PlanConfig::default().with_target_chunk_bytes(4096))
-            .build()?;
+            let rg_fast = rec.aux_str(*b"RG")?;
+            let rg_ref = match data.get(&Tag::from(*b"RG")).transpose()? {
+                Some(sam::alignment::record::data::field::Value::String(s)) => {
+                    Some(s.as_ref() as &[u8])
+                }
+                _ => None,
+            };
+            assert_eq!(rg_fast, rg_ref);
 
-        let per_chunk: Vec<Vec<RecordBuf>> = par.par_map_chunks(|_, stream| {
-            let mut v = Vec::new();
-            stream.for_each_record(|rec| {
-                assert!(rec.matches_filter(filter));
-                v.push(RecordBuf::try_from_alignment_record(par.header(), &rec)?);
-                Ok(())
+            let xf_fast = rec.aux_float(*b"XF")?;
+            let xf_ref = match data.get(&Tag::from(*b"XF")).transpose()? {
+                Some(sam::alignment::record::data::field::Value::Float(f)) => Some(f),
+                _ => None,
+            };
+            assert_eq!(xf_fast, xf_ref);
+
+            if let Some(xa) = rec.aux_raw(*b"XA")? {
+                match xa {
+                    AuxValueRef::Array {
+                        subtype,
+                        count,
+                        bytes,
+                    } => {
+                        assert_eq!(subtype, b'i');
+                        assert_eq!(count, 3);
+                        assert_eq!(bytes.len(), 12);
+                    }
+                    other => panic!("unexpected XA aux type: {other:?}"),
+                }
+            }
+            assert!(rec.aux_raw(*b"ZZ")?.is_none());
+            Ok(())
+        })
+    })?;
+
+    Ok(())
+}
+
+#[test]
+fn test_simd_helpers_parity() {
+    let lut_ascii = *b"=ACMGRSVTWYHKDBN";
+    let lut_code = [4, 0, 1, 4, 2, 4, 4, 4, 3, 4, 4, 4, 4, 4, 4, 4];
+
+    for len in [0usize, 1, 7, 15, 31, 32, 33, 63, 64, 65, 101, 151, 300] {
+        let raw_len = len.div_ceil(2);
+        let raw: Vec<u8> = (0..raw_len)
+            .map(|i| {
+                let hi = [1u8, 2, 4, 8, 15][(i * 3) % 5];
+                let lo = [1u8, 2, 4, 8, 15][(i * 7 + 1) % 5];
+                (hi << 4) | lo
+            })
+            .collect();
+
+        let mut fast_ascii = Vec::new();
+        crate::unpack_seq_ascii_into(&raw, len, &mut fast_ascii);
+        let mut scalar_ascii = vec![0u8; len];
+        unpack_lut_scalar_slice(&raw, len, &mut scalar_ascii, &lut_ascii);
+        assert_eq!(fast_ascii, scalar_ascii, "ascii mismatch at len={len}");
+
+        let mut fast_codes = Vec::new();
+        crate::unpack_seq_codes_into(&raw, len, &mut fast_codes);
+        let mut scalar_codes = vec![0u8; len];
+        unpack_lut_scalar_slice(&raw, len, &mut scalar_codes, &lut_code);
+        assert_eq!(fast_codes, scalar_codes, "codes mismatch at len={len}");
+
+        assert_eq!(
+            crate::count_gc_fast(&raw, len),
+            count_gc_scalar(&raw, len),
+            "GC mismatch at len={len}"
+        );
+
+        let quals: Vec<u8> = (0..len)
+            .map(|i| if i % 29 == 0 { 0xFF } else { (i % 42) as u8 })
+            .collect();
+        for thresh in [0u8, 20, 30, 40] {
+            assert_eq!(
+                crate::qual_stats_fast(&quals, thresh),
+                qual_stats_scalar(&quals, thresh),
+                "qual mismatch at len={len}, thresh={thresh}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_record_filter_pushdown_and_expanded_fields_parity() -> io::Result<()> {
+    let header = make_coord_sorted_header();
+    let records = make_synthetic_records(false);
+    let fix = TempBamFixture::create(&header, &records, true)?;
+
+    let filters = [
+        RecordFilter::mapped_primary().min_mapq(20),
+        RecordFilter::mapped_primary()
+            .proper_pair()
+            .min_read_len(140)
+            .max_read_len(155)
+            .abs_tlen_range(110, 200)
+            .only_ref_id(0),
+    ];
+
+    let all_stock = read_all_stock(&fix.bam_path)?;
+
+    for filter in filters {
+        let expected: Vec<RecordBuf> = all_stock
+            .iter()
+            .filter(|r| {
+                filter.matches_decoded(
+                    r.flags(),
+                    r.mapping_quality(),
+                    r.reference_sequence_id(),
+                    r.sequence().len(),
+                    r.template_length(),
+                )
+            })
+            .cloned()
+            .collect();
+
+        for io_mode in [IoMode::Pread, IoMode::Mmap] {
+            let par = ParallelReader::builder(&fix.bam_path)
+                .threads(4)
+                .io_mode(io_mode)
+                .filter(filter)
+                .plan_config(PlanConfig::default().with_target_chunk_bytes(4096))
+                .build()?;
+
+            let per_chunk: Vec<Vec<RecordBuf>> = par.par_map_chunks(|_, stream| {
+                let mut v = Vec::new();
+                stream.for_each_record(|rec| {
+                    assert!(rec.matches_filter(filter));
+                    v.push(RecordBuf::try_from_alignment_record(par.header(), &rec)?);
+                    Ok(())
+                })?;
+                Ok(v)
             })?;
-            Ok(v)
-        })?;
 
-        let actual: Vec<RecordBuf> = per_chunk.into_iter().flatten().collect();
-        assert_eq!(actual, expected, "filter mismatch for io_mode={io_mode:?}");
+            let actual: Vec<RecordBuf> = per_chunk.into_iter().flatten().collect();
+            assert_eq!(actual, expected, "filter mismatch for io_mode={io_mode:?}");
+        }
     }
 
     Ok(())
@@ -336,12 +515,15 @@ fn test_whole_file_parity_straddling_long_read_and_unmapped() -> io::Result<()> 
     let expected = read_all_stock(&fix.bam_path)?;
     assert_eq!(expected.len(), records.len());
 
+    let progress = Progress::new();
     for io_mode in [IoMode::Pread, IoMode::Mmap] {
         for target_bytes in [1024u64, 16 * 1024] {
+            progress.reset();
             let par = ParallelReader::builder(&fix.bam_path)
                 .threads(4)
                 .verify_crc(true)
                 .io_mode(io_mode)
+                .progress(progress.clone())
                 .plan_config(PlanConfig::default().with_target_chunk_bytes(target_bytes))
                 .build()?;
 
@@ -354,8 +536,11 @@ fn test_whole_file_parity_straddling_long_read_and_unmapped() -> io::Result<()> 
                 Ok(v)
             })?;
 
+            let snap = progress.snapshot();
+            assert_eq!(snap.records_passed, expected.len() as u64);
+            assert!(snap.blocks_inflated > 0);
+
             let actual: Vec<RecordBuf> = per_chunk.into_iter().flatten().collect();
-            assert_eq!(actual.len(), expected.len());
             assert_eq!(actual, expected);
         }
     }
@@ -376,15 +561,12 @@ fn test_unindexed_and_unsorted_bam_parity() -> io::Result<()> {
         )
         .build();
 
-    // Intentionally unsorted: interleave chr2 backwards, chr1 forwards, and unmapped reads.
     let mut mapped = make_synthetic_records(false);
     mapped.reverse();
     let fix = TempBamFixture::create(&header, &mapped, false)?;
     assert!(!fix.bai_path.exists());
 
     let expected = read_all_stock(&fix.bam_path)?;
-    assert_eq!(expected.len(), mapped.len());
-
     for io_mode in [IoMode::Pread, IoMode::Mmap] {
         for target_bytes in [4096u64, 32 * 1024] {
             let par = ParallelReader::builder(&fix.bam_path)
@@ -408,14 +590,405 @@ fn test_unindexed_and_unsorted_bam_parity() -> io::Result<()> {
             })?;
 
             let actual: Vec<RecordBuf> = per_chunk.into_iter().flatten().collect();
-            assert_eq!(
-                actual.len(),
-                expected.len(),
-                "count mismatch for unindexed io_mode={io_mode:?}, target_bytes={target_bytes}"
-            );
             assert_eq!(actual, expected);
         }
     }
+
+    Ok(())
+}
+
+#[test]
+fn test_csi_index_whole_file_fetch_windows_and_unmapped() -> io::Result<()> {
+    let header = make_coord_sorted_header();
+    let records = make_synthetic_records(false);
+    let (fix, csi_path) = TempBamFixture::create_with_csi(&header, &records)?;
+    assert!(csi_path.exists());
+    assert!(!fix.bai_path.exists());
+
+    let expected_all = read_all_stock(&fix.bam_path)?;
+    let par = ParallelReader::builder(&fix.bam_path)
+        .threads(4)
+        .plan_config(PlanConfig::default().with_target_chunk_bytes(2048))
+        .build()?;
+    assert!(matches!(par.index(), Some(noodles_bam::Index::Csi(_))));
+
+    let actual_all: Vec<RecordBuf> = par
+        .par_map_chunks(|_, s| {
+            let mut v = Vec::new();
+            s.for_each_record(|rec| {
+                v.push(RecordBuf::try_from_alignment_record(par.header(), &rec)?);
+                Ok(())
+            })?;
+            Ok(v)
+        })?
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(actual_all, expected_all);
+
+    let region: Region = "chr1:5000-80000".parse().unwrap();
+    let mut stock = File::open(&fix.bam_path).map(noodles_bam::io::Reader::new)?;
+    let hdr = stock.read_header()?;
+    let csi_idx = csi::fs::read(&csi_path)?;
+    let mut exp_reg = Vec::new();
+    for res in stock.query(&hdr, &csi_idx, &region)?.records() {
+        exp_reg.push(RecordBuf::try_from_alignment_record(&hdr, &res?)?);
+    }
+
+    let act_reg: Vec<RecordBuf> = par
+        .par_fetch_regions(&[region], |_, s| {
+            let mut v = Vec::new();
+            s.for_each_record(|_, rec| {
+                v.push(RecordBuf::try_from_alignment_record(par.header(), rec)?);
+                Ok(())
+            })?;
+            Ok(v)
+        })?
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(act_reg, exp_reg);
+
+    let act_unmapped: Vec<RecordBuf> = par
+        .par_unmapped(|_, s| {
+            let mut v = Vec::new();
+            s.for_each_record(|rec| {
+                v.push(RecordBuf::try_from_alignment_record(par.header(), &rec)?);
+                Ok(())
+            })?;
+            Ok(v)
+        })?
+        .into_iter()
+        .flatten()
+        .collect();
+    let exp_unmapped: Vec<RecordBuf> = expected_all
+        .into_iter()
+        .filter(|r| r.reference_sequence_id().is_none())
+        .collect();
+    assert_eq!(act_unmapped, exp_unmapped);
+
+    Ok(())
+}
+
+#[test]
+fn test_multi_bam_paired_windows_parity() -> io::Result<()> {
+    let header_a = make_coord_sorted_header();
+    // Swapped contig order in header_b to verify name-based resolution!
+    let mut hdr_b_map = Map::<SamHeaderRecord>::default();
+    hdr_b_map
+        .other_fields_mut()
+        .insert(SORT_ORDER, COORDINATE.into());
+    let header_b = sam::Header::builder()
+        .set_header(hdr_b_map)
+        .add_reference_sequence(
+            "chr2",
+            Map::<ReferenceSequence>::new(const { NonZero::new(150_000).unwrap() }),
+        )
+        .add_reference_sequence(
+            "chr1",
+            Map::<ReferenceSequence>::new(const { NonZero::new(200_000).unwrap() }),
+        )
+        .build();
+
+    let recs_a = make_synthetic_records(false);
+    // Subset B: reversed contig order, ~5x shallower on chr1.
+    let mut recs_b = Vec::new();
+    for r in &recs_a {
+        let new_tid = match r.reference_sequence_id() {
+            Some(0) => Some(1), // chr1 -> index 1
+            Some(1) => Some(0), // chr2 -> index 0
+            other => other,
+        };
+        let mut cloned = r.clone();
+        *cloned.reference_sequence_id_mut() = new_tid;
+        if cloned.flags().is_unmapped() {
+            continue;
+        }
+        recs_b.push(cloned);
+    }
+    recs_b.sort_by_key(|r| {
+        (
+            r.reference_sequence_id().unwrap_or(usize::MAX),
+            r.alignment_start().map(usize::from).unwrap_or(usize::MAX),
+        )
+    });
+
+    let fix_a = TempBamFixture::create(&header_a, &recs_a, true)?;
+    let fix_b = TempBamFixture::create(&header_b, &recs_b, true)?;
+
+    let r_a = ParallelReader::builder(&fix_a.bam_path)
+        .threads(4)
+        .plan_config(PlanConfig::default().with_target_chunk_bytes(4096))
+        .build()?;
+    let r_b = ParallelReader::builder(&fix_b.bam_path)
+        .threads(4)
+        .plan_config(PlanConfig::default().with_target_chunk_bytes(4096))
+        .build()?;
+
+    let multi = MultiBamReader::new(vec![r_a, r_b])?;
+    let reg: Region = "chr1:1-150000".parse().unwrap();
+
+    // Expected pileup per BAM on chr1:1-150000 via stock readers.
+    let mut exp_a = vec![0u32; 150_000];
+    let mut exp_b = vec![0u32; 150_000];
+    for (path, bai_p, dst) in [
+        (&fix_a.bam_path, &fix_a.bai_path, &mut exp_a),
+        (&fix_b.bam_path, &fix_b.bai_path, &mut exp_b),
+    ] {
+        let mut r = File::open(path).map(noodles_bam::io::Reader::new)?;
+        let h = r.read_header()?;
+        let idx = bai::fs::read(bai_p)?;
+        for res in r.query(&h, &idx, &reg)?.records() {
+            let rec = res?;
+            let mut cols = vec![[0u32; 5]; 150_000];
+            accumulate_record_pileup(&rec, 1, 150_000, &mut cols)?;
+            for (i, c) in cols.into_iter().enumerate() {
+                dst[i] += c.iter().sum::<u32>();
+            }
+        }
+    }
+
+    let win_out = multi.par_windows_with(
+        Some(std::slice::from_ref(&reg)),
+        Vec::new,
+        |scratch, task, streams| {
+            let es = task.emit_interval.start().unwrap().get();
+            let ee = task.emit_interval.end().unwrap().get();
+            let len = ee - es + 1;
+            scratch.clear();
+            scratch.resize(len, [0u32; 2]);
+
+            let mut tmp = vec![[0u32; 5]; len];
+            for bam_i in [0, 1] {
+                tmp.fill([0u32; 5]);
+                streams.for_each_record(bam_i, |rec| {
+                    accumulate_record_pileup(&rec, es, ee, &mut tmp)
+                })?;
+                for (i, c) in tmp.iter().enumerate() {
+                    scratch[i][bam_i] = c.iter().sum::<u32>();
+                }
+            }
+            Ok((es, scratch.clone()))
+        },
+    )?;
+
+    let mut act_a = vec![0u32; 150_000];
+    let mut act_b = vec![0u32; 150_000];
+    for (es, cols) in win_out {
+        for (i, [ca, cb]) in cols.into_iter().enumerate() {
+            act_a[es - 1 + i] += ca;
+            act_b[es - 1 + i] += cb;
+        }
+    }
+    assert_eq!(act_a, exp_a);
+    assert_eq!(act_b, exp_b);
+
+    let mut ordered_indices = Vec::new();
+    multi.par_windows_ordered(
+        Some(std::slice::from_ref(&reg)),
+        2,
+        || (),
+        |_, task, _| Ok(task.window_index),
+        |idx, win_idx| {
+            ordered_indices.push((idx, win_idx));
+            Ok(())
+        },
+    )?;
+    for (pos, &(idx, widx)) in ordered_indices.iter().enumerate() {
+        assert_eq!(pos, idx);
+        assert_eq!(idx, widx);
+    }
+
+    Ok(())
+}
+
+#[test]
+fn test_ordered_streaming_and_cancellation() -> io::Result<()> {
+    let header = make_coord_sorted_header();
+    let records = make_synthetic_records(false);
+    let fix = TempBamFixture::create(&header, &records, true)?;
+
+    let expected = read_all_stock(&fix.bam_path)?;
+    let par = ParallelReader::builder(&fix.bam_path)
+        .threads(4)
+        .plan_config(PlanConfig::default().with_target_chunk_bytes(2048))
+        .build()?;
+
+    let mut seen_order = Vec::new();
+    let mut collected = Vec::new();
+    par.par_chunks_ordered(
+        3,
+        Vec::new,
+        |buf, stream| {
+            buf.clear();
+            stream.for_each_record(|rec| {
+                buf.push(RecordBuf::try_from_alignment_record(par.header(), &rec)?);
+                Ok(())
+            })?;
+            Ok(std::mem::take(buf))
+        },
+        |idx, chunk_recs| {
+            seen_order.push(idx);
+            collected.extend(chunk_recs);
+            Ok(())
+        },
+    )?;
+
+    assert_eq!(seen_order, (0..seen_order.len()).collect::<Vec<_>>());
+    assert_eq!(collected, expected);
+
+    // Cancel token propagation test: fail on chunk 1 and verify cancel triggers cleanly.
+    let cancel = CancelToken::new();
+    let par_cancel = ParallelReader::builder(&fix.bam_path)
+        .threads(4)
+        .cancel_token(cancel.clone())
+        .plan_config(PlanConfig::default().with_target_chunk_bytes(2048))
+        .build()?;
+    let res = par_cancel.par_chunks_ordered(
+        2,
+        || (),
+        |_, _| Ok(()),
+        |idx, _| {
+            if idx == 1 {
+                return Err(io::Error::other("injected abort"));
+            }
+            Ok(())
+        },
+    );
+    assert!(res.is_err());
+    assert!(!cancel.is_cancelled());
+
+    cancel.cancel();
+    let mut after_cancel = 0usize;
+    par_cancel.par_chunks_ordered(
+        2,
+        || (),
+        |_, _| Ok(()),
+        |_, _| {
+            after_cancel += 1;
+            Ok(())
+        },
+    )?;
+    assert_eq!(after_cancel, 0);
+
+    Ok(())
+}
+
+#[test]
+fn test_raw_record_and_par_unmapped() -> io::Result<()> {
+    let header = make_coord_sorted_header();
+    let records = make_synthetic_records(false);
+    let fix = TempBamFixture::create(&header, &records, true)?;
+
+    let par = ParallelReader::builder(&fix.bam_path)
+        .threads(4)
+        .plan_config(PlanConfig::default().with_target_chunk_bytes(4096))
+        .build()?;
+
+    let par_unmapped: Vec<RecordBuf> = par
+        .par_unmapped(|_, s| {
+            let mut v = Vec::new();
+            s.for_each_raw_record(|raw, rec| {
+                let owned = RawRecord::from_raw_bytes(raw)?;
+                let bam_rec = owned.to_bam_record()?;
+                let buf_from_raw = RecordBuf::try_from_alignment_record(par.header(), &owned)?;
+                let buf_from_bam = RecordBuf::try_from_alignment_record(par.header(), &bam_rec)?;
+                let buf_from_ref = RecordBuf::try_from_alignment_record(par.header(), &rec)?;
+                assert_eq!(buf_from_raw, buf_from_ref);
+                assert_eq!(buf_from_bam, buf_from_ref);
+                v.push(buf_from_raw);
+                Ok(())
+            })?;
+            Ok(v)
+        })?
+        .into_iter()
+        .flatten()
+        .collect();
+
+    let expected_unmapped: Vec<RecordBuf> = read_all_stock(&fix.bam_path)?
+        .into_iter()
+        .filter(|r| r.reference_sequence_id().is_none())
+        .collect();
+    assert_eq!(par_unmapped.len(), 500);
+    assert_eq!(par_unmapped, expected_unmapped);
+
+    Ok(())
+}
+
+#[test]
+fn test_edge_cases_and_malformed_bams_no_panic() -> io::Result<()> {
+    // 1. 0-contig, 0-read BAM.
+    let empty_hdr = sam::Header::default();
+    let empty_fix = TempBamFixture::create(&empty_hdr, &[], true)?;
+    let empty_par = ParallelReader::from_path(&empty_fix.bam_path)?;
+    assert_eq!(
+        empty_par
+            .par_map_chunks(|_, s| {
+                let mut c = 0usize;
+                s.for_each_record(|_| {
+                    c += 1;
+                    Ok(())
+                })?;
+                Ok(c)
+            })?
+            .into_iter()
+            .sum::<usize>(),
+        0
+    );
+
+    // 2. Placed unmapped + zero-length seq + missing qual (`*` / 0xFF).
+    let header = make_coord_sorted_header();
+    let edge_recs = vec![
+        RecordBuf::builder()
+            .set_name("placed_unmapped_empty_seq")
+            .set_flags(Flags::UNMAPPED)
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::try_from(123).unwrap())
+            .build(),
+        RecordBuf::builder()
+            .set_name("mapped_no_qual")
+            .set_flags(Flags::default())
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::try_from(200).unwrap())
+            .set_cigar([Op::new(Kind::Match, 10)].into_iter().collect())
+            .set_sequence(Sequence::from(b"ACGTACGTAC".to_vec()))
+            .build(),
+    ];
+    let edge_fix = TempBamFixture::create(&header, &edge_recs, true)?;
+    let edge_par = ParallelReader::from_path(&edge_fix.bam_path)?;
+    let got: Vec<RecordBuf> = edge_par
+        .par_map_chunks(|_, s| {
+            let mut v = Vec::new();
+            s.for_each_record(|rec| {
+                let _ = rec.aux_raw(*b"NM")?;
+                let _ = rec.count_gc_fast();
+                let _ = rec.qual_stats_fast(20);
+                v.push(RecordBuf::try_from_alignment_record(
+                    edge_par.header(),
+                    &rec,
+                )?);
+                Ok(())
+            })?;
+            Ok(v)
+        })?
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(got, edge_recs);
+
+    // 3. Truncated BGZF file must return Err, never panic.
+    let mut truncated = fs::read(&edge_fix.bam_path)?;
+    truncated.truncate(truncated.len().saturating_sub(15));
+    let trunc_path = edge_fix.dir.join("trunc.bam");
+    fs::write(&trunc_path, &truncated)?;
+    let file = std::sync::Arc::new(File::open(&trunc_path)?);
+    let mut bs = BlockStream::new(file, truncated.len() as u64, true)?;
+    let res = bs.stream_range(
+        bgzf::VirtualPosition::MIN,
+        bgzf::VirtualPosition::MAX,
+        |_| Ok(()),
+    );
+    assert!(res.is_err());
 
     Ok(())
 }
@@ -439,7 +1012,10 @@ fn test_bgzf_crc32_verification_detects_corruption() -> io::Result<()> {
         epos += 4 + slen;
     }
     let block0_end = bsize + 1;
-    let xlen2 = usize::from(u16::from_le_bytes([bytes[block0_end + 10], bytes[block0_end + 11]]));
+    let xlen2 = usize::from(u16::from_le_bytes([
+        bytes[block0_end + 10],
+        bytes[block0_end + 11],
+    ]));
     let mut epos2 = block0_end + 12;
     let mut bsize2 = 0usize;
     while epos2 + 4 <= block0_end + 12 + xlen2 {
@@ -537,7 +1113,6 @@ fn test_coalesced_and_split_region_fetch_parity() -> io::Result<()> {
         let mut actual: Vec<_> = per_task.into_iter().flatten().collect();
         actual.sort();
 
-        assert_eq!(actual.len(), expected.len());
         assert_eq!(actual, expected);
     }
 
@@ -579,13 +1154,20 @@ fn test_windowed_pileup_boundary_parity() -> io::Result<()> {
                 )
                 .build()?;
 
-            let win_results = par.par_windows(Some(std::slice::from_ref(&region)), |task, stream| {
-                let es = task.emit_interval.start().unwrap().get();
-                let ee = task.emit_interval.end().unwrap().get();
-                let mut local = vec![[0u32; 5]; ee - es + 1];
-                stream.for_each_record(|rec| accumulate_record_pileup(&rec, es, ee, &mut local))?;
-                Ok((es, local))
-            })?;
+            let win_results = par.par_windows_with(
+                Some(std::slice::from_ref(&region)),
+                Vec::new,
+                |scratch, task, stream| {
+                    let es = task.emit_interval.start().unwrap().get();
+                    let ee = task.emit_interval.end().unwrap().get();
+                    let len = ee - es + 1;
+                    scratch.clear();
+                    scratch.resize(len, [0u32; 5]);
+                    stream
+                        .for_each_record(|rec| accumulate_record_pileup(&rec, es, ee, scratch))?;
+                    Ok((es, scratch.clone()))
+                },
+            )?;
 
             let mut actual_counts = vec![[0u32; 5]; reg_len];
             for (es, local) in win_results {
@@ -651,4 +1233,290 @@ fn accumulate_record_pileup<R: sam::alignment::Record>(
     }
 
     Ok(())
+}
+
+#[test]
+fn test_cancel_across_straddling_record_no_spurious_eof() -> io::Result<()> {
+    let header = make_coord_sorted_header();
+    let bases = *b"ACGT";
+    let mut records = Vec::new();
+
+    // Small initial record followed by a large 80 kb read that spans multiple BGZF blocks.
+    let small_seq: Vec<u8> = (0..100).map(|j| bases[j & 3]).collect();
+    let small_qual = vec![30u8; 100];
+    records.push(
+        RecordBuf::builder()
+            .set_name("small_r0")
+            .set_flags(Flags::empty())
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::try_from(100).unwrap())
+            .set_mapping_quality(MappingQuality::new(60).unwrap())
+            .set_cigar([Op::new(Kind::Match, 100)].into_iter().collect())
+            .set_sequence(Sequence::from(small_seq))
+            .set_quality_scores(QualityScores::from(small_qual))
+            .build(),
+    );
+
+    let huge_len = 80_000usize;
+    let huge_seq: Vec<u8> = (0..huge_len).map(|j| bases[j & 3]).collect();
+    let huge_qual = vec![32u8; huge_len];
+    records.push(
+        RecordBuf::builder()
+            .set_name("straddling_huge_r1")
+            .set_flags(Flags::empty())
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::try_from(500).unwrap())
+            .set_mapping_quality(MappingQuality::new(60).unwrap())
+            .set_cigar([Op::new(Kind::Match, huge_len)].into_iter().collect())
+            .set_sequence(Sequence::from(huge_seq))
+            .set_quality_scores(QualityScores::from(huge_qual))
+            .build(),
+    );
+
+    let fix = TempBamFixture::create(&header, &records, false)?;
+    let par = ParallelReader::builder(&fix.bam_path)
+        .allow_unindexed(true)
+        .build()?;
+    let cancel = CancelToken::new();
+    let file = std::sync::Arc::new(File::open(&fix.bam_path)?);
+    let file_len = file.metadata()?.len();
+    let mut bs =
+        BlockStream::with_options(file, file_len, IoMode::Pread, true, RecordFilter::all())?;
+    bs.set_cancel(Some(cancel.clone()));
+
+    let mut seen = false;
+    let completed = bs.stream_raw_while(par.header_end(), bgzf::VirtualPosition::MAX, |_, _| {
+        if !seen {
+            seen = true;
+            cancel.cancel();
+        }
+        Ok(true)
+    })?;
+    assert!(seen);
+    assert!(!completed);
+
+    Ok(())
+}
+
+#[test]
+fn test_error_in_par_call_does_not_poison_reader() -> io::Result<()> {
+    let header = make_coord_sorted_header();
+    let records = make_synthetic_records(false);
+    let fix = TempBamFixture::create(&header, &records, true)?;
+
+    let par = ParallelReader::builder(&fix.bam_path).threads(2).build()?;
+
+    let err_res = par.par_map_chunks(|_, _| -> io::Result<usize> {
+        Err(io::Error::other("injected closure failure"))
+    });
+    assert!(err_res.is_err());
+    assert!(!par.cancel_token().is_cancelled());
+
+    let counts = par.par_map_chunks(|_, stream| {
+        let mut n = 0usize;
+        stream.for_each_record(|_| {
+            n += 1;
+            Ok(())
+        })?;
+        Ok(n)
+    })?;
+    assert_eq!(counts.into_iter().sum::<usize>(), records.len());
+
+    Ok(())
+}
+
+#[test]
+fn test_ordered_external_cancel_and_panic_no_deadlock() -> io::Result<()> {
+    let header = make_coord_sorted_header();
+    let records = make_synthetic_records(false);
+    let fix = TempBamFixture::create(&header, &records, true)?;
+
+    let token = CancelToken::new();
+    let par = ParallelReader::builder(&fix.bam_path)
+        .threads(2)
+        .cancel_token(token.clone())
+        .plan_config(PlanConfig::default().with_target_chunk_bytes(8 * 1024))
+        .build()?;
+
+    let token_bg = token.clone();
+    let cancel_thread = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        token_bg.cancel();
+    });
+
+    par.par_chunks_ordered(
+        1,
+        || (),
+        |_, stream| {
+            let mut n = 0usize;
+            stream.for_each_record(|_| {
+                n += 1;
+                Ok(())
+            })?;
+            Ok(n)
+        },
+        |_, _| {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            Ok(())
+        },
+    )?;
+    let _ = cancel_thread.join();
+
+    // Verify a panicking producer inside `par_chunks_ordered` unwinds cleanly without deadlocking.
+    let par_panic = ParallelReader::builder(&fix.bam_path)
+        .threads(2)
+        .plan_config(PlanConfig::default().with_target_chunk_bytes(8 * 1024))
+        .build()?;
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        par_panic.par_chunks_ordered(
+            1,
+            || (),
+            |_, _| -> io::Result<usize> { panic!("intentional panic safety check") },
+            |_, _| Ok(()),
+        )
+    }));
+    assert!(panicked.is_err());
+
+    Ok(())
+}
+
+#[test]
+fn test_max_window_bp_caps_sparse_windows_single_and_multi() -> io::Result<()> {
+    let header = make_coord_sorted_header();
+    let bases = *b"ACGT";
+    let make_sparse_rec = |name: &str, pos: usize| {
+        let seq: Vec<u8> = (0..100).map(|j| bases[j & 3]).collect();
+        let qual = vec![30u8; 100];
+        RecordBuf::builder()
+            .set_name(name)
+            .set_flags(Flags::empty())
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::try_from(pos).unwrap())
+            .set_mapping_quality(MappingQuality::new(60).unwrap())
+            .set_cigar([Op::new(Kind::Match, 100)].into_iter().collect())
+            .set_sequence(Sequence::from(seq))
+            .set_quality_scores(QualityScores::from(qual))
+            .build()
+    };
+
+    let recs_a = vec![make_sparse_rec("a1", 200), make_sparse_rec("a2", 180_000)];
+    let recs_b = vec![make_sparse_rec("b1", 250), make_sparse_rec("b2", 180_100)];
+
+    let fix_a = TempBamFixture::create(&header, &recs_a, true)?;
+    let fix_b = TempBamFixture::create(&header, &recs_b, true)?;
+
+    let cfg = PlanConfig::default()
+        .with_target_chunk_bytes(4 * 1024 * 1024)
+        .with_max_window_bp(20_000);
+    let par_a = ParallelReader::builder(&fix_a.bam_path)
+        .plan_config(cfg)
+        .build()?;
+    let par_b = ParallelReader::builder(&fix_b.bam_path)
+        .plan_config(cfg)
+        .build()?;
+
+    let single_wins = crate::plan_windows(par_a.header(), par_a.index().unwrap(), None, cfg)?;
+    assert!(!single_wins.is_empty());
+    for w in &single_wins {
+        let span =
+            w.emit_interval.end().unwrap().get() - w.emit_interval.start().unwrap().get() + 1;
+        assert!(span <= 20_000, "window span {span} exceeded cap");
+    }
+
+    let multi = MultiBamReader::new(vec![par_a, par_b])?;
+    let multi_wins = multi.plan_windows_in_order(None)?;
+    assert!(!multi_wins.is_empty());
+    for w in &multi_wins {
+        let span =
+            w.emit_interval.end().unwrap().get() - w.emit_interval.start().unwrap().get() + 1;
+        assert!(span <= 20_000, "multi window span {span} exceeded cap");
+    }
+
+    let per_win = multi.par_windows_with(
+        None,
+        || (),
+        |_, task, streams| {
+            let es = task.emit_interval.start().unwrap();
+            let ee = task.emit_interval.end().unwrap();
+            let mut a_hits = 0usize;
+            let mut b_hits = 0usize;
+            streams.for_each_record(0, |rec| {
+                if let Some(p) = rec.alignment_start().transpose()?
+                    && p >= es
+                    && p <= ee
+                {
+                    a_hits += 1;
+                }
+                Ok(())
+            })?;
+            streams.for_each_record(1, |rec| {
+                if let Some(p) = rec.alignment_start().transpose()?
+                    && p >= es
+                    && p <= ee
+                {
+                    b_hits += 1;
+                }
+                Ok(())
+            })?;
+            Ok((a_hits, b_hits))
+        },
+    )?;
+    let sum_a: usize = per_win.iter().map(|x| x.0).sum();
+    let sum_b: usize = per_win.iter().map(|x| x.1).sum();
+    assert_eq!(sum_a, recs_a.len());
+    assert_eq!(sum_b, recs_b.len());
+
+    Ok(())
+}
+
+#[test]
+fn test_resolve_closed_region_bounds_and_clamping() -> io::Result<()> {
+    let header = make_coord_sorted_header();
+
+    let reversed = Region::new(
+        "chr1",
+        Position::try_from(500).unwrap()..=Position::try_from(100).unwrap(),
+    );
+    let err_rev = crate::planner::resolve_closed_region(&header, &reversed).unwrap_err();
+    assert_eq!(err_rev.kind(), io::ErrorKind::InvalidInput);
+
+    let unknown = Region::new("chr99", ..);
+    let err_unk = crate::planner::resolve_closed_region(&header, &unknown).unwrap_err();
+    assert_eq!(err_unk.kind(), io::ErrorKind::InvalidInput);
+
+    let huge = Region::new(
+        "chr1",
+        Position::MIN..=Position::try_from(999_999_999).unwrap(),
+    );
+    let (ref_id, start, end) = crate::planner::resolve_closed_region(&header, &huge)?;
+    assert_eq!(ref_id, 0);
+    assert_eq!(start.get(), 1);
+    assert_eq!(end.get(), 200_000);
+
+    let full = Region::new("chr1", ..);
+    let (f_id, f_start, f_end) = crate::planner::resolve_closed_region(&header, &full)?;
+    assert_eq!(f_id, 0);
+    assert_eq!(f_start.get(), 1);
+    assert_eq!(f_end.get(), 200_000);
+
+    Ok(())
+}
+
+#[test]
+fn test_record_filter_edge_cases_short_slice_ref_id_and_matches_fields() {
+    assert!(!RecordFilter::all().matches_raw_head(&[0u8; 10]));
+    assert!(!RecordFilter::mapped_primary().matches_raw_head(&[0u8; 31]));
+
+    let overflow_ref = RecordFilter::all().only_ref_id(usize::MAX);
+    assert_eq!(overflow_ref.ref_id, Some(i32::MIN));
+    assert!(!overflow_ref.matches_raw_head(&[0u8; 32]));
+
+    let f = RecordFilter::mapped_primary()
+        .min_mapq(20)
+        .min_read_len(500)
+        .only_ref_id(3)
+        .abs_tlen_range(10, 20);
+    assert!(f.matches_fields(Flags::empty(), MappingQuality::new(30)));
+    assert!(!f.matches_fields(Flags::UNMAPPED, MappingQuality::new(30)));
+    assert!(!f.matches_fields(Flags::empty(), MappingQuality::new(10)));
 }

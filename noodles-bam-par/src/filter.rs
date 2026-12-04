@@ -1,9 +1,26 @@
 //! 32-byte raw BAM header filter pushdown.
 
+use noodles_bam::RecordRef;
 use noodles_sam::alignment::record::{Flags, MappingQuality};
 
 /// Predicate pushed down into [`BlockStream`](crate::BlockStream) to skip unwanted BAM records
 /// directly from their 32-byte binary header before parsing or validating record bodies.
+///
+/// # Examples
+///
+/// ```
+/// use noodles_bam_par::RecordFilter;
+///
+/// let filter = RecordFilter::mapped_primary()
+///     .min_mapq(20)
+///     .proper_pair()
+///     .abs_tlen_range(50, 1000);
+///
+/// assert_eq!(filter.min_mapq, 20);
+/// assert_eq!(filter.min_abs_tlen, 50);
+/// assert_eq!(filter.max_abs_tlen, Some(1000));
+/// assert!(!filter.is_noop());
+/// ```
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RecordFilter {
     /// Reject any record where `(flags & exclude_flags) != 0`.
@@ -14,6 +31,16 @@ pub struct RecordFilter {
     pub min_mapq: u8,
     /// When `true` and `min_mapq > 0`, reject BAM missing MAPQ (`255`) as well.
     pub exclude_missing_mapq: bool,
+    /// Minimum read sequence length (`l_seq >= min_read_len`).
+    pub min_read_len: u32,
+    /// Optional maximum read sequence length (`l_seq <= max`).
+    pub max_read_len: Option<u32>,
+    /// Minimum absolute template length (`tlen.unsigned_abs() >= min_abs_tlen`).
+    pub min_abs_tlen: u32,
+    /// Optional maximum absolute template length (`tlen.unsigned_abs() <= max`).
+    pub max_abs_tlen: Option<u32>,
+    /// Optional required BAM `refID` (`0..n_ref`, or `-1` for unplaced unmapped).
+    pub ref_id: Option<i32>,
 }
 
 impl RecordFilter {
@@ -25,6 +52,11 @@ impl RecordFilter {
             include_flags: 0,
             min_mapq: 0,
             exclude_missing_mapq: false,
+            min_read_len: 0,
+            max_read_len: None,
+            min_abs_tlen: 0,
+            max_abs_tlen: None,
+            ref_id: None,
         }
     }
 
@@ -38,12 +70,17 @@ impl RecordFilter {
             | Flags::SUPPLEMENTARY.bits()
             | Flags::DUPLICATE.bits()
             | Flags::QC_FAIL.bits();
-        Self {
-            exclude_flags: mask,
-            include_flags: 0,
-            min_mapq: 0,
-            exclude_missing_mapq: false,
-        }
+        let mut f = Self::all();
+        f.exclude_flags = mask;
+        f
+    }
+
+    /// Returns a filter matching only unplaced unmapped records (`refID == -1`).
+    #[inline]
+    pub const fn unplaced_unmapped() -> Self {
+        let mut f = Self::all();
+        f.ref_id = Some(-1);
+        f
     }
 
     /// Rejects any record having any bit of `flags` set.
@@ -58,6 +95,12 @@ impl RecordFilter {
     pub const fn include_flags(mut self, flags: Flags) -> Self {
         self.include_flags |= flags.bits();
         self
+    }
+
+    /// Requires `PROPERLY_SEGMENTED` flag (`0x02`).
+    #[inline]
+    pub const fn proper_pair(self) -> Self {
+        self.include_flags(Flags::PROPERLY_SEGMENTED)
     }
 
     /// Sets the minimum acceptable mapping quality (also excludes BAM `255` missing MAPQ when `> 0`).
@@ -77,16 +120,54 @@ impl RecordFilter {
         self
     }
 
-    /// Returns `true` if this filter passes all records without inspection.
-    #[inline(always)]
-    pub const fn is_noop(self) -> bool {
-        self.exclude_flags == 0 && self.include_flags == 0 && self.min_mapq == 0
+    /// Requires `l_seq >= min_len`.
+    #[inline]
+    pub const fn min_read_len(mut self, min_len: u32) -> Self {
+        self.min_read_len = min_len;
+        self
     }
 
-    /// Evaluates the filter directly on a raw BAM record payload (requires `rec.len() >= 32`).
+    /// Requires `l_seq <= max_len`.
+    #[inline]
+    pub const fn max_read_len(mut self, max_len: u32) -> Self {
+        self.max_read_len = Some(max_len);
+        self
+    }
+
+    /// Requires `min <= tlen.unsigned_abs() <= max` (e.g., `90..=150` for short cfDNA fragments).
+    #[inline]
+    pub const fn abs_tlen_range(mut self, min: u32, max: u32) -> Self {
+        self.min_abs_tlen = min;
+        self.max_abs_tlen = Some(max);
+        self
+    }
+
+    /// Requires the BAM reference sequence ID to equal `ref_id`.
+    #[inline]
+    pub fn only_ref_id(mut self, ref_id: usize) -> Self {
+        self.ref_id = Some(i32::try_from(ref_id).unwrap_or(i32::MIN));
+        self
+    }
+
+    /// Returns `true` if this filter passes all records without inspecting any header bytes.
+    #[inline(always)]
+    pub const fn is_noop(self) -> bool {
+        self.exclude_flags == 0
+            && self.include_flags == 0
+            && self.min_mapq == 0
+            && self.min_read_len == 0
+            && self.max_read_len.is_none()
+            && self.min_abs_tlen == 0
+            && self.max_abs_tlen.is_none()
+            && self.ref_id.is_none()
+    }
+
+    /// Evaluates the filter directly on a raw BAM record payload (returns `false` if `rec.len() < 32`).
     #[inline(always)]
     pub fn matches_raw_head(self, rec: &[u8]) -> bool {
-        debug_assert!(rec.len() >= 32);
+        if rec.len() < 32 {
+            return false;
+        }
         let flags = u16::from_le_bytes([rec[14], rec[15]]);
         if (flags & self.exclude_flags) != 0 {
             return false;
@@ -104,10 +185,38 @@ impl RecordFilter {
                 return false;
             }
         }
+        if let Some(target_tid) = self.ref_id {
+            let tid = i32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]);
+            if tid != target_tid {
+                return false;
+            }
+        }
+        if self.min_read_len > 0 || self.max_read_len.is_some() {
+            let l_seq = u32::from_le_bytes([rec[16], rec[17], rec[18], rec[19]]);
+            if l_seq < self.min_read_len {
+                return false;
+            }
+            if let Some(max_len) = self.max_read_len
+                && l_seq > max_len
+            {
+                return false;
+            }
+        }
+        if self.min_abs_tlen > 0 || self.max_abs_tlen.is_some() {
+            let tlen = i32::from_le_bytes([rec[28], rec[29], rec[30], rec[31]]).unsigned_abs();
+            if tlen < self.min_abs_tlen {
+                return false;
+            }
+            if let Some(max_tlen) = self.max_abs_tlen
+                && tlen > max_tlen
+            {
+                return false;
+            }
+        }
         true
     }
 
-    /// Evaluates the filter on decoded SAM `Flags` and `Option<MappingQuality>`.
+    /// Evaluates all flag and MAPQ predicates on decoded fields (legacy helper; preserves compatibility).
     #[inline(always)]
     pub fn matches_fields(self, flags: Flags, mapq: Option<MappingQuality>) -> bool {
         let bits = flags.bits();
@@ -132,5 +241,79 @@ impl RecordFilter {
             }
         }
         true
+    }
+
+    /// Evaluates all predicates on decoded SAM fields.
+    #[inline]
+    pub fn matches_decoded(
+        self,
+        flags: Flags,
+        mapq: Option<MappingQuality>,
+        ref_id: Option<usize>,
+        read_len: usize,
+        tlen: i32,
+    ) -> bool {
+        let bits = flags.bits();
+        if (bits & self.exclude_flags) != 0 {
+            return false;
+        }
+        if (bits & self.include_flags) != self.include_flags {
+            return false;
+        }
+        if self.min_mapq > 0 {
+            match mapq {
+                None => {
+                    if self.exclude_missing_mapq {
+                        return false;
+                    }
+                }
+                Some(q) => {
+                    if q.get() < self.min_mapq {
+                        return false;
+                    }
+                }
+            }
+        }
+        if let Some(target_tid) = self.ref_id {
+            let tid = match ref_id {
+                Some(id) => i32::try_from(id).unwrap_or(-2),
+                None => -1,
+            };
+            if tid != target_tid {
+                return false;
+            }
+        }
+        let l_seq = u32::try_from(read_len).unwrap_or(u32::MAX);
+        if l_seq < self.min_read_len {
+            return false;
+        }
+        if let Some(max_len) = self.max_read_len
+            && l_seq > max_len
+        {
+            return false;
+        }
+        let abs_t = tlen.unsigned_abs();
+        if abs_t < self.min_abs_tlen {
+            return false;
+        }
+        if let Some(max_tlen) = self.max_abs_tlen
+            && abs_t > max_tlen
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Evaluates every predicate directly against a [`RecordRef`].
+    #[inline]
+    pub fn matches_record_ref(self, rec: &RecordRef<'_>) -> bool {
+        let ref_id = rec.reference_sequence_id().and_then(Result::ok);
+        self.matches_decoded(
+            rec.flags(),
+            rec.mapping_quality(),
+            ref_id,
+            rec.sequence().len(),
+            rec.template_length(),
+        )
     }
 }

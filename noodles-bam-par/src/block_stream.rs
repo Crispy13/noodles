@@ -1,16 +1,15 @@
 //! Zero-copy per-worker BGZF block streamer (`Pread` and optional Unix `Mmap`).
 
-use std::{
-    fs::File,
-    io,
-    sync::Arc,
-};
+use std::{fs::File, io, sync::Arc};
 
 use libdeflater::{Crc, Decompressor};
 use noodles_bam::RecordRef;
 use noodles_bgzf::VirtualPosition;
 
-use crate::filter::RecordFilter;
+use crate::{
+    filter::RecordFilter,
+    progress::{CancelToken, Progress},
+};
 
 pub(crate) const COMP_READAHEAD_BYTES: usize = 256 * 1024;
 pub(crate) const MAX_BGZF_BLOCK_SIZE: usize = 65_536;
@@ -20,7 +19,7 @@ pub(crate) const MAX_SANE_BAM_RECORD_SIZE: usize = 512 * 1024 * 1024;
 /// Compressed file I/O strategy used by [`BlockStream`] and [`ParallelReader`](crate::ParallelReader).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum IoMode {
-    /// Positional read-at syscalls (`pread` on Unix) into a 256 KiB L2-resident read-ahead buffer.
+    /// Positional read-at syscalls (`pread` on Unix) into a bounded (64–256 KiB) read-ahead buffer.
     /// Safe against concurrent file truncation and works on all filesystems.
     #[default]
     Pread,
@@ -208,6 +207,14 @@ impl BlockSource {
     }
 }
 
+#[inline(always)]
+fn le_u32(slice: &[u8]) -> io::Result<u32> {
+    let b: [u8; 4] = slice
+        .try_into()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "truncated u32"))?;
+    Ok(u32::from_le_bytes(b))
+}
+
 /// Parses the BGZF member header at `slice[0..]` without decompressing the payload.
 /// Returns `Ok((block_total_bytes, deflate_start, deflate_end, expected_crc, isize))`.
 #[inline]
@@ -255,14 +262,12 @@ pub(crate) fn parse_bgzf_header(
         epos += 4 + slen;
     }
 
-    let block_total = bsize
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("BGZF block missing BC subfield at offset {coffset}"),
-            )
-        })?
-        + 1;
+    let block_total = bsize.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("BGZF block missing BC subfield at offset {coffset}"),
+        )
+    })? + 1;
 
     if block_total < extra_end + 8 || block_total > MAX_BGZF_BLOCK_SIZE {
         return Err(io::Error::new(
@@ -278,10 +283,8 @@ pub(crate) fn parse_bgzf_header(
     }
 
     let deflate_end = block_total - 8;
-    let expected_crc =
-        u32::from_le_bytes(slice[deflate_end..deflate_end + 4].try_into().unwrap());
-    let isize =
-        u32::from_le_bytes(slice[deflate_end + 4..block_total].try_into().unwrap()) as usize;
+    let expected_crc = le_u32(&slice[deflate_end..deflate_end + 4])?;
+    let isize = le_u32(&slice[deflate_end + 4..block_total])? as usize;
 
     if isize > MAX_BGZF_BLOCK_SIZE {
         return Err(io::Error::new(
@@ -334,17 +337,27 @@ pub(crate) fn inflate_bgzf_slice(
     Ok((block_total, isize))
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LoadStatus {
+    Loaded,
+    Eof,
+    Cancelled,
+}
+
 /// Per-worker reusable BGZF reader that streams [`RecordRef`] directly from
-/// a 64 KiB block buffer using either positional `pread` or `mmap` I/O.
+/// a 64 KiB block buffer using either adaptive positional `pread` or `mmap` I/O.
 pub struct BlockStream {
     source: BlockSource,
     file_len: u64,
     verify_crc: bool,
     filter: RecordFilter,
+    cancel: Option<CancelToken>,
+    call_cancel: Option<CancelToken>,
+    progress: Option<Arc<Progress>>,
     comp_buf: Vec<u8>,
     comp_file_pos: u64,
     comp_valid: usize,
-    uncomp_buf: Box<[u8; MAX_BGZF_BLOCK_SIZE]>,
+    uncomp_buf: Vec<u8>,
     uncomp_len: usize,
     uoffset: usize,
     block_coffset: u64,
@@ -358,7 +371,7 @@ impl BlockStream {
     /// Creates a new reusable stream over an opened file handle using [`IoMode::Pread`].
     pub fn new(file: Arc<File>, file_len: u64, verify_crc: bool) -> io::Result<Self> {
         let source = BlockSource::open(file, file_len, IoMode::Pread)?;
-        Self::from_source(source, verify_crc, RecordFilter::all())
+        Self::from_source(source, verify_crc, RecordFilter::all(), None, None, None)
     }
 
     /// Creates a new reusable stream with explicit [`IoMode`] and [`RecordFilter`].
@@ -370,13 +383,16 @@ impl BlockStream {
         filter: RecordFilter,
     ) -> io::Result<Self> {
         let source = BlockSource::open(file, file_len, io_mode)?;
-        Self::from_source(source, verify_crc, filter)
+        Self::from_source(source, verify_crc, filter, None, None, None)
     }
 
     pub(crate) fn from_source(
         source: BlockSource,
         verify_crc: bool,
         filter: RecordFilter,
+        cancel: Option<CancelToken>,
+        call_cancel: Option<CancelToken>,
+        progress: Option<Arc<Progress>>,
     ) -> io::Result<Self> {
         let file_len = source.file_len();
         let comp_buf = if source.is_mmap() {
@@ -385,20 +401,18 @@ impl BlockStream {
             vec![0u8; COMP_READAHEAD_BYTES]
         };
 
-        let uncomp_buf = vec![0u8; MAX_BGZF_BLOCK_SIZE]
-            .into_boxed_slice()
-            .try_into()
-            .expect("fixed 64 KiB BGZF buffer");
-
         Ok(Self {
             source,
             file_len,
             verify_crc,
             filter,
+            cancel,
+            call_cancel,
+            progress,
             comp_buf,
             comp_file_pos: 0,
             comp_valid: 0,
-            uncomp_buf,
+            uncomp_buf: vec![0u8; MAX_BGZF_BLOCK_SIZE],
             uncomp_len: 0,
             uoffset: 0,
             block_coffset: 0,
@@ -412,6 +426,16 @@ impl BlockStream {
     /// Updates the pushed-down 32-byte header [`RecordFilter`].
     pub fn set_filter(&mut self, filter: RecordFilter) {
         self.filter = filter;
+    }
+
+    /// Attaches a cooperative [`CancelToken`].
+    pub fn set_cancel(&mut self, cancel: Option<CancelToken>) {
+        self.cancel = cancel;
+    }
+
+    /// Attaches a shared [`Progress`] counter updated once per BGZF block.
+    pub fn set_progress(&mut self, progress: Option<Arc<Progress>>) {
+        self.progress = progress;
     }
 
     /// Streams all matching BAM records in `[start, end)` to `f` in file order.
@@ -433,7 +457,7 @@ impl BlockStream {
 
     /// Streams matching BAM records in `[start, end)` until `end` is reached or `f` returns `Ok(false)`.
     ///
-    /// Returns `Ok(true)` if the range completed normally, or `Ok(false)` if stopped early.
+    /// Returns `Ok(true)` if the range completed normally, or `Ok(false)` if stopped early / cancelled.
     pub fn stream_range_while<F>(
         &mut self,
         start: VirtualPosition,
@@ -443,15 +467,44 @@ impl BlockStream {
     where
         F: FnMut(RecordRef<'_>) -> io::Result<bool>,
     {
+        self.stream_raw_while(start, end, |_, rec| f(rec))
+    }
+
+    #[inline(always)]
+    fn is_cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(CancelToken::is_cancelled)
+            || self
+                .call_cancel
+                .as_ref()
+                .is_some_and(CancelToken::is_cancelled)
+    }
+
+    /// Streams matching BAM records in `[start, end)` passing both the raw validated slice
+    /// (for 1-copy [`RawRecord`](crate::RawRecord) construction) and zero-copy [`RecordRef`].
+    pub fn stream_raw_while<F>(
+        &mut self,
+        start: VirtualPosition,
+        end: VirtualPosition,
+        mut f: F,
+    ) -> io::Result<bool>
+    where
+        F: FnMut(&[u8], RecordRef<'_>) -> io::Result<bool>,
+    {
         if start >= end {
             return Ok(true);
         }
+        if self.is_cancelled() {
+            return Ok(false);
+        }
 
+        let end_hint_c = end.compressed().min(self.file_len);
         let start_c = start.compressed();
-        if (!self.block_loaded || self.block_coffset != start_c)
-            && !self.load_block_at(start_c)?
-        {
-            return Ok(true);
+        if !self.block_loaded || self.block_coffset != start_c {
+            match self.load_block_at(start_c, end_hint_c)? {
+                LoadStatus::Loaded => {}
+                LoadStatus::Eof => return Ok(true),
+                LoadStatus::Cancelled => return Ok(false),
+            }
         }
 
         let start_u = usize::from(start.uncompressed());
@@ -468,16 +521,24 @@ impl BlockStream {
 
         let filter = self.filter;
         let check_filter = !filter.is_noop();
+        let mut blk_passed = 0u64;
+        let mut blk_filtered = 0u64;
 
         loop {
             while self.uoffset == self.uncomp_len {
+                self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
+                if self.is_cancelled() {
+                    return Ok(false);
+                }
                 let next_c = self.next_block_coffset;
                 let next_vpos = VirtualPosition::new(next_c, 0).unwrap_or(VirtualPosition::MAX);
                 if next_vpos >= end || next_c >= self.file_len {
                     return Ok(true);
                 }
-                if !self.load_block_at(next_c)? {
-                    return Ok(true);
+                match self.load_block_at(next_c, end_hint_c)? {
+                    LoadStatus::Loaded => {}
+                    LoadStatus::Eof => return Ok(true),
+                    LoadStatus::Cancelled => return Ok(false),
                 }
             }
 
@@ -490,16 +551,12 @@ impl BlockStream {
             let cur_vpos =
                 VirtualPosition::new(self.block_coffset, cur_u16).unwrap_or(VirtualPosition::MAX);
             if cur_vpos >= end {
+                self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
                 return Ok(true);
             }
 
-            // Fast zero-copy path: full record sits inside active 64 KiB block.
             if self.uoffset + 4 <= self.uncomp_len {
-                let bs = u32::from_le_bytes(
-                    self.uncomp_buf[self.uoffset..self.uoffset + 4]
-                        .try_into()
-                        .unwrap(),
-                ) as usize;
+                let bs = le_u32(&self.uncomp_buf[self.uoffset..self.uoffset + 4])? as usize;
                 if self.uoffset + 4 + bs <= self.uncomp_len {
                     let rec_start = self.uoffset + 4;
                     let rec_end = rec_start + bs;
@@ -516,22 +573,41 @@ impl BlockStream {
                         ));
                     }
                     if check_filter && !filter.matches_raw_head(rec_slice) {
+                        blk_filtered += 1;
                         continue;
                     }
                     validate_bam_record_bounds(rec_slice)?;
                     let rec = RecordRef::new(rec_slice).ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidData, "BAM record shorter than 32 bytes")
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "BAM record shorter than 32 bytes",
+                        )
                     })?;
-                    if !f(rec)? {
-                        return Ok(false);
+                    blk_passed += 1;
+                    match f(rec_slice, rec) {
+                        Ok(true) => continue,
+                        Ok(false) => {
+                            self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
+                            return Ok(false);
+                        }
+                        Err(e) => {
+                            self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
+                            return Err(e);
+                        }
                     }
-                    continue;
                 }
             }
 
-            // Slow spill path: `block_size` or body straddles BGZF block boundaries.
             let mut bs_buf = [0u8; 4];
-            self.read_exact_across_blocks(&mut bs_buf)?;
+            if !self.read_exact_across_blocks(
+                &mut bs_buf,
+                end_hint_c,
+                &mut blk_passed,
+                &mut blk_filtered,
+            )? {
+                self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
+                return Ok(false);
+            }
             let bs = u32::from_le_bytes(bs_buf) as usize;
             if !(MIN_BAM_RECORD_SIZE..=MAX_SANE_BAM_RECORD_SIZE).contains(&bs) {
                 return Err(io::Error::new(
@@ -541,40 +617,88 @@ impl BlockStream {
             }
             let mut spill = std::mem::take(&mut self.spill_buf);
             spill.resize(bs, 0);
-            if let Err(e) = self.read_exact_across_blocks(&mut spill) {
-                self.spill_buf = spill;
-                return Err(e);
+            match self.read_exact_across_blocks(
+                &mut spill,
+                end_hint_c,
+                &mut blk_passed,
+                &mut blk_filtered,
+            ) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.spill_buf = spill;
+                    self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
+                    return Ok(false);
+                }
+                Err(e) => {
+                    self.spill_buf = spill;
+                    return Err(e);
+                }
             }
             if check_filter && !filter.matches_raw_head(&spill) {
                 self.spill_buf = spill;
+                blk_filtered += 1;
                 continue;
             }
             if let Err(e) = validate_bam_record_bounds(&spill) {
                 self.spill_buf = spill;
                 return Err(e);
             }
+            blk_passed += 1;
             let rec_res = {
                 let rec = RecordRef::new(&spill).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "BAM record shorter than 32 bytes")
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "BAM record shorter than 32 bytes",
+                    )
                 })?;
-                f(rec)
+                f(&spill, rec)
             };
             self.spill_buf = spill;
-            if !rec_res? {
-                return Ok(false);
+            match rec_res {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
+                    return Ok(false);
+                }
+                Err(e) => {
+                    self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
+                    return Err(e);
+                }
             }
         }
     }
 
-    fn read_exact_across_blocks(&mut self, mut dst: &mut [u8]) -> io::Result<()> {
+    #[inline]
+    fn flush_record_progress(&self, passed: &mut u64, filtered: &mut u64) {
+        if (*passed > 0 || *filtered > 0)
+            && let Some(p) = &self.progress
+        {
+            p.add_records(*passed, *filtered);
+        }
+        *passed = 0;
+        *filtered = 0;
+    }
+
+    fn read_exact_across_blocks(
+        &mut self,
+        mut dst: &mut [u8],
+        end_hint_c: u64,
+        blk_passed: &mut u64,
+        blk_filtered: &mut u64,
+    ) -> io::Result<bool> {
         while !dst.is_empty() {
             while self.uoffset == self.uncomp_len {
+                self.flush_record_progress(blk_passed, blk_filtered);
                 let next_c = self.next_block_coffset;
-                if !self.load_block_at(next_c)? {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "unexpected EOF inside BAM record",
-                    ));
+                match self.load_block_at(next_c, end_hint_c)? {
+                    LoadStatus::Loaded => {}
+                    LoadStatus::Cancelled => return Ok(false),
+                    LoadStatus::Eof => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "unexpected EOF inside BAM record",
+                        ));
+                    }
                 }
             }
             let avail = self.uncomp_len - self.uoffset;
@@ -583,13 +707,16 @@ impl BlockStream {
             self.uoffset += take;
             dst = &mut dst[take..];
         }
-        Ok(())
+        Ok(true)
     }
 
-    fn load_block_at(&mut self, coffset: u64) -> io::Result<bool> {
+    fn load_block_at(&mut self, coffset: u64, end_hint_c: u64) -> io::Result<LoadStatus> {
         if coffset >= self.file_len {
             self.block_loaded = false;
-            return Ok(false);
+            return Ok(LoadStatus::Eof);
+        }
+        if self.is_cancelled() {
+            return Ok(LoadStatus::Cancelled);
         }
 
         let (block_total, isize) = match &self.source {
@@ -600,33 +727,37 @@ impl BlockStream {
                     slice,
                     coffset,
                     &mut self.decompressor,
-                    &mut *self.uncomp_buf,
+                    &mut self.uncomp_buf,
                     self.verify_crc,
                 )?
             }
             BlockSource::File { .. } => {
-                self.ensure_comp_window(coffset)?;
+                self.ensure_comp_window(coffset, end_hint_c)?;
                 let buf_off = (coffset - self.comp_file_pos) as usize;
                 let slice = &self.comp_buf[buf_off..self.comp_valid];
                 inflate_bgzf_slice(
                     slice,
                     coffset,
                     &mut self.decompressor,
-                    &mut *self.uncomp_buf,
+                    &mut self.uncomp_buf,
                     self.verify_crc,
                 )?
             }
         };
+
+        if let Some(p) = &self.progress {
+            p.add_block(block_total as u64, 0, 0);
+        }
 
         self.block_coffset = coffset;
         self.next_block_coffset = coffset + block_total as u64;
         self.uncomp_len = isize;
         self.uoffset = 0;
         self.block_loaded = true;
-        Ok(true)
+        Ok(LoadStatus::Loaded)
     }
 
-    fn ensure_comp_window(&mut self, coffset: u64) -> io::Result<()> {
+    fn ensure_comp_window(&mut self, coffset: u64, end_hint_c: u64) -> io::Result<()> {
         let win_end = self.comp_file_pos + self.comp_valid as u64;
         if self.comp_valid > 0 && coffset >= self.comp_file_pos && coffset < win_end {
             let avail = (win_end - coffset) as usize;
@@ -635,7 +766,14 @@ impl BlockStream {
             }
         }
 
-        let filled = self.source.read_window(coffset, &mut self.comp_buf)?;
+        let desired = end_hint_c
+            .saturating_sub(coffset)
+            .saturating_add(MAX_BGZF_BLOCK_SIZE as u64)
+            .clamp(MAX_BGZF_BLOCK_SIZE as u64, self.comp_buf.len() as u64)
+            as usize;
+        let filled = self
+            .source
+            .read_window(coffset, &mut self.comp_buf[..desired])?;
         self.comp_file_pos = coffset;
         self.comp_valid = filled;
         Ok(())
@@ -647,7 +785,10 @@ pub(crate) fn validate_bam_record_bounds(rec: &[u8]) -> io::Result<()> {
     if rec.len() < MIN_BAM_RECORD_SIZE {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("BAM record length {} smaller than 32-byte header", rec.len()),
+            format!(
+                "BAM record length {} smaller than 32-byte header",
+                rec.len()
+            ),
         ));
     }
 

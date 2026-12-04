@@ -1,0 +1,175 @@
+//! Single-copy owned BAM record ([`RawRecord`]) with zero-decode [`RecordRef`] and [`bam::Record`] conversions.
+
+use std::io::{self, Cursor, Read};
+
+use bstr::BStr;
+use noodles_bam::{self as bam, Record, RecordRef};
+use noodles_core::Position;
+use noodles_sam::{
+    self as sam,
+    alignment::record::{Flags, MappingQuality},
+};
+
+use crate::block_stream::validate_bam_record_bounds;
+
+static FALLBACK_EMPTY_RECORD: [u8; 34] = [
+    0xff, 0xff, 0xff, 0xff, // ref_id = -1
+    0xff, 0xff, 0xff, 0xff, // pos = -1
+    0x02, // l_read_name = 2
+    0xff, // mapq = 255
+    0x48, 0x12, // bin
+    0x00, 0x00, // n_cigar_op = 0
+    0x04, 0x00, // flag = UNMAPPED
+    0x00, 0x00, 0x00, 0x00, // l_seq = 0
+    0xff, 0xff, 0xff, 0xff, // next_ref_id = -1
+    0xff, 0xff, 0xff, 0xff, // next_pos = -1
+    0x00, 0x00, 0x00, 0x00, // tlen = 0
+    b'*', 0x00, // read_name
+];
+
+/// Single-copy owned BAM binary record (`block_size` omitted, matching [`RecordRef`] framing).
+///
+/// # Examples
+///
+/// ```
+/// use noodles_bam_par::RawRecord;
+///
+/// let raw = [
+///     0xff, 0xff, 0xff, 0xff, // ref_id = -1
+///     0xff, 0xff, 0xff, 0xff, // pos = -1
+///     0x02, // l_read_name = 2
+///     0xff, // mapq = 255
+///     0x48, 0x12, // bin
+///     0x00, 0x00, // n_cigar_op = 0
+///     0x04, 0x00, // flag = UNMAPPED
+///     0x00, 0x00, 0x00, 0x00, // l_seq = 0
+///     0xff, 0xff, 0xff, 0xff, // next_ref_id = -1
+///     0xff, 0xff, 0xff, 0xff, // next_pos = -1
+///     0x00, 0x00, 0x00, 0x00, // tlen = 0
+///     b'*', 0x00, // read_name
+/// ];
+///
+/// let owned = RawRecord::from_raw_bytes(&raw)?;
+/// assert!(owned.as_record_ref().flags().is_unmapped());
+///
+/// let bam_rec = owned.to_bam_record()?;
+/// assert!(bam_rec.flags().is_unmapped());
+/// # Ok::<_, std::io::Error>(())
+/// ```
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RawRecord(Vec<u8>);
+
+impl RawRecord {
+    /// Validates and clones raw BAM record bytes into an owned [`RawRecord`].
+    pub fn from_raw_bytes(bytes: &[u8]) -> io::Result<Self> {
+        validate_bam_record_bounds(bytes)?;
+        Ok(Self(bytes.to_vec()))
+    }
+
+    /// Reuses an existing buffer to store a copy of validated raw BAM record bytes.
+    pub fn copy_from_slice(&mut self, bytes: &[u8]) -> io::Result<()> {
+        validate_bam_record_bounds(bytes)?;
+        self.0.clear();
+        self.0.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    /// Returns the raw BAM binary payload (`refID..aux`).
+    #[inline(always)]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// Borrows this owned record as a zero-copy [`RecordRef`].
+    #[inline]
+    pub fn as_record_ref(&self) -> RecordRef<'_> {
+        RecordRef::new(&self.0).unwrap_or_else(|| {
+            RecordRef::new(&FALLBACK_EMPTY_RECORD).unwrap_or_else(|| unreachable!())
+        })
+    }
+
+    /// Converts into an owned [`noodles_bam::Record`] via single binary framing read (no field decode/re-encode).
+    pub fn to_bam_record(&self) -> io::Result<Record> {
+        let len_u32 = u32::try_from(self.0.len()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "BAM record exceeds u32::MAX")
+        })?;
+        let mut rec = Record::default();
+        let chain = Cursor::new(len_u32.to_le_bytes()).chain(Cursor::new(self.0.as_slice()));
+        let mut reader = bam::io::Reader::from(chain);
+        let n = reader.read_record(&mut rec)?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "empty BAM raw record",
+            ));
+        }
+        Ok(rec)
+    }
+
+    /// Consumes this wrapper and returns the inner binary vector.
+    pub fn into_vec(self) -> Vec<u8> {
+        self.0
+    }
+}
+
+impl Default for RawRecord {
+    fn default() -> Self {
+        Self(FALLBACK_EMPTY_RECORD.to_vec())
+    }
+}
+
+impl sam::alignment::Record for RawRecord {
+    fn name(&self) -> Option<&BStr> {
+        self.as_record_ref().name()
+    }
+
+    fn flags(&self) -> io::Result<Flags> {
+        Ok(self.as_record_ref().flags())
+    }
+
+    fn reference_sequence_id<'r, 'h: 'r>(
+        &'r self,
+        _: &'h sam::Header,
+    ) -> Option<io::Result<usize>> {
+        self.as_record_ref().reference_sequence_id()
+    }
+
+    fn alignment_start(&self) -> Option<io::Result<Position>> {
+        self.as_record_ref().alignment_start()
+    }
+
+    fn mapping_quality(&self) -> Option<io::Result<MappingQuality>> {
+        self.as_record_ref().mapping_quality().map(Ok)
+    }
+
+    fn cigar(&self) -> Box<dyn sam::alignment::record::Cigar + '_> {
+        Box::new(self.as_record_ref().cigar())
+    }
+
+    fn mate_reference_sequence_id<'r, 'h: 'r>(
+        &'r self,
+        _: &'h sam::Header,
+    ) -> Option<io::Result<usize>> {
+        self.as_record_ref().mate_reference_sequence_id()
+    }
+
+    fn mate_alignment_start(&self) -> Option<io::Result<Position>> {
+        self.as_record_ref().mate_alignment_start()
+    }
+
+    fn template_length(&self) -> io::Result<i32> {
+        Ok(self.as_record_ref().template_length())
+    }
+
+    fn sequence(&self) -> Box<dyn sam::alignment::record::Sequence + '_> {
+        Box::new(self.as_record_ref().sequence())
+    }
+
+    fn quality_scores(&self) -> Box<dyn sam::alignment::record::QualityScores + '_> {
+        Box::new(self.as_record_ref().quality_scores())
+    }
+
+    fn data(&self) -> Box<dyn sam::alignment::record::Data<'_> + '_> {
+        Box::new(self.as_record_ref().data())
+    }
+}

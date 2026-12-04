@@ -1,6 +1,7 @@
-//! Zero-alloc read-driven flat-array CIGAR-walking parallel pileup & WES BED benchmark.
+//! Fair reusable-scratch CIGAR-walking parallel pileup & Tumor/Normal `MultiBamReader` benchmark.
 
 use std::{
+    collections::HashMap,
     env,
     fs::{self, File},
     io,
@@ -9,12 +10,12 @@ use std::{
 };
 
 use noodles_bam_par::{
-    IoMode, ParallelReader, PlanConfig, RecordFilter,
-    bam::{self, RecordRef, bai},
+    IoMode, MultiBamReader, ParallelReader, PlanConfig, RecordFilter, bam,
+    discover_associated_index,
 };
 use noodles_bgzf as bgzf;
 use noodles_core::{Position, Region};
-use noodles_sam::alignment::record::cigar::op::Kind;
+use noodles_sam::alignment::record::Flags;
 use rayon::prelude::*;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -32,7 +33,6 @@ struct PileupSummary {
     total_ins: u64,
 }
 
-// Map 4-bit BAM nibble (`=ACMGRSVTWYHKDBN`) to index `0=A, 1=C, 2=G, 3=T, 4=N`.
 const NIBBLE_TO_BASE: [usize; 16] = [4, 0, 1, 4, 2, 4, 4, 4, 3, 4, 4, 4, 4, 4, 4, 4];
 
 #[inline(always)]
@@ -40,6 +40,11 @@ fn bam_nibble_base(raw: &[u8], i: usize) -> usize {
     let byte = raw[i >> 1];
     let nibble = if (i & 1) == 0 { byte >> 4 } else { byte & 0x0F };
     NIBBLE_TO_BASE[usize::from(nibble)]
+}
+
+fn median(mut values: Vec<f64>) -> f64 {
+    values.sort_by(f64::total_cmp);
+    values[values.len() / 2]
 }
 
 fn peak_rss_mb() -> Option<f64> {
@@ -53,29 +58,30 @@ fn peak_rss_mb() -> Option<f64> {
     None
 }
 
-/// Zero-allocation fast path walking `RecordRef` raw CIGAR + 4-bit sequence bytes directly.
+/// Shared CIGAR-walking pileup kernel invoked identically by stock `bam::Record` and `ParallelReader` `RecordRef`.
+#[allow(clippy::too_many_arguments)]
 #[inline]
-fn accumulate_cigar_pileup_ref(
-    rec: &RecordRef<'_>,
+fn accumulate_cigar_pileup_raw(
+    start_pos: Option<io::Result<Position>>,
+    flags: Flags,
+    seq_raw: &[u8],
+    seq_len: usize,
+    cigar_raw: &[u8],
     emit_start: usize,
     emit_end: usize,
     cols: &mut [PileupCol],
 ) -> io::Result<()> {
-    let Some(start_pos) = rec.alignment_start().transpose()? else {
+    let Some(start_pos) = start_pos.transpose()? else {
         return Ok(());
     };
-    let flags = rec.flags();
     if flags.is_unmapped() || flags.is_duplicate() || flags.is_secondary() {
         return Ok(());
     }
 
     let mut ref_pos = start_pos.get();
     let mut read_pos = 0usize;
-    let seq = rec.sequence();
-    let seq_raw = seq.as_bytes();
-    let seq_len = seq.len();
 
-    let (ops, []) = rec.cigar().as_bytes().as_chunks::<4>() else {
+    let (ops, []) = cigar_raw.as_chunks::<4>() else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid CIGAR byte length",
@@ -87,7 +93,6 @@ fn accumulate_cigar_pileup_ref(
         let code = word & 0x0F;
         let len = (word >> 4) as usize;
         match code {
-            // M, =, X
             0 | 7 | 8 => {
                 if len > 0 {
                     let seg_end = ref_pos + len - 1;
@@ -108,18 +113,13 @@ fn accumulate_cigar_pileup_ref(
                 ref_pos += len;
                 read_pos += len;
             }
-            // I
             1 => {
                 if ref_pos >= emit_start && ref_pos <= emit_end {
                     cols[ref_pos - emit_start].ins += 1;
                 }
                 read_pos += len;
             }
-            // S
-            4 => {
-                read_pos += len;
-            }
-            // D
+            4 => read_pos += len,
             2 => {
                 if len > 0 {
                     let seg_end = ref_pos + len - 1;
@@ -133,11 +133,7 @@ fn accumulate_cigar_pileup_ref(
                 }
                 ref_pos += len;
             }
-            // N
-            3 => {
-                ref_pos += len;
-            }
-            // H, P
+            3 => ref_pos += len,
             5 | 6 => {}
             _ => {
                 return Err(io::Error::new(
@@ -145,80 +141,6 @@ fn accumulate_cigar_pileup_ref(
                     format!("invalid BAM CIGAR op {code}"),
                 ));
             }
-        }
-    }
-
-    Ok(())
-}
-
-/// Stock `bam::Record` reference accumulator (concrete type, no `dyn` dispatch).
-#[inline]
-fn accumulate_cigar_pileup_stock(
-    rec: &bam::Record,
-    emit_start: usize,
-    emit_end: usize,
-    cols: &mut [PileupCol],
-) -> io::Result<()> {
-    let Some(start_pos) = rec.alignment_start().transpose()? else {
-        return Ok(());
-    };
-    let flags = rec.flags();
-    if flags.is_unmapped() || flags.is_duplicate() || flags.is_secondary() {
-        return Ok(());
-    }
-
-    let mut ref_pos = start_pos.get();
-    let mut read_pos = 0usize;
-    let seq = rec.sequence();
-    let seq_raw = seq.as_bytes();
-    let seq_len = seq.len();
-
-    for op_res in rec.cigar().iter() {
-        let op = op_res?;
-        let len = op.len();
-        match op.kind() {
-            Kind::Match | Kind::SequenceMatch | Kind::SequenceMismatch => {
-                if len > 0 {
-                    let seg_end = ref_pos + len - 1;
-                    if seg_end >= emit_start && ref_pos <= emit_end {
-                        let lo = emit_start.saturating_sub(ref_pos);
-                        let hi = (emit_end - ref_pos + 1).min(len);
-                        for k in lo..hi {
-                            let ridx = read_pos + k;
-                            let b = if ridx < seq_len {
-                                bam_nibble_base(seq_raw, ridx)
-                            } else {
-                                4
-                            };
-                            cols[ref_pos + k - emit_start].bases[b] += 1;
-                        }
-                    }
-                }
-                ref_pos += len;
-                read_pos += len;
-            }
-            Kind::Insertion => {
-                if ref_pos >= emit_start && ref_pos <= emit_end {
-                    cols[ref_pos - emit_start].ins += 1;
-                }
-                read_pos += len;
-            }
-            Kind::SoftClip => read_pos += len,
-            Kind::Deletion => {
-                if len > 0 {
-                    let seg_end = ref_pos + len - 1;
-                    if seg_end >= emit_start && ref_pos <= emit_end {
-                        let lo = emit_start.saturating_sub(ref_pos);
-                        let hi = (emit_end - ref_pos + 1).min(len);
-                        for k in lo..hi {
-                            cols[ref_pos + k - emit_start].del += 1;
-                        }
-                    }
-                }
-                ref_pos += len;
-            }
-            Kind::Skip => ref_pos += len,
-            Kind::HardClip | Kind::Pad => {}
         }
     }
 
@@ -239,9 +161,74 @@ fn summarize_cols(cols: &[PileupCol]) -> PileupSummary {
     s
 }
 
+fn region_bounds(header: &noodles_sam::Header, region: &Region) -> io::Result<(usize, usize)> {
+    let tid = header
+        .reference_sequences()
+        .get_index_of(region.name())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "region contig not found"))?;
+    let contig_len = header
+        .reference_sequences()
+        .get_index(tid)
+        .map(|(_, rs)| rs.length().get())
+        .unwrap_or(0);
+    let rs = match region.start() {
+        std::ops::Bound::Included(p) => p.get(),
+        _ => 1,
+    };
+    let re = match region.end() {
+        std::ops::Bound::Included(p) => p.get().min(contig_len),
+        _ => contig_len,
+    };
+    Ok((rs, re))
+}
+
+fn run_stock_region_pileup(
+    bam_path: &str,
+    index: &bam::Index,
+    region: &Region,
+    cols_buf: Option<&mut Vec<PileupCol>>,
+) -> io::Result<(f64, PileupSummary)> {
+    let t0 = Instant::now();
+    let mut reader = File::open(bam_path).map(bam::io::Reader::new)?;
+    let header = reader.read_header()?;
+    let (rs, re) = region_bounds(&header, region)?;
+
+    let mut local_cols;
+    let cols = match cols_buf {
+        Some(v) => {
+            v.clear();
+            v.resize(re - rs + 1, PileupCol::default());
+            v
+        }
+        None => {
+            local_cols = vec![PileupCol::default(); re - rs + 1];
+            &mut local_cols
+        }
+    };
+
+    let mut rec = bam::Record::default();
+    let mut q = reader.query(&header, index, region)?;
+    while q.read_record(&mut rec)? != 0 {
+        let seq = rec.sequence();
+        accumulate_cigar_pileup_raw(
+            rec.alignment_start(),
+            rec.flags(),
+            seq.as_bytes(),
+            seq.len(),
+            rec.cigar().as_bytes(),
+            rs,
+            re,
+            cols,
+        )?;
+    }
+
+    let summary = summarize_cols(cols);
+    Ok((t0.elapsed().as_secs_f64() * 1000.0, summary))
+}
+
 fn sample_bed_regions_from_bai(
     header: &noodles_sam::Header,
-    index: &bai::Index,
+    index: &bam::bai::Index,
     target_count: usize,
 ) -> Vec<(Region, usize, usize, usize)> {
     let mut non_empty_bins = Vec::new();
@@ -280,15 +267,23 @@ fn sample_bed_regions_from_bai(
         .collect()
 }
 
+#[derive(Default)]
+struct BedTaskScratch {
+    cols: Vec<Vec<PileupCol>>,
+    idx_map: HashMap<usize, Vec<usize>>,
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args().skip(1);
     let bam_path = args.next().expect(
-        "usage: bam_par_pileup <bam_path> [--threads N] [--bed-count K] [--verify-region chr:start-end] [--mmap]",
+        "usage: bam_par_pileup <bam_path> [--threads N] [--iters N] [--bed-count K] [--verify-region chr:start-end] [--normal <normal_bam>] [--mmap]",
     );
 
     let mut threads: Option<usize> = None;
+    let mut iters: usize = 3;
     let mut bed_count = 10_000usize;
     let mut verify_region: Option<String> = None;
+    let mut normal_path: Option<String> = None;
     let mut io_mode = IoMode::Pread;
 
     while let Some(arg) = args.next() {
@@ -296,11 +291,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--threads" => {
                 threads = Some(args.next().expect("missing --threads value").parse()?);
             }
+            "--iters" => {
+                iters = args
+                    .next()
+                    .expect("missing --iters value")
+                    .parse::<usize>()?
+                    .max(1);
+            }
             "--bed-count" => {
                 bed_count = args.next().expect("missing --bed-count value").parse()?;
             }
             "--verify-region" => {
                 verify_region = Some(args.next().expect("missing --verify-region value"));
+            }
+            "--normal" => {
+                normal_path = Some(args.next().expect("missing --normal value"));
             }
             "--mmap" => io_mode = IoMode::Mmap,
             other => return Err(format!("unknown flag: {other}").into()),
@@ -308,78 +313,254 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let n_threads = threads.unwrap_or_else(rayon::current_num_threads);
-    let pileup_filter = RecordFilter::all().exclude_flags(
-        noodles_sam::alignment::record::Flags::UNMAPPED
-            | noodles_sam::alignment::record::Flags::DUPLICATE
-            | noodles_sam::alignment::record::Flags::SECONDARY,
-    );
+    let warmup = iters > 1;
+    let pileup_filter =
+        RecordFilter::all().exclude_flags(Flags::UNMAPPED | Flags::DUPLICATE | Flags::SECONDARY);
 
-    if let Some(reg_str) = verify_region {
+    // -------------------------------------------------------------------------
+    // Mode A: Paired Tumor / Normal `MultiBamReader` vs fair Stock 1T & Stock 2T
+    // -------------------------------------------------------------------------
+    if let Some(norm_bam) = normal_path {
+        let reg_str = verify_region
+            .as_deref()
+            .unwrap_or("chr20:1-20000000")
+            .to_string();
         let region: Region = reg_str.parse()?;
-        let t_stock = Instant::now();
-        let mut stock_reader = File::open(&bam_path).map(bam::io::Reader::new)?;
-        let header = stock_reader.read_header()?;
-        let bai_path = {
-            let p1 = std::path::Path::new(&bam_path).with_added_extension("bai");
-            if p1.exists() {
-                p1
-            } else {
-                std::path::Path::new(&bam_path).with_extension("bai")
-            }
-        };
-        let index = Arc::new(bai::fs::read(&bai_path)?);
+        let t_index = Arc::new(discover_associated_index(&bam_path)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("no associated .bai/.csi index found for {bam_path}"),
+            )
+        })?);
+        let n_index = Arc::new(discover_associated_index(&norm_bam)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("no associated .bai/.csi index found for {norm_bam}"),
+            )
+        })?);
 
-        let tid = header
-            .reference_sequences()
-            .get_index_of(region.name())
-            .ok_or("region contig not found")?;
-        let contig_len = header
-            .reference_sequences()
-            .get_index(tid)
-            .unwrap()
-            .1
-            .length()
-            .get();
-        let rs = match region.start() {
-            std::ops::Bound::Included(p) => p.get(),
-            _ => 1,
-        };
-        let re = match region.end() {
-            std::ops::Bound::Included(p) => p.get().min(contig_len),
-            _ => contig_len,
-        };
-        let mut stock_cols = vec![PileupCol::default(); re - rs + 1];
-        for res in stock_reader.query(&header, &*index, &region)?.records() {
-            let rec = res?;
-            accumulate_cigar_pileup_stock(&rec, rs, re, &mut stock_cols)?;
+        struct TnScratch {
+            t_cols: Vec<PileupCol>,
+            n_cols: Vec<PileupCol>,
         }
-        let stock_ms = t_stock.elapsed().as_secs_f64() * 1000.0;
-        let stock_sum = summarize_cols(&stock_cols);
-        println!(
-            "[stock 1T query pileup {reg_str}] time={stock_ms:.1} ms | covered={} depth={} del={} ins={}",
-            stock_sum.covered_bases, stock_sum.total_depth, stock_sum.total_del, stock_sum.total_ins
-        );
 
-        let t_par = Instant::now();
-        let par = ParallelReader::builder(&bam_path)
-            .index(Arc::clone(&index))
+        let run_paired_par = || -> io::Result<(f64, usize, PileupSummary, PileupSummary)> {
+            let t0 = Instant::now();
+            let tumor = ParallelReader::builder(&bam_path)
+                .index(t_index.clone())
+                .threads(n_threads)
+                .io_mode(io_mode)
+                .filter(pileup_filter)
+                .plan_config(PlanConfig::default().with_target_chunk_bytes(2 * 1024 * 1024))
+                .build()?;
+            let normal = ParallelReader::builder(&norm_bam)
+                .index(n_index.clone())
+                .threads(n_threads)
+                .io_mode(io_mode)
+                .filter(pileup_filter)
+                .plan_config(PlanConfig::default().with_target_chunk_bytes(2 * 1024 * 1024))
+                .build()?;
+            let multi = MultiBamReader::new(vec![tumor, normal])?;
+
+            let per_win = multi.par_windows_with(
+                Some(std::slice::from_ref(&region)),
+                || TnScratch {
+                    t_cols: Vec::new(),
+                    n_cols: Vec::new(),
+                },
+                |scratch, task, streams| {
+                    let es = task.emit_interval.start().unwrap().get();
+                    let ee = task.emit_interval.end().unwrap().get();
+                    let len = ee - es + 1;
+                    scratch.t_cols.clear();
+                    scratch.t_cols.resize(len, PileupCol::default());
+                    scratch.n_cols.clear();
+                    scratch.n_cols.resize(len, PileupCol::default());
+
+                    streams.for_each_record(0, |rec| {
+                        let seq = rec.sequence();
+                        accumulate_cigar_pileup_raw(
+                            rec.alignment_start(),
+                            rec.flags(),
+                            seq.as_bytes(),
+                            seq.len(),
+                            rec.cigar().as_bytes(),
+                            es,
+                            ee,
+                            &mut scratch.t_cols,
+                        )
+                    })?;
+                    streams.for_each_record(1, |rec| {
+                        let seq = rec.sequence();
+                        accumulate_cigar_pileup_raw(
+                            rec.alignment_start(),
+                            rec.flags(),
+                            seq.as_bytes(),
+                            seq.len(),
+                            rec.cigar().as_bytes(),
+                            es,
+                            ee,
+                            &mut scratch.n_cols,
+                        )
+                    })?;
+
+                    Ok((
+                        summarize_cols(&scratch.t_cols),
+                        summarize_cols(&scratch.n_cols),
+                    ))
+                },
+            )?;
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let wins = per_win.len();
+            let mut t_tot = PileupSummary::default();
+            let mut n_tot = PileupSummary::default();
+            for (ts, ns) in per_win {
+                t_tot.covered_bases += ts.covered_bases;
+                t_tot.total_depth += ts.total_depth;
+                t_tot.total_del += ts.total_del;
+                t_tot.total_ins += ts.total_ins;
+                n_tot.covered_bases += ns.covered_bases;
+                n_tot.total_depth += ns.total_depth;
+                n_tot.total_del += ns.total_del;
+                n_tot.total_ins += ns.total_ins;
+            }
+            Ok((elapsed_ms, wins, t_tot, n_tot))
+        };
+
+        let run_stock_1t = || -> io::Result<(f64, PileupSummary, PileupSummary)> {
+            let t0 = Instant::now();
+            let (_, ts) = run_stock_region_pileup(&bam_path, &t_index, &region, None)?;
+            let (_, ns) = run_stock_region_pileup(&norm_bam, &n_index, &region, None)?;
+            Ok((t0.elapsed().as_secs_f64() * 1000.0, ts, ns))
+        };
+
+        let run_stock_2t = || -> io::Result<(f64, PileupSummary, PileupSummary)> {
+            let t0 = Instant::now();
+            let (ts_res, ns_res) = std::thread::scope(|s| {
+                let h_t = s.spawn(|| run_stock_region_pileup(&bam_path, &t_index, &region, None));
+                let h_n = s.spawn(|| run_stock_region_pileup(&norm_bam, &n_index, &region, None));
+                (h_t.join().unwrap(), h_n.join().unwrap())
+            });
+            let (_, ts) = ts_res?;
+            let (_, ns) = ns_res?;
+            Ok((t0.elapsed().as_secs_f64() * 1000.0, ts, ns))
+        };
+
+        if warmup {
+            let _ = run_stock_2t()?;
+            let _ = run_paired_par()?;
+        }
+
+        let mut stock_1t_times = Vec::with_capacity(iters);
+        let mut stock_2t_times = Vec::with_capacity(iters);
+        let mut par_times = Vec::with_capacity(iters);
+        let mut last_wins = 0usize;
+        let mut last_t = PileupSummary::default();
+        let mut last_n = PileupSummary::default();
+
+        for _ in 0..iters {
+            let (s1_ms, s1_t, s1_n) = run_stock_1t()?;
+            let (s2_ms, s2_t, s2_n) = run_stock_2t()?;
+            let (p_ms, wins, p_t, p_n) = run_paired_par()?;
+
+            assert_eq!(
+                (p_t, p_n),
+                (s1_t, s1_n),
+                "PAIRED PARITY MISMATCH vs Stock 1T!"
+            );
+            assert_eq!(
+                (p_t, p_n),
+                (s2_t, s2_n),
+                "PAIRED PARITY MISMATCH vs Stock 2T!"
+            );
+
+            stock_1t_times.push(s1_ms);
+            stock_2t_times.push(s2_ms);
+            par_times.push(p_ms);
+            last_wins = wins;
+            last_t = p_t;
+            last_n = p_n;
+        }
+
+        let s1_med = median(stock_1t_times);
+        let s2_med = median(stock_2t_times);
+        let p_med = median(par_times);
+        let rss_str = peak_rss_mb()
+            .map(|m| format!("{m:.1} MB"))
+            .unwrap_or_else(|| "n/a".to_string());
+
+        println!(
+            "[stock paired {reg_str} | iters={iters} warmup={warmup}] 1T_seq_median={s1_med:.1} ms | 2T_concurrent_median={s2_med:.1} ms | tumor_depth={} (del={}, ins={}) | normal_depth={} (del={}, ins={})",
+            last_t.total_depth,
+            last_t.total_del,
+            last_t.total_ins,
+            last_n.total_depth,
+            last_n.total_del,
+            last_n.total_ins
+        );
+        println!(
+            "[paired MultiBamReader {reg_str} | {n_threads}T mode={io_mode:?} ({last_wins} joint wins) iters={iters}] median={p_med:.1} ms ({:.2}x vs Stock 1T, {:.2}x vs Stock 2T) | peak_rss={rss_str} | EXACT MATCH!",
+            s1_med / p_med,
+            s2_med / p_med
+        );
+        return Ok(());
+    }
+
+    // -------------------------------------------------------------------------
+    // Mode B: Single-region windowed pileup (`--verify-region`)
+    // -------------------------------------------------------------------------
+    if let Some(ref reg_str) = verify_region {
+        let region: Region = reg_str.parse()?;
+        let index = Arc::new(discover_associated_index(&bam_path)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("no associated .bai/.csi index found for {bam_path}"),
+            )
+        })?);
+
+        // 1. Dedicated full column-by-column exact parity check first.
+        let mut stock_cols = Vec::new();
+        let (_, stock_sum_check) =
+            run_stock_region_pileup(&bam_path, &index, &region, Some(&mut stock_cols))?;
+        let header_reader = File::open(&bam_path).map(bam::io::Reader::new)?;
+        let header = {
+            let mut r = header_reader;
+            r.read_header()?
+        };
+        let (rs, re) = region_bounds(&header, &region)?;
+        let par_verify = ParallelReader::builder(&bam_path)
+            .index(index.clone())
             .threads(n_threads)
             .io_mode(io_mode)
             .filter(pileup_filter)
             .plan_config(PlanConfig::default().with_target_chunk_bytes(1024 * 1024))
             .build()?;
-
-        let win_cols = par.par_windows(Some(std::slice::from_ref(&region)), |task, stream| {
-            let es = task.emit_interval.start().unwrap().get();
-            let ee = task.emit_interval.end().unwrap().get();
-            let mut cols = vec![PileupCol::default(); ee - es + 1];
-            stream.for_each_record(|rec| accumulate_cigar_pileup_ref(&rec, es, ee, &mut cols))?;
-            Ok((es, cols))
-        })?;
-        let par_ms = t_par.elapsed().as_secs_f64() * 1000.0;
-
+        let win_cols = par_verify.par_windows_with(
+            Some(std::slice::from_ref(&region)),
+            Vec::new,
+            |scratch: &mut Vec<PileupCol>, task, stream| {
+                let es = task.emit_interval.start().unwrap().get();
+                let ee = task.emit_interval.end().unwrap().get();
+                let len = ee - es + 1;
+                scratch.clear();
+                scratch.resize(len, PileupCol::default());
+                stream.for_each_record(|rec| {
+                    let seq = rec.sequence();
+                    accumulate_cigar_pileup_raw(
+                        rec.alignment_start(),
+                        rec.flags(),
+                        seq.as_bytes(),
+                        seq.len(),
+                        rec.cigar().as_bytes(),
+                        es,
+                        ee,
+                        scratch,
+                    )
+                })?;
+                Ok((es, scratch.clone()))
+            },
+        )?;
         let mut par_cols = vec![PileupCol::default(); re - rs + 1];
-        let num_windows = win_cols.len();
         for (es, cols) in win_cols {
             let off = es - rs;
             for (i, c) in cols.into_iter().enumerate() {
@@ -391,122 +572,258 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         assert_eq!(par_cols, stock_cols, "PILEUP COLUMN MISMATCH!");
+        drop(stock_cols);
+        drop(par_cols);
+
+        // 2. Fair timed benchmark: identical in-place summarization without 560 MB vector cloning.
+        let run_par_inplace = || -> io::Result<(f64, usize, PileupSummary)> {
+            let t0 = Instant::now();
+            let par = ParallelReader::builder(&bam_path)
+                .index(index.clone())
+                .threads(n_threads)
+                .io_mode(io_mode)
+                .filter(pileup_filter)
+                .plan_config(PlanConfig::default().with_target_chunk_bytes(1024 * 1024))
+                .build()?;
+            let part_sums = par.par_windows_with(
+                Some(std::slice::from_ref(&region)),
+                Vec::new,
+                |scratch: &mut Vec<PileupCol>, task, stream| {
+                    let es = task.emit_interval.start().unwrap().get();
+                    let ee = task.emit_interval.end().unwrap().get();
+                    let len = ee - es + 1;
+                    scratch.clear();
+                    scratch.resize(len, PileupCol::default());
+                    stream.for_each_record(|rec| {
+                        let seq = rec.sequence();
+                        accumulate_cigar_pileup_raw(
+                            rec.alignment_start(),
+                            rec.flags(),
+                            seq.as_bytes(),
+                            seq.len(),
+                            rec.cigar().as_bytes(),
+                            es,
+                            ee,
+                            scratch,
+                        )
+                    })?;
+                    Ok(summarize_cols(scratch))
+                },
+            )?;
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let wins = part_sums.len();
+            let mut tot = PileupSummary::default();
+            for s in part_sums {
+                tot.covered_bases += s.covered_bases;
+                tot.total_depth += s.total_depth;
+                tot.total_del += s.total_del;
+                tot.total_ins += s.total_ins;
+            }
+            Ok((elapsed_ms, wins, tot))
+        };
+
+        if warmup {
+            let _ = run_stock_region_pileup(&bam_path, &index, &region, None)?;
+            let _ = run_par_inplace()?;
+        }
+
+        let mut stock_times = Vec::with_capacity(iters);
+        let mut par_times = Vec::with_capacity(iters);
+        let mut last_wins = 0usize;
+        for _ in 0..iters {
+            let (s_ms, s_sum) = run_stock_region_pileup(&bam_path, &index, &region, None)?;
+            let (p_ms, wins, p_sum) = run_par_inplace()?;
+            assert_eq!(s_sum, stock_sum_check);
+            assert_eq!(p_sum, stock_sum_check);
+            stock_times.push(s_ms);
+            par_times.push(p_ms);
+            last_wins = wins;
+        }
+
+        let s_med = median(stock_times);
+        let p_med = median(par_times);
         println!(
-            "[parallel {n_threads}T mode={io_mode:?} par_windows ({num_windows} wins)] time={par_ms:.1} ms ({:.2}x) | EXACT 0-mismatch column parity!",
-            stock_ms / par_ms
+            "[stock 1T query.read_record {reg_str} iters={iters} warmup={warmup}] median={s_med:.1} ms | covered={} depth={} del={} ins={}",
+            stock_sum_check.covered_bases,
+            stock_sum_check.total_depth,
+            stock_sum_check.total_del,
+            stock_sum_check.total_ins
+        );
+        println!(
+            "[parallel {n_threads}T mode={io_mode:?} par_windows_with ({last_wins} wins) iters={iters}] median={p_med:.1} ms ({:.2}x) | EXACT 0-mismatch column parity!",
+            s_med / p_med
         );
     }
 
+    // -------------------------------------------------------------------------
+    // Mode C: 10,000 BED regions (`par_fetch_regions_with` vs Naive Rayon + `query.read_record`)
+    // -------------------------------------------------------------------------
     let par = ParallelReader::builder(&bam_path)
         .threads(n_threads)
         .io_mode(io_mode)
         .filter(pileup_filter)
         .build()?;
-    let index = par.index().expect(".bai index required");
-    let bed_entries = sample_bed_regions_from_bai(par.header(), index, bed_count);
+    let Some(bai_idx) = par.bai_index() else {
+        return Ok(());
+    };
+    let bed_entries = sample_bed_regions_from_bai(par.header(), bai_idx, bed_count);
     if !bed_entries.is_empty() {
         let regions: Vec<Region> = bed_entries.iter().map(|x| x.0.clone()).collect();
         let spans: Vec<(usize, usize)> = bed_entries.iter().map(|x| (x.2, x.3)).collect();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(n_threads)
+            .build()?;
 
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(n_threads).build()?;
-        let t_naive = Instant::now();
-        let naive_summary = pool.install(|| -> io::Result<PileupSummary> {
-            let parts: Vec<PileupSummary> = regions
-                .par_iter()
-                .zip(spans.par_iter())
-                .map_init(
-                    || -> io::Result<_> {
-                        let f = File::open(&bam_path)?;
-                        let dec = bgzf::io::Reader::new(f);
-                        let mut r = bam::io::Reader::from(dec);
-                        let _ = r.read_header()?;
-                        Ok(r)
-                    },
-                    |r_res, (reg, &(s, e))| {
-                        let reader = match r_res {
-                            Ok(r) => r,
-                            Err(err) => return Err(io::Error::new(err.kind(), err.to_string())),
-                        };
-                        let mut cols = vec![PileupCol::default(); e - s + 1];
-                        let q = reader.query(par.header(), index, reg)?;
-                        for rec_res in q.records() {
-                            let rec = rec_res?;
-                            accumulate_cigar_pileup_stock(&rec, s, e, &mut cols)?;
-                        }
-                        Ok(summarize_cols(&cols))
-                    },
-                )
-                .collect::<io::Result<Vec<_>>>()?;
+        let run_naive_bed = || -> io::Result<(f64, PileupSummary)> {
+            let t0 = Instant::now();
+            let naive_summary = pool.install(|| -> io::Result<PileupSummary> {
+                let parts: Vec<PileupSummary> = regions
+                    .par_iter()
+                    .zip(spans.par_iter())
+                    .map_init(
+                        || -> io::Result<_> {
+                            let f = File::open(&bam_path)?;
+                            let dec = bgzf::io::Reader::new(f);
+                            let mut r = bam::io::Reader::from(dec);
+                            let _ = r.read_header()?;
+                            Ok((r, bam::Record::default(), Vec::<PileupCol>::new()))
+                        },
+                        |state_res, (reg, &(s, e))| {
+                            let (reader, rec, cols) = match state_res {
+                                Ok(pair) => pair,
+                                Err(err) => {
+                                    return Err(io::Error::new(err.kind(), err.to_string()));
+                                }
+                            };
+                            cols.clear();
+                            cols.resize(e - s + 1, PileupCol::default());
+                            let mut q = reader.query(par.header(), bai_idx, reg)?;
+                            while q.read_record(rec)? != 0 {
+                                let seq = rec.sequence();
+                                accumulate_cigar_pileup_raw(
+                                    rec.alignment_start(),
+                                    rec.flags(),
+                                    seq.as_bytes(),
+                                    seq.len(),
+                                    rec.cigar().as_bytes(),
+                                    s,
+                                    e,
+                                    cols,
+                                )?;
+                            }
+                            Ok(summarize_cols(cols))
+                        },
+                    )
+                    .collect::<io::Result<Vec<_>>>()?;
 
-            let mut tot = PileupSummary::default();
-            for p in parts {
-                tot.covered_bases += p.covered_bases;
-                tot.total_depth += p.total_depth;
-                tot.total_del += p.total_del;
-                tot.total_ins += p.total_ins;
-            }
-            Ok(tot)
-        })?;
-        let naive_ms = t_naive.elapsed().as_secs_f64() * 1000.0;
-
-        let t_coal = Instant::now();
-        let coal_parts = par.par_fetch_regions(&regions, |task, stream| {
-            let mut local_cols: Vec<Vec<PileupCol>> = task
-                .targets
-                .iter()
-                .map(|t| vec![PileupCol::default(); t.end.get() - t.start.get() + 1])
-                .collect();
-            let mut idx_map: std::collections::HashMap<usize, Vec<usize>> =
-                std::collections::HashMap::with_capacity(task.targets.len());
-            for (li, t) in task.targets.iter().enumerate() {
-                idx_map.entry(t.original_index).or_default().push(li);
-            }
-            stream.for_each_record(|orig_idx, rec| {
-                if let Some(list) = idx_map.get(&orig_idx) {
-                    for &li in list {
-                        let t = &task.targets[li];
-                        accumulate_cigar_pileup_ref(
-                            rec,
-                            t.start.get(),
-                            t.end.get(),
-                            &mut local_cols[li],
-                        )?;
-                    }
+                let mut tot = PileupSummary::default();
+                for p in parts {
+                    tot.covered_bases += p.covered_bases;
+                    tot.total_depth += p.total_depth;
+                    tot.total_del += p.total_del;
+                    tot.total_ins += p.total_ins;
                 }
-                Ok(())
+                Ok(tot)
             })?;
-            let mut s = PileupSummary::default();
-            for cols in &local_cols {
-                let cs = summarize_cols(cols);
-                s.covered_bases += cs.covered_bases;
-                s.total_depth += cs.total_depth;
-                s.total_del += cs.total_del;
-                s.total_ins += cs.total_ins;
+            Ok((t0.elapsed().as_secs_f64() * 1000.0, naive_summary))
+        };
+
+        let run_coal_bed = || -> io::Result<(f64, usize, PileupSummary)> {
+            let t0 = Instant::now();
+            let coal_parts = par.par_fetch_regions_with(
+                &regions,
+                BedTaskScratch::default,
+                |scratch, task, stream| {
+                    scratch.cols.resize_with(task.targets.len(), Vec::new);
+                    scratch.idx_map.clear();
+                    for (li, t) in task.targets.iter().enumerate() {
+                        scratch.cols[li].clear();
+                        scratch.cols[li]
+                            .resize(t.end.get() - t.start.get() + 1, PileupCol::default());
+                        scratch
+                            .idx_map
+                            .entry(t.original_index)
+                            .or_default()
+                            .push(li);
+                    }
+                    stream.for_each_record(|orig_idx, rec| {
+                        if let Some(list) = scratch.idx_map.get(&orig_idx) {
+                            let seq = rec.sequence();
+                            let seq_raw = seq.as_bytes();
+                            let seq_len = seq.len();
+                            let flags = rec.flags();
+                            let cigar_raw = rec.cigar().as_bytes();
+                            for &li in list {
+                                let t = &task.targets[li];
+                                accumulate_cigar_pileup_raw(
+                                    rec.alignment_start(),
+                                    flags,
+                                    seq_raw,
+                                    seq_len,
+                                    cigar_raw,
+                                    t.start.get(),
+                                    t.end.get(),
+                                    &mut scratch.cols[li],
+                                )?;
+                            }
+                        }
+                        Ok(())
+                    })?;
+                    let mut s = PileupSummary::default();
+                    for cols in &scratch.cols[..task.targets.len()] {
+                        let cs = summarize_cols(cols);
+                        s.covered_bases += cs.covered_bases;
+                        s.total_depth += cs.total_depth;
+                        s.total_del += cs.total_del;
+                        s.total_ins += cs.total_ins;
+                    }
+                    Ok(s)
+                },
+            )?;
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let tasks = coal_parts.len();
+            let mut coal_summary = PileupSummary::default();
+            for p in coal_parts {
+                coal_summary.covered_bases += p.covered_bases;
+                coal_summary.total_depth += p.total_depth;
+                coal_summary.total_del += p.total_del;
+                coal_summary.total_ins += p.total_ins;
             }
-            Ok(s)
-        })?;
-        let coal_ms = t_coal.elapsed().as_secs_f64() * 1000.0;
+            Ok((elapsed_ms, tasks, coal_summary))
+        };
 
-        let mut coal_summary = PileupSummary::default();
-        for p in &coal_parts {
-            coal_summary.covered_bases += p.covered_bases;
-            coal_summary.total_depth += p.total_depth;
-            coal_summary.total_del += p.total_del;
-            coal_summary.total_ins += p.total_ins;
+        if warmup {
+            let _ = run_naive_bed()?;
+            let _ = run_coal_bed()?;
         }
-        assert_eq!(coal_summary, naive_summary, "BED pileup summary mismatch!");
 
+        let mut naive_times = Vec::with_capacity(iters);
+        let mut coal_times = Vec::with_capacity(iters);
+        let mut last_tasks = 0usize;
+        let mut last_summary = PileupSummary::default();
+
+        for _ in 0..iters {
+            let (n_ms, n_sum) = run_naive_bed()?;
+            let (c_ms, tasks, c_sum) = run_coal_bed()?;
+            assert_eq!(c_sum, n_sum, "BED pileup summary mismatch!");
+            naive_times.push(n_ms);
+            coal_times.push(c_ms);
+            last_tasks = tasks;
+            last_summary = c_sum;
+        }
+
+        let n_med = median(naive_times);
+        let c_med = median(coal_times);
         let rss_str = peak_rss_mb()
             .map(|m| format!("{m:.1} MB"))
             .unwrap_or_else(|| "n/a".to_string());
         println!(
-            "[BED {} regions | {n_threads}T mode={io_mode:?}] naive Rayon+query={naive_ms:.1} ms vs coalesced ParallelReader={coal_ms:.1} ms ({} tasks, {:.2}x) | peak_rss={rss_str} | depth={} del={} ins={}",
+            "[BED {} regions | {n_threads}T mode={io_mode:?} iters={iters} warmup={warmup}] naive Rayon+query.read_record median={n_med:.1} ms vs coalesced ParallelReader median={c_med:.1} ms ({last_tasks} tasks, {:.2}x) | peak_rss={rss_str} | depth={} del={} ins={}",
             regions.len(),
-            coal_parts.len(),
-            naive_ms / coal_ms,
-            coal_summary.total_depth,
-            coal_summary.total_del,
-            coal_summary.total_ins
+            n_med / c_med,
+            last_summary.total_depth,
+            last_summary.total_del,
+            last_summary.total_ins
         );
     }
 

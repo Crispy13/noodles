@@ -7,9 +7,10 @@ use std::{
     sync::Arc,
 };
 
-use noodles_bam::{self as bam, RecordRef, bai};
+use noodles_bam::{self as bam, Index as BamIndex, RecordRef, bai};
 use noodles_bgzf::VirtualPosition;
-use noodles_core::Region;
+use noodles_core::{Position, Region};
+use noodles_csi::{self as csi, binning_index::index::reference_sequence::bin::Chunk};
 use noodles_sam as sam;
 use rayon::prelude::*;
 
@@ -17,10 +18,12 @@ use crate::{
     block_stream::{BlockSource, BlockStream, IoMode},
     ext::RecordRefExt,
     filter::RecordFilter,
+    ordered::run_ordered_bounded,
     planner::{
-        ByteChunk, PlanConfig, RegionTask, WindowTask, plan_regions, plan_whole_file_with_tail_sync,
-        plan_windows,
+        ByteChunk, PlanConfig, RegionTask, WindowTask, find_unmapped_start_vpos, plan_regions,
+        plan_whole_file_with_tail_sync, plan_windows,
     },
+    progress::{CancelToken, Progress},
     sync::plan_unindexed_range,
 };
 
@@ -28,7 +31,7 @@ use crate::{
 #[derive(Debug)]
 pub struct ParallelReaderBuilder {
     path: PathBuf,
-    index: Option<Arc<bai::Index>>,
+    index: Option<Arc<BamIndex>>,
     allow_unindexed: bool,
     ignore_index: bool,
     threads: Option<usize>,
@@ -36,10 +39,12 @@ pub struct ParallelReaderBuilder {
     io_mode: IoMode,
     filter: RecordFilter,
     plan_config: PlanConfig,
+    cancel_token: Option<CancelToken>,
+    progress: Option<Arc<Progress>>,
 }
 
 impl ParallelReaderBuilder {
-    /// Creates a builder for the BAM file at `path` (requires `.bai` unless [`Self::allow_unindexed`] is set).
+    /// Creates a builder for the BAM file at `path` (auto-discovers `.bai` or `.csi` unless [`Self::allow_unindexed`] is set).
     pub fn new<P: Into<PathBuf>>(path: P) -> Self {
         Self {
             path: path.into(),
@@ -51,24 +56,36 @@ impl ParallelReaderBuilder {
             io_mode: IoMode::Pread,
             filter: RecordFilter::all(),
             plan_config: PlanConfig::default(),
+            cancel_token: None,
+            progress: None,
         }
     }
 
-    /// Supplies a pre-loaded `.bai` index (avoids re-reading it from disk).
-    pub fn index(mut self, index: Arc<bai::Index>) -> Self {
+    /// Supplies a pre-loaded unified [`noodles_bam::Index`] (`.bai` or `.csi`).
+    pub fn index(mut self, index: Arc<BamIndex>) -> Self {
         self.index = Some(index);
         self
     }
 
-    /// Enables whole-file parallel scanning without requiring a `.bai` index.
+    /// Convenience helper to supply a pre-loaded [`bai::Index`].
+    pub fn bai_index(mut self, index: Arc<bai::Index>) -> Self {
+        let inner = match Arc::try_unwrap(index) {
+            Ok(owned) => owned,
+            Err(shared) => (*shared).clone(),
+        };
+        self.index = Some(Arc::new(BamIndex::Bai(inner)));
+        self
+    }
+
+    /// Enables whole-file parallel scanning without requiring a `.bai`/`.csi` index.
     ///
-    /// Also supports unsorted BAM files. Note that region/window queries still require `.bai`.
+    /// Also supports unsorted BAM files. Region/window/unmapped queries still require an index.
     pub fn allow_unindexed(mut self, allow: bool) -> Self {
         self.allow_unindexed = allow;
         self
     }
 
-    /// Ignores any on-disk `.bai` index and forces speculative record-boundary sync.
+    /// Ignores any on-disk index and forces speculative record-boundary sync.
     pub fn ignore_index(mut self, ignore: bool) -> Self {
         self.ignore_index = ignore;
         if ignore {
@@ -107,7 +124,19 @@ impl ParallelReaderBuilder {
         self
     }
 
-    /// Opens the BAM file, reads its SAM header once, optionally loads `.bai`, and builds [`ParallelReader`].
+    /// Attaches a shared [`CancelToken`] checked once per BGZF block across all workers.
+    pub fn cancel_token(mut self, token: CancelToken) -> Self {
+        self.cancel_token = Some(token);
+        self
+    }
+
+    /// Attaches a shared [`Progress`] tracker updated once per BGZF block.
+    pub fn progress(mut self, progress: Arc<Progress>) -> Self {
+        self.progress = Some(progress);
+        self
+    }
+
+    /// Opens the BAM file, reads its SAM header once, optionally loads `.bai`/`.csi`, and builds [`ParallelReader`].
     pub fn build(self) -> io::Result<ParallelReader> {
         let file = Arc::new(File::open(&self.path)?);
         let file_len = file.metadata()?.len();
@@ -125,14 +154,14 @@ impl ParallelReaderBuilder {
         } else {
             match self.index {
                 Some(idx) => Some(idx),
-                None => match discover_bai_path(&self.path) {
-                    Some(bai_path) => Some(Arc::new(bai::fs::read(bai_path)?)),
+                None => match discover_associated_index(&self.path)? {
+                    Some(idx) => Some(Arc::new(idx)),
                     None if self.allow_unindexed => None,
                     None => {
                         return Err(io::Error::new(
                             io::ErrorKind::NotFound,
                             format!(
-                                "no associated .bai index found for {} (checked .bam.bai and .bai; use allow_unindexed(true) for unindexed scans)",
+                                "no associated .bai or .csi index found for {} (use allow_unindexed(true) for unindexed scans)",
                                 self.path.display()
                             ),
                         ));
@@ -163,29 +192,72 @@ impl ParallelReaderBuilder {
             io_mode: self.io_mode,
             filter: self.filter,
             plan_config: self.plan_config,
+            cancel_token: self.cancel_token.unwrap_or_default(),
+            progress: self.progress,
             pool,
         })
     }
 }
 
-/// Multi-threaded BGZF block-parallel BAM reader built around [`BlockStream`],
-/// `.bai` compressed-byte partitioning, and speculative record sync.
+/// Multi-threaded BGZF block-parallel BAM reader supporting `.bai`, `.csi`, unindexed/unsorted sync,
+/// zero-copy `RecordRefExt`, 32-byte filter pushdown, bounded ordered streaming, and multi-BAM sync.
+///
+/// # Examples
+///
+/// ```no_run
+/// use noodles_bam_par::ParallelReader;
+///
+/// let reader = ParallelReader::from_path("sample.bam")?;
+///
+/// // Bounded-memory ordered streaming in strict file order:
+/// let mut total_reads = 0u64;
+/// reader.par_chunks_ordered(
+///     16,
+///     || (),
+///     |_, stream| {
+///         let mut count = 0u64;
+///         stream.for_each_record(|_rec| {
+///             count += 1;
+///             Ok(())
+///         })?;
+///         Ok(count)
+///     },
+///     |_chunk_idx, count| {
+///         total_reads += count;
+///         Ok(())
+///     },
+/// )?;
+///
+/// // Dedicated parallel unplaced-unmapped tail scan:
+/// let unmapped_batches = reader.par_unmapped(|_, stream| {
+///     let mut count = 0u64;
+///     stream.for_each_record(|_rec| {
+///         count += 1;
+///         Ok(())
+///     })?;
+///     Ok(count)
+/// })?;
+/// # let _ = (total_reads, unmapped_batches);
+/// # Ok::<_, std::io::Error>(())
+/// ```
 #[derive(Debug)]
 pub struct ParallelReader {
     source: BlockSource,
     file_len: u64,
     header: sam::Header,
     header_end: VirtualPosition,
-    index: Option<Arc<bai::Index>>,
+    index: Option<Arc<BamIndex>>,
     verify_crc: bool,
     io_mode: IoMode,
     filter: RecordFilter,
     plan_config: PlanConfig,
+    cancel_token: CancelToken,
+    progress: Option<Arc<Progress>>,
     pool: Option<rayon::ThreadPool>,
 }
 
 impl ParallelReader {
-    /// Opens the indexed BAM file at `path` (auto-loads `.bai`) with default settings.
+    /// Opens an indexed BAM file at `path` (auto-loads `.bai` or `.csi`) with default settings.
     pub fn from_path<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         ParallelReaderBuilder::new(path.as_ref()).build()
     }
@@ -197,7 +269,7 @@ impl ParallelReader {
             .build()
     }
 
-    /// Returns a [`ParallelReaderBuilder`] for configuring threads, `IoMode`, filters, CRC checks, and chunks.
+    /// Returns a [`ParallelReaderBuilder`].
     pub fn builder<P: Into<PathBuf>>(path: P) -> ParallelReaderBuilder {
         ParallelReaderBuilder::new(path)
     }
@@ -207,9 +279,17 @@ impl ParallelReader {
         &self.header
     }
 
-    /// Returns the loaded `.bai` index, if available.
-    pub fn index(&self) -> Option<&bai::Index> {
+    /// Returns the loaded `.bai`/`.csi` unified [`noodles_bam::Index`], if available.
+    pub fn index(&self) -> Option<&BamIndex> {
         self.index.as_deref()
+    }
+
+    /// Returns the inner `.bai` index if a `.bai` index was loaded.
+    pub fn bai_index(&self) -> Option<&bai::Index> {
+        match self.index.as_deref() {
+            Some(BamIndex::Bai(idx)) => Some(idx),
+            _ => None,
+        }
     }
 
     /// Returns the exact uncompressed-stream start position after the BAM header.
@@ -222,7 +302,7 @@ impl ParallelReader {
         self.io_mode
     }
 
-    /// Returns the active [`RecordFilter`] pushed down into worker [`BlockStream`]s.
+    /// Returns the active [`RecordFilter`].
     pub fn filter(&self) -> RecordFilter {
         self.filter
     }
@@ -232,21 +312,50 @@ impl ParallelReader {
         self.plan_config
     }
 
-    /// Processes all BAM records across balanced whole-file chunks in parallel, returning
-    /// per-chunk results sorted in deterministic file order.
-    ///
-    /// Uses `.bai` offsets when indexed (and subdivides large unmapped tails automatically),
-    /// or falls back to speculative BGZF + BAM record boundary sync when unindexed/unsorted.
-    pub fn par_map_chunks<T, F>(&self, f: F) -> io::Result<Vec<T>>
-    where
-        T: Send,
-        F: Fn(usize, &mut ChunkStream<'_>) -> io::Result<T> + Sync,
-    {
-        self.source.advise_sequential();
+    /// Returns the reader's cooperative [`CancelToken`].
+    pub fn cancel_token(&self) -> &CancelToken {
+        &self.cancel_token
+    }
+
+    /// Returns the attached [`Progress`] tracker, if any.
+    pub fn progress(&self) -> Option<&Arc<Progress>> {
+        self.progress.as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn index_arc(&self) -> Option<&Arc<BamIndex>> {
+        self.index.as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn source_ref(&self) -> &BlockSource {
+        &self.source
+    }
+
+    #[inline]
+    pub(crate) fn pool_ref(&self) -> Option<&rayon::ThreadPool> {
+        self.pool.as_ref()
+    }
+
+    pub(crate) fn make_worker_stream(
+        &self,
+        call_cancel: Option<&CancelToken>,
+    ) -> io::Result<BlockStream> {
+        BlockStream::from_source(
+            self.source.clone(),
+            self.verify_crc,
+            self.filter,
+            Some(self.cancel_token.clone()),
+            call_cancel.cloned(),
+            self.progress.clone(),
+        )
+    }
+
+    fn plan_whole_file_chunks(&self, cancel: &CancelToken) -> io::Result<Vec<ByteChunk>> {
         let eof_c = self.file_len.min((1u64 << 48) - 1);
         let eof_vpos = VirtualPosition::new(eof_c, 0).unwrap_or(VirtualPosition::MAX);
 
-        let chunks = self.install(|| match &self.index {
+        self.install(|| match &self.index {
             Some(idx) => plan_whole_file_with_tail_sync(
                 &self.header,
                 self.header_end,
@@ -254,6 +363,7 @@ impl ParallelReader {
                 idx,
                 self.verify_crc,
                 self.plan_config,
+                Some(cancel),
             ),
             None => plan_unindexed_range(
                 &self.header,
@@ -262,25 +372,54 @@ impl ParallelReader {
                 &self.source,
                 self.verify_crc,
                 self.plan_config,
+                Some(cancel),
             ),
-        })?;
+        })
+    }
 
+    /// Processes all BAM records across balanced whole-file chunks in parallel, returning
+    /// per-chunk results sorted in deterministic file order.
+    pub fn par_map_chunks<T, F>(&self, f: F) -> io::Result<Vec<T>>
+    where
+        T: Send,
+        F: Fn(usize, &mut ChunkStream<'_>) -> io::Result<T> + Sync,
+    {
+        self.par_map_chunks_with(|| (), |_, idx, cs| f(idx, cs))
+    }
+
+    /// Like [`Self::par_map_chunks`], keeping one reusable worker-local state `S` per Rayon thread.
+    pub fn par_map_chunks_with<S, T, Init, F>(&self, init: Init, f: F) -> io::Result<Vec<T>>
+    where
+        S: Send,
+        T: Send,
+        Init: Fn() -> S + Sync,
+        F: Fn(&mut S, usize, &mut ChunkStream<'_>) -> io::Result<T> + Sync,
+    {
+        self.source.advise_sequential();
+        let chunks = self.plan_whole_file_chunks(&self.cancel_token)?;
+        let call_cancel = CancelToken::new();
         let mut results = self.install(|| {
             chunks
                 .par_iter()
                 .map_init(
-                    || BlockStream::from_source(self.source.clone(), self.verify_crc, self.filter),
-                    |stream_res, chunk| {
-                        let stream = match stream_res {
-                            Ok(s) => s,
+                    || {
+                        self.make_worker_stream(Some(&call_cancel))
+                            .map(|stream| (init(), stream))
+                    },
+                    |ws_res, chunk| {
+                        let (state, stream) = match ws_res {
+                            Ok(pair) => pair,
                             Err(e) => return Err(io::Error::new(e.kind(), e.to_string())),
                         };
                         let mut cs = ChunkStream {
                             stream,
                             chunk: *chunk,
                         };
-                        let val = f(chunk.chunk_index, &mut cs)?;
-                        Ok((chunk.chunk_index, val))
+                        let res = f(state, chunk.chunk_index, &mut cs);
+                        if res.is_err() {
+                            call_cancel.cancel();
+                        }
+                        Ok((chunk.chunk_index, res?))
                     },
                 )
                 .collect::<io::Result<Vec<(usize, T)>>>()
@@ -299,29 +438,94 @@ impl ParallelReader {
         Ok(())
     }
 
-    /// Fetches arbitrary BED/genomic regions using coalesced, byte-balanced `.bai` scheduling
+    /// Streams whole-file chunks in parallel and delivers outputs to `consumer(chunk_idx, item)`
+    /// in **strict file order** while buffering at most `max_in_flight` results.
+    pub fn par_chunks_ordered<S, T, Init, Prod, Cons>(
+        &self,
+        max_in_flight: usize,
+        init: Init,
+        producer: Prod,
+        consumer: Cons,
+    ) -> io::Result<()>
+    where
+        T: Send,
+        Init: Fn() -> S + Sync,
+        Prod: Fn(&mut S, &mut ChunkStream<'_>) -> io::Result<T> + Sync,
+        Cons: FnMut(usize, T) -> io::Result<()> + Send,
+    {
+        self.source.advise_sequential();
+        let mut chunks = self.plan_whole_file_chunks(&self.cancel_token)?;
+        chunks.sort_unstable_by_key(|c| c.chunk_index);
+        let call_cancel = CancelToken::new();
+
+        run_ordered_bounded(
+            self.pool.as_ref(),
+            &chunks,
+            max_in_flight,
+            &call_cancel,
+            || self.cancel_token.is_cancelled(),
+            || {
+                self.make_worker_stream(Some(&call_cancel))
+                    .map(|stream| (init(), stream))
+            },
+            |(state, stream), chunk| {
+                let mut cs = ChunkStream {
+                    stream,
+                    chunk: *chunk,
+                };
+                producer(state, &mut cs)
+            },
+            consumer,
+        )
+    }
+
+    /// Fetches arbitrary BED/genomic regions using coalesced, byte-balanced `.bai`/`.csi` scheduling
     /// and zero-allocation [`RecordRefExt::alignment_end_fast`].
     pub fn par_fetch_regions<T, F>(&self, regions: &[Region], f: F) -> io::Result<Vec<T>>
     where
         T: Send,
         F: Fn(&RegionTask, &mut RegionRecordStream<'_>) -> io::Result<T> + Sync,
     {
+        self.par_fetch_regions_with(regions, || (), |_, task, rs| f(task, rs))
+    }
+
+    /// Like [`Self::par_fetch_regions`], keeping one reusable worker-local state `S` per Rayon thread.
+    pub fn par_fetch_regions_with<S, T, Init, F>(
+        &self,
+        regions: &[Region],
+        init: Init,
+        f: F,
+    ) -> io::Result<Vec<T>>
+    where
+        S: Send,
+        T: Send,
+        Init: Fn() -> S + Sync,
+        F: Fn(&mut S, &RegionTask, &mut RegionRecordStream<'_>) -> io::Result<T> + Sync,
+    {
         let index = self.require_index()?;
         self.source.advise_random();
-        let tasks = self.install(|| plan_regions(&self.header, index, regions, self.plan_config))?;
+        let tasks =
+            self.install(|| plan_regions(&self.header, index, regions, self.plan_config))?;
+        let call_cancel = CancelToken::new();
         let mut results = self.install(|| {
             tasks
                 .par_iter()
                 .map_init(
-                    || BlockStream::from_source(self.source.clone(), self.verify_crc, self.filter),
-                    |stream_res, task| {
-                        let stream = match stream_res {
-                            Ok(s) => s,
+                    || {
+                        self.make_worker_stream(Some(&call_cancel))
+                            .map(|stream| (init(), stream))
+                    },
+                    |ws_res, task| {
+                        let (state, stream) = match ws_res {
+                            Ok(pair) => pair,
                             Err(e) => return Err(io::Error::new(e.kind(), e.to_string())),
                         };
                         let mut rs = RegionRecordStream { stream, task };
-                        let val = f(task, &mut rs)?;
-                        Ok((task.task_index, val))
+                        let res = f(state, task, &mut rs);
+                        if res.is_err() {
+                            call_cancel.cancel();
+                        }
+                        Ok((task.task_index, res?))
                     },
                 )
                 .collect::<io::Result<Vec<(usize, T)>>>()
@@ -338,22 +542,45 @@ impl ParallelReader {
         T: Send,
         F: Fn(&WindowTask, &mut WindowRecordStream<'_>) -> io::Result<T> + Sync,
     {
+        self.par_windows_with(regions, || (), |_, task, ws| f(task, ws))
+    }
+
+    /// Like [`Self::par_windows`], keeping one reusable worker-local state `S` across windows per thread.
+    pub fn par_windows_with<S, T, Init, F>(
+        &self,
+        regions: Option<&[Region]>,
+        init: Init,
+        f: F,
+    ) -> io::Result<Vec<T>>
+    where
+        S: Send,
+        T: Send,
+        Init: Fn() -> S + Sync,
+        F: Fn(&mut S, &WindowTask, &mut WindowRecordStream<'_>) -> io::Result<T> + Sync,
+    {
         let index = self.require_index()?;
         self.source.advise_sequential();
         let windows = plan_windows(&self.header, index, regions, self.plan_config)?;
+        let call_cancel = CancelToken::new();
         let mut results = self.install(|| {
             windows
                 .par_iter()
                 .map_init(
-                    || BlockStream::from_source(self.source.clone(), self.verify_crc, self.filter),
-                    |stream_res, task| {
-                        let stream = match stream_res {
-                            Ok(s) => s,
+                    || {
+                        self.make_worker_stream(Some(&call_cancel))
+                            .map(|stream| (init(), stream))
+                    },
+                    |ws_res, task| {
+                        let (state, stream) = match ws_res {
+                            Ok(pair) => pair,
                             Err(e) => return Err(io::Error::new(e.kind(), e.to_string())),
                         };
                         let mut ws = WindowRecordStream { stream, task };
-                        let val = f(task, &mut ws)?;
-                        Ok((task.window_index, val))
+                        let res = f(state, task, &mut ws);
+                        if res.is_err() {
+                            call_cancel.cancel();
+                        }
+                        Ok((task.window_index, res?))
                     },
                 )
                 .collect::<io::Result<Vec<(usize, T)>>>()
@@ -363,11 +590,139 @@ impl ParallelReader {
         Ok(results.into_iter().map(|(_, v)| v).collect())
     }
 
-    fn require_index(&self) -> io::Result<&bai::Index> {
+    /// Streams byte-balanced genomic windows in parallel while delivering outputs to
+    /// `consumer(window_index, item)` in strict genomic order with bounded memory (`<= max_in_flight`).
+    pub fn par_windows_ordered<S, T, Init, Prod, Cons>(
+        &self,
+        regions: Option<&[Region]>,
+        max_in_flight: usize,
+        init: Init,
+        producer: Prod,
+        consumer: Cons,
+    ) -> io::Result<()>
+    where
+        T: Send,
+        Init: Fn() -> S + Sync,
+        Prod: Fn(&mut S, &WindowTask, &mut WindowRecordStream<'_>) -> io::Result<T> + Sync,
+        Cons: FnMut(usize, T) -> io::Result<()> + Send,
+    {
+        let index = self.require_index()?;
+        self.source.advise_sequential();
+        let mut windows = plan_windows(&self.header, index, regions, self.plan_config)?;
+        windows.sort_unstable_by_key(|w| w.window_index);
+        let call_cancel = CancelToken::new();
+
+        run_ordered_bounded(
+            self.pool.as_ref(),
+            &windows,
+            max_in_flight,
+            &call_cancel,
+            || self.cancel_token.is_cancelled(),
+            || {
+                self.make_worker_stream(Some(&call_cancel))
+                    .map(|stream| (init(), stream))
+            },
+            |(state, stream), task| {
+                let mut ws = WindowRecordStream { stream, task };
+                producer(state, task, &mut ws)
+            },
+            consumer,
+        )
+    }
+
+    /// Streams all unplaced unmapped (`ref_id == None`) records at the tail of an indexed BAM
+    /// in parallel across all threads (using index metadata + speculative record sync on large tails).
+    pub fn par_unmapped<T, F>(&self, f: F) -> io::Result<Vec<T>>
+    where
+        T: Send,
+        F: Fn(usize, &mut ChunkStream<'_>) -> io::Result<T> + Sync,
+    {
+        self.par_unmapped_with(|| (), |_, idx, cs| f(idx, cs))
+    }
+
+    /// Like [`Self::par_unmapped`], keeping reusable per-worker state `S`.
+    pub fn par_unmapped_with<S, T, Init, F>(&self, init: Init, f: F) -> io::Result<Vec<T>>
+    where
+        S: Send,
+        T: Send,
+        Init: Fn() -> S + Sync,
+        F: Fn(&mut S, usize, &mut ChunkStream<'_>) -> io::Result<T> + Sync,
+    {
+        let index = self.require_index()?;
+        self.source.advise_sequential();
+
+        let eof_c = self.file_len.min((1u64 << 48) - 1);
+        let eof_vpos = VirtualPosition::new(eof_c, 0).unwrap_or(VirtualPosition::MAX);
+        let start_vpos = find_unmapped_start_vpos(self.header_end, index);
+        if start_vpos >= eof_vpos {
+            return Ok(Vec::new());
+        }
+
+        let chunks = self.install(|| {
+            plan_unindexed_range(
+                &self.header,
+                start_vpos,
+                eof_vpos,
+                &self.source,
+                self.verify_crc,
+                self.plan_config,
+                Some(&self.cancel_token),
+            )
+        })?;
+
+        // Push `ref_id == -1` filter directly into the C-header check, combining cleanly with user filter.
+        let mut unmapped_filter = self.filter;
+        if let Some(prev) = unmapped_filter.ref_id
+            && prev != -1
+        {
+            return Ok(Vec::new());
+        }
+        unmapped_filter.ref_id = Some(-1);
+
+        let call_cancel = CancelToken::new();
+        let mut results = self.install(|| {
+            chunks
+                .par_iter()
+                .map_init(
+                    || {
+                        BlockStream::from_source(
+                            self.source.clone(),
+                            self.verify_crc,
+                            unmapped_filter,
+                            Some(self.cancel_token.clone()),
+                            Some(call_cancel.clone()),
+                            self.progress.clone(),
+                        )
+                        .map(|stream| (init(), stream))
+                    },
+                    |ws_res, chunk| {
+                        let (state, stream) = match ws_res {
+                            Ok(pair) => pair,
+                            Err(e) => return Err(io::Error::new(e.kind(), e.to_string())),
+                        };
+                        let mut cs = ChunkStream {
+                            stream,
+                            chunk: *chunk,
+                        };
+                        let res = f(state, chunk.chunk_index, &mut cs);
+                        if res.is_err() {
+                            call_cancel.cancel();
+                        }
+                        Ok((chunk.chunk_index, res?))
+                    },
+                )
+                .collect::<io::Result<Vec<(usize, T)>>>()
+        })?;
+
+        results.sort_unstable_by_key(|(idx, _)| *idx);
+        Ok(results.into_iter().map(|(_, v)| v).collect())
+    }
+
+    fn require_index(&self) -> io::Result<&BamIndex> {
         self.index.as_deref().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
-                "a .bai index is required for region/window queries",
+                "a .bai or .csi index is required for region/window/unmapped queries",
             )
         })
     }
@@ -397,11 +752,25 @@ impl ChunkStream<'_> {
     }
 
     /// Streams every [`RecordRef`] in this chunk matching the reader's filter to `f`.
-    pub fn for_each_record<F>(&mut self, f: F) -> io::Result<()>
+    pub fn for_each_record<F>(&mut self, mut f: F) -> io::Result<()>
     where
         F: FnMut(RecordRef<'_>) -> io::Result<()>,
     {
-        self.stream.stream_range(self.chunk.start, self.chunk.end, f)
+        self.for_each_raw_record(|_, rec| f(rec))
+    }
+
+    /// Streams every matching record in this chunk, passing both the raw binary bytes
+    /// (for 1-copy [`RawRecord`](crate::RawRecord)) and zero-copy [`RecordRef`].
+    pub fn for_each_raw_record<F>(&mut self, mut f: F) -> io::Result<()>
+    where
+        F: FnMut(&[u8], RecordRef<'_>) -> io::Result<()>,
+    {
+        self.stream
+            .stream_raw_while(self.chunk.start, self.chunk.end, |raw, rec| {
+                f(raw, rec)?;
+                Ok(true)
+            })
+            .map(|_| ())
     }
 }
 
@@ -417,14 +786,22 @@ impl RegionRecordStream<'_> {
     where
         F: FnMut(usize, &RecordRef<'_>) -> io::Result<()>,
     {
+        self.for_each_raw_record(|orig_idx, _, rec| f(orig_idx, rec))
+    }
+
+    /// Like [`Self::for_each_record`], passing raw binary record bytes as well.
+    pub fn for_each_raw_record<F>(&mut self, mut f: F) -> io::Result<()>
+    where
+        F: FnMut(usize, &[u8], &RecordRef<'_>) -> io::Result<()>,
+    {
         let task = self.task;
         let mut cursor_idx = 0usize;
 
         for bgzf_chunk in &task.bgzf_chunks {
-            let keep_going = self.stream.stream_range_while(
+            let keep_going = self.stream.stream_raw_while(
                 bgzf_chunk.start(),
                 bgzf_chunk.end(),
-                |rec| {
+                |raw, rec| {
                     let Some(rec_ref_res) = rec.reference_sequence_id() else {
                         return Ok(false);
                     };
@@ -465,7 +842,7 @@ impl RegionRecordStream<'_> {
                             && align_start <= t.end
                             && t.dedup_start.is_none_or(|d| align_start >= d)
                         {
-                            f(t.original_index, &rec)?;
+                            f(t.original_index, raw, &rec)?;
                         }
                     }
 
@@ -495,69 +872,98 @@ impl WindowRecordStream<'_> {
     where
         F: FnMut(RecordRef<'_>) -> io::Result<()>,
     {
+        self.for_each_raw_record(|_, rec| f(rec))
+    }
+
+    /// Like [`Self::for_each_record`], passing raw binary record bytes as well.
+    pub fn for_each_raw_record<F>(&mut self, f: F) -> io::Result<()>
+    where
+        F: FnMut(&[u8], RecordRef<'_>) -> io::Result<()>,
+    {
         let task = self.task;
-        let fetch_start = task
-            .fetch_interval
-            .start()
-            .unwrap_or(noodles_core::Position::MIN);
-        let fetch_end = task
-            .fetch_interval
-            .end()
-            .unwrap_or(noodles_core::Position::MAX);
-
-        for bgzf_chunk in &task.bgzf_chunks {
-            let keep_going = self.stream.stream_range_while(
-                bgzf_chunk.start(),
-                bgzf_chunk.end(),
-                |rec| {
-                    let Some(rec_ref_res) = rec.reference_sequence_id() else {
-                        return Ok(false);
-                    };
-                    let rec_ref = rec_ref_res?;
-                    if rec_ref < task.reference_sequence_id {
-                        return Ok(true);
-                    }
-                    if rec_ref > task.reference_sequence_id {
-                        return Ok(false);
-                    }
-
-                    let Some(align_start) = rec.alignment_start().transpose()? else {
-                        return Ok(true);
-                    };
-
-                    if align_start > fetch_end {
-                        return Ok(false);
-                    }
-
-                    let Some(align_end) = rec.alignment_end_fast().transpose()? else {
-                        return Ok(true);
-                    };
-
-                    if align_end >= fetch_start {
-                        f(rec)?;
-                    }
-
-                    Ok(true)
-                },
-            )?;
-
-            if !keep_going {
-                break;
-            }
-        }
-
-        Ok(())
+        let fetch_start = task.fetch_interval.start().unwrap_or(Position::MIN);
+        let fetch_end = task.fetch_interval.end().unwrap_or(Position::MAX);
+        stream_interval_records(
+            self.stream,
+            task.reference_sequence_id,
+            fetch_start,
+            fetch_end,
+            &task.bgzf_chunks,
+            f,
+        )
     }
 }
 
-fn discover_bai_path(bam_path: &Path) -> Option<PathBuf> {
-    let p1 = bam_path.with_added_extension("bai");
-    if p1.exists() {
-        return Some(p1);
+pub(crate) fn stream_interval_records<F>(
+    stream: &mut BlockStream,
+    ref_id: usize,
+    fetch_start: Position,
+    fetch_end: Position,
+    bgzf_chunks: &[Chunk],
+    mut f: F,
+) -> io::Result<()>
+where
+    F: FnMut(&[u8], RecordRef<'_>) -> io::Result<()>,
+{
+    for bgzf_chunk in bgzf_chunks {
+        let keep_going =
+            stream.stream_raw_while(bgzf_chunk.start(), bgzf_chunk.end(), |raw, rec| {
+                let Some(rec_ref_res) = rec.reference_sequence_id() else {
+                    return Ok(false);
+                };
+                let rec_ref = rec_ref_res?;
+                if rec_ref < ref_id {
+                    return Ok(true);
+                }
+                if rec_ref > ref_id {
+                    return Ok(false);
+                }
+
+                let Some(align_start) = rec.alignment_start().transpose()? else {
+                    return Ok(true);
+                };
+
+                if align_start > fetch_end {
+                    return Ok(false);
+                }
+
+                let Some(align_end) = rec.alignment_end_fast().transpose()? else {
+                    return Ok(true);
+                };
+
+                if align_end >= fetch_start {
+                    f(raw, rec)?;
+                }
+
+                Ok(true)
+            })?;
+
+        if !keep_going {
+            break;
+        }
     }
-    let p2 = bam_path.with_extension("bai");
-    if p2.exists() {
-        return Some(p2);
+
+    Ok(())
+}
+
+/// Discovers and loads an associated `.bai` or `.csi` index (`<bam>.bai`, `.bai`, `<bam>.csi`, `.csi`).
+pub fn discover_associated_index<P: AsRef<Path>>(bam_path: P) -> io::Result<Option<BamIndex>> {
+    let bam_path = bam_path.as_ref();
+    let bai_added = bam_path.with_added_extension("bai");
+    if bai_added.exists() {
+        return bai::fs::read(bai_added).map(BamIndex::Bai).map(Some);
     }
-    None
+    let bai_replaced = bam_path.with_extension("bai");
+    if bai_replaced.exists() {
+        return bai::fs::read(bai_replaced).map(BamIndex::Bai).map(Some);
+    }
+    let csi_added = bam_path.with_added_extension("csi");
+    if csi_added.exists() {
+        return csi::fs::read(csi_added).map(BamIndex::Csi).map(Some);
+    }
+    let csi_replaced = bam_path.with_extension("csi");
+    if csi_replaced.exists() {
+        return csi::fs::read(csi_replaced).map(BamIndex::Csi).map(Some);
+    }
+    Ok(None)
 }

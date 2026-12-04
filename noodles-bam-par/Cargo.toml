@@ -4,9 +4,15 @@ version = "0.1.0"
 license.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Parallel BGZF block parsing, BAI byte-weighted scheduling, and zero-copy RecordRef streaming for noodles-bam"
+description = "Parallel BGZF block parsing, BAI/CSI byte-weighted scheduling, and zero-copy RecordRef streaming for noodles-bam"
+repository = "https://github.com/zaeleus/noodles"
+documentation = "https://docs.rs/noodles-bam-par"
+readme = "README.md"
+categories = ["parser-implementations", "science::bioinformatics"]
+keywords = ["bam", "bioinformatics", "parallel", "bgzf", "noodles"]
 
 [dependencies]
+bstr.workspace = true
 libdeflater.workspace = true
 rayon = "1.12.0"
 
