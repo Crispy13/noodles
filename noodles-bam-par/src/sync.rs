@@ -1,0 +1,516 @@
+//! Unindexed / unsorted BAM and unmapped-tail parallel BGZF + record-boundary synchronization.
+
+use std::io;
+
+use libdeflater::Decompressor;
+use noodles_bgzf::VirtualPosition;
+use noodles_sam as sam;
+use rayon::prelude::*;
+
+use crate::{
+    block_stream::{BlockSource, MAX_BGZF_BLOCK_SIZE, inflate_bgzf_slice, parse_bgzf_header},
+    planner::{ByteChunk, PlanConfig},
+};
+
+const LOOKAHEAD_BLOCKS: usize = 4;
+const SYNC_CHAIN_RECORDS: usize = 4;
+const MAX_SYNC_RECORD_SIZE: usize = 16 * 1024 * 1024;
+const REF_CONSUMING_OR_QUERY_MASK: u32 =
+    (1 << 0) | (1 << 1) | (1 << 4) | (1 << 7) | (1 << 8); // M, I, S, =, X
+
+/// Splits an unindexed or unsorted BAM file over `[header_end, eof)` into compressed-byte-balanced chunks.
+pub fn plan_unindexed_file(
+    header: &sam::Header,
+    header_end: VirtualPosition,
+    file: std::sync::Arc<std::fs::File>,
+    file_len: u64,
+    io_mode: crate::IoMode,
+    verify_crc: bool,
+    cfg: PlanConfig,
+) -> io::Result<Vec<ByteChunk>> {
+    let source = BlockSource::open(file, file_len, io_mode)?;
+    let eof_c = file_len.min((1u64 << 48) - 1);
+    let eof_vpos = VirtualPosition::new(eof_c, 0).unwrap_or(VirtualPosition::MAX);
+    plan_unindexed_range(header, header_end, eof_vpos, &source, verify_crc, cfg)
+}
+
+/// Splits `[start_vpos, end_vpos)` into compressed-byte-balanced BAM chunks without a `.bai` index.
+///
+/// Works on unsorted BAMs, unindexed BAMs, and arbitrarily large trailing unmapped sections
+/// (`tid = -1`) by scanning BGZF framing in `O(1)` at evenly spaced split points and confirming
+/// deterministic `4`-record chains at exact BAM record boundaries.
+pub(crate) fn plan_unindexed_range(
+    header: &sam::Header,
+    start_vpos: VirtualPosition,
+    end_vpos: VirtualPosition,
+    source: &BlockSource,
+    verify_crc: bool,
+    cfg: PlanConfig,
+) -> io::Result<Vec<ByteChunk>> {
+    let file_len = source.file_len();
+    if start_vpos >= end_vpos {
+        return Ok(Vec::new());
+    }
+
+    let target = cfg.target_chunk_bytes.max(1);
+    let span = end_vpos.compressed().saturating_sub(start_vpos.compressed());
+    if span <= target {
+        return Ok(vec![ByteChunk {
+            chunk_index: 0,
+            start: start_vpos,
+            end: end_vpos,
+            estimated_comp_bytes: span.max(1),
+        }]);
+    }
+
+    let contig_lens: Vec<usize> = header
+        .reference_sequences()
+        .values()
+        .map(|rs| rs.length().get())
+        .collect();
+
+    let num_parts = (span / target).max(1) as usize;
+    let start_c = start_vpos.compressed();
+    let end_c = end_vpos.compressed().min(file_len);
+    let guesses: Vec<u64> = (1..num_parts)
+        .filter_map(|k| {
+            let g = start_c.saturating_add((k as u64).saturating_mul(target));
+            (g > start_c && g < end_c).then_some(g)
+        })
+        .collect();
+
+    let synced_cuts: Vec<Option<VirtualPosition>> = guesses
+        .par_iter()
+        .map_init(
+            || (Decompressor::new(), vec![0u8; 2 * MAX_BGZF_BLOCK_SIZE]),
+            |(decomp, comp_scratch), &guess_c| -> io::Result<Option<VirtualPosition>> {
+                let search_end = (guess_c + MAX_BGZF_BLOCK_SIZE as u64 + 64).min(end_c);
+                let Some(blk_c) = find_next_bgzf_block(
+                    source,
+                    file_len,
+                    guess_c,
+                    search_end,
+                    verify_crc,
+                    decomp,
+                    comp_scratch,
+                )?
+                else {
+                    return Ok(None);
+                };
+
+                sync_bam_record_at(
+                    source,
+                    file_len,
+                    blk_c,
+                    end_vpos,
+                    &contig_lens,
+                    verify_crc,
+                    decomp,
+                    comp_scratch,
+                )
+            },
+        )
+        .collect::<io::Result<Vec<_>>>()?;
+
+    let mut boundaries = Vec::with_capacity(synced_cuts.len() + 2);
+    boundaries.push(start_vpos);
+    for v in synced_cuts.into_iter().flatten() {
+        if v > start_vpos && v < end_vpos {
+            boundaries.push(v);
+        }
+    }
+    boundaries.push(end_vpos);
+    boundaries.sort_unstable();
+    boundaries.dedup();
+
+    let mut chunks = Vec::with_capacity(boundaries.len().saturating_sub(1));
+    for (idx, w) in boundaries.windows(2).enumerate() {
+        let est = w[1].compressed().saturating_sub(w[0].compressed()).max(1);
+        chunks.push(ByteChunk {
+            chunk_index: idx,
+            start: w[0],
+            end: w[1],
+            estimated_comp_bytes: est,
+        });
+    }
+
+    chunks.sort_by(|a, b| {
+        b.estimated_comp_bytes
+            .cmp(&a.estimated_comp_bytes)
+            .then_with(|| a.chunk_index.cmp(&b.chunk_index))
+    });
+
+    Ok(chunks)
+}
+
+pub(crate) fn find_next_bgzf_block(
+    source: &BlockSource,
+    file_len: u64,
+    search_start: u64,
+    search_end: u64,
+    verify_crc: bool,
+    decomp: &mut Decompressor,
+    comp_scratch: &mut Vec<u8>,
+) -> io::Result<Option<u64>> {
+    if search_start >= search_end || search_start >= file_len {
+        return Ok(None);
+    }
+
+    let win_len = (file_len - search_start).min((2 * MAX_BGZF_BLOCK_SIZE) as u64) as usize;
+    let slice: &[u8] = match source {
+        #[cfg(unix)]
+        BlockSource::Mmap { mapped, .. } => {
+            &mapped.as_slice()[search_start as usize..search_start as usize + win_len]
+        }
+        BlockSource::File { .. } => {
+            if comp_scratch.len() < win_len {
+                comp_scratch.resize(win_len, 0);
+            }
+            let got = source.read_window(search_start, &mut comp_scratch[..win_len])?;
+            &comp_scratch[..got]
+        }
+    };
+
+    let scan_limit = ((search_end - search_start) as usize).min(slice.len().saturating_sub(18));
+    let mut tmp_uncomp = [0u8; MAX_BGZF_BLOCK_SIZE];
+
+    for off in 0..scan_limit {
+        if slice[off] != 0x1f
+            || slice[off + 1] != 0x8b
+            || slice[off + 2] != 0x08
+            || (slice[off + 3] & 0x04) == 0
+        {
+            continue;
+        }
+        let cand_c = search_start + off as u64;
+        let Ok((block_total, _, _, _, _)) = parse_bgzf_header(&slice[off..], cand_c) else {
+            continue;
+        };
+
+        // Confirm next BGZF block header (or exact EOF) immediately after `cand_c + block_total`.
+        let next_off = off + block_total;
+        let next_c = cand_c + block_total as u64;
+        if next_c != file_len {
+            if next_off + 18 > slice.len() {
+                continue;
+            }
+            if parse_bgzf_header(&slice[next_off..], next_c).is_err() {
+                continue;
+            }
+        }
+
+        // Verify actual deflate stream + CRC32 at `cand_c`.
+        if let Ok((_, isize)) = inflate_bgzf_slice(
+            &slice[off..],
+            cand_c,
+            decomp,
+            &mut tmp_uncomp,
+            verify_crc,
+        ) {
+            if isize > 0 {
+                return Ok(Some(cand_c));
+            }
+            // Empty BGZF block: advance sequentially to the next non-empty block if within bounds.
+            let mut cur_c = next_c;
+            while cur_c < search_end && cur_c < file_len {
+                let rel = (cur_c - search_start) as usize;
+                let blk_slice: &[u8] = if rel + 26 <= slice.len() {
+                    &slice[rel..]
+                } else {
+                    break;
+                };
+                match inflate_bgzf_slice(blk_slice, cur_c, decomp, &mut tmp_uncomp, verify_crc) {
+                    Ok((_, sz)) if sz > 0 => return Ok(Some(cur_c)),
+                    Ok((bt, _)) => cur_c += bt as u64,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_bam_record_at(
+    source: &BlockSource,
+    file_len: u64,
+    blk0_coffset: u64,
+    end_vpos: VirtualPosition,
+    contig_lens: &[usize],
+    verify_crc: bool,
+    decomp: &mut Decompressor,
+    comp_scratch: &mut Vec<u8>,
+) -> io::Result<Option<VirtualPosition>> {
+    let mut lookahead = Vec::with_capacity(LOOKAHEAD_BLOCKS * MAX_BGZF_BLOCK_SIZE);
+    let mut blk0_len = 0usize;
+    let mut reached_end = false;
+    let mut cur_c = blk0_coffset;
+    let mut uncomp_blk = [0u8; MAX_BGZF_BLOCK_SIZE];
+
+    if comp_scratch.len() < MAX_BGZF_BLOCK_SIZE {
+        comp_scratch.resize(MAX_BGZF_BLOCK_SIZE, 0);
+    }
+
+    for _ in 0..LOOKAHEAD_BLOCKS {
+        if cur_c >= file_len {
+            reached_end = true;
+            break;
+        }
+        let cur_vpos = VirtualPosition::new(cur_c, 0).unwrap_or(VirtualPosition::MAX);
+        if cur_vpos >= end_vpos {
+            reached_end = true;
+            break;
+        }
+
+        let (bt, isize) = match source {
+            #[cfg(unix)]
+            BlockSource::Mmap { mapped, .. } => {
+                let slice = &mapped.as_slice()[cur_c as usize..];
+                inflate_bgzf_slice(slice, cur_c, decomp, &mut uncomp_blk, verify_crc)?
+            }
+            BlockSource::File { .. } => {
+                let got = source.read_window(cur_c, &mut comp_scratch[..MAX_BGZF_BLOCK_SIZE])?;
+                inflate_bgzf_slice(&comp_scratch[..got], cur_c, decomp, &mut uncomp_blk, verify_crc)?
+            }
+        };
+
+        if cur_c == blk0_coffset {
+            blk0_len = isize;
+        }
+        if isize > 0 {
+            lookahead.extend_from_slice(&uncomp_blk[..isize]);
+        }
+        cur_c += bt as u64;
+        if cur_c >= file_len || VirtualPosition::new(cur_c, 0).unwrap_or(VirtualPosition::MAX) >= end_vpos
+        {
+            reached_end = true;
+        }
+    }
+
+    if blk0_len == 0 || lookahead.len() < 36 {
+        return Ok(None);
+    }
+
+    for u in 0..blk0_len {
+        if validate_record_chain(&lookahead, u, contig_lens, reached_end) {
+            let Some(u16_off) = u16::try_from(u).ok() else {
+                break;
+            };
+            if let Some(vpos) = VirtualPosition::new(blk0_coffset, u16_off)
+                && vpos < end_vpos
+            {
+                return Ok(Some(vpos));
+            }
+            return Ok(None);
+        }
+    }
+
+    Ok(None)
+}
+
+fn validate_record_chain(
+    buf: &[u8],
+    start: usize,
+    contig_lens: &[usize],
+    reached_end: bool,
+) -> bool {
+    let mut pos = start;
+    let mut count = 0usize;
+
+    while count < SYNC_CHAIN_RECORDS {
+        if pos == buf.len() {
+            return reached_end && count >= 2;
+        }
+        if pos + 4 > buf.len() {
+            return false;
+        }
+        let bs = u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
+        if !(32..=MAX_SYNC_RECORD_SIZE).contains(&bs) {
+            return false;
+        }
+        if pos + 4 + bs > buf.len() {
+            return false;
+        }
+        if !is_plausible_bam_record(&buf[pos + 4..pos + 4 + bs], contig_lens) {
+            return false;
+        }
+        pos += 4 + bs;
+        count += 1;
+    }
+
+    true
+}
+
+fn is_plausible_bam_record(rec: &[u8], contig_lens: &[usize]) -> bool {
+    if rec.len() < 32 {
+        return false;
+    }
+
+    let ref_id = i32::from_le_bytes(rec[0..4].try_into().unwrap());
+    let rpos = i32::from_le_bytes(rec[4..8].try_into().unwrap());
+    if ref_id == -1 {
+        if rpos != -1 {
+            return false;
+        }
+    } else if ref_id < 0
+        || (ref_id as usize) >= contig_lens.len()
+        || rpos < -1
+        || (rpos >= 0 && (rpos as usize) >= contig_lens[ref_id as usize])
+    {
+        return false;
+    }
+
+    let l_read_name = usize::from(rec[8]);
+    if l_read_name == 0 || 32 + l_read_name > rec.len() {
+        return false;
+    }
+    let name_bytes = &rec[32..32 + l_read_name];
+    if *name_bytes.last().unwrap() != 0 {
+        return false;
+    }
+    if !name_bytes[..l_read_name - 1]
+        .iter()
+        .all(|&b| (0x21..=0x7e).contains(&b))
+    {
+        return false;
+    }
+
+    let n_cigar_op = usize::from(u16::from_le_bytes([rec[12], rec[13]]));
+    let l_seq = i32::from_le_bytes(rec[16..20].try_into().unwrap());
+    if !(0..=10_000_000).contains(&l_seq) {
+        return false;
+    }
+    let l_seq_u = l_seq as usize;
+
+    let next_ref_id = i32::from_le_bytes(rec[20..24].try_into().unwrap());
+    let next_pos = i32::from_le_bytes(rec[24..28].try_into().unwrap());
+    if next_ref_id == -1 {
+        if next_pos != -1 {
+            return false;
+        }
+    } else if next_ref_id < 0
+        || (next_ref_id as usize) >= contig_lens.len()
+        || next_pos < -1
+        || (next_pos >= 0 && (next_pos as usize) >= contig_lens[next_ref_id as usize])
+    {
+        return false;
+    }
+
+    let cigar_off = 32 + l_read_name;
+    let Some(cigar_bytes) = n_cigar_op.checked_mul(4) else {
+        return false;
+    };
+    let Some(seq_off) = cigar_off.checked_add(cigar_bytes) else {
+        return false;
+    };
+    let Some(qual_off) = seq_off.checked_add(l_seq_u.div_ceil(2)) else {
+        return false;
+    };
+    let Some(aux_off) = qual_off.checked_add(l_seq_u) else {
+        return false;
+    };
+    if aux_off > rec.len() {
+        return false;
+    }
+
+    if n_cigar_op > 0 {
+        let mut query_len = 0usize;
+        let cigar_slice = &rec[cigar_off..seq_off];
+        let (ops, []) = cigar_slice.as_chunks::<4>() else {
+            return false;
+        };
+        let is_long_cigar_sentinel = if n_cigar_op == 2 && l_seq_u > 0 {
+            let w0 = u32::from_le_bytes(ops[0]);
+            let w1 = u32::from_le_bytes(ops[1]);
+            (w0 & 0xF) == 4 && (w0 >> 4) as usize == l_seq_u && (w1 & 0xF) == 3
+        } else {
+            false
+        };
+        for &raw in ops {
+            let w = u32::from_le_bytes(raw);
+            let op = w & 0x0F;
+            let len = (w >> 4) as usize;
+            if op > 8 || len == 0 {
+                return false;
+            }
+            if ((REF_CONSUMING_OR_QUERY_MASK >> op) & 1) != 0 {
+                let Some(next) = query_len.checked_add(len) else {
+                    return false;
+                };
+                query_len = next;
+            }
+        }
+        if l_seq_u > 0 && !is_long_cigar_sentinel && query_len != l_seq_u {
+            return false;
+        }
+    }
+
+    let qual_slice = &rec[qual_off..aux_off];
+    if !qual_slice.is_empty() {
+        let all_missing = qual_slice.iter().all(|&q| q == 0xFF);
+        if !all_missing && !qual_slice.iter().all(|&q| q <= 93) {
+            return false;
+        }
+    }
+
+    validate_aux_tags(&rec[aux_off..])
+}
+
+fn validate_aux_tags(aux: &[u8]) -> bool {
+    let mut p = 0usize;
+    while p < aux.len() {
+        if p + 3 > aux.len() {
+            return false;
+        }
+        let t0 = aux[p];
+        let t1 = aux[p + 1];
+        if !t0.is_ascii_alphanumeric() || !t1.is_ascii_alphanumeric() {
+            return false;
+        }
+        let ty = aux[p + 2];
+        p += 3;
+        match ty {
+            b'A' | b'c' | b'C' => p += 1,
+            b's' | b'S' => p += 2,
+            b'i' | b'I' | b'f' => p += 4,
+            b'Z' | b'H' => {
+                let Some(nul_rel) = aux[p..].iter().position(|&b| b == 0) else {
+                    return false;
+                };
+                if !aux[p..p + nul_rel]
+                    .iter()
+                    .all(|&b| (0x20..=0x7e).contains(&b) || b == b'\t')
+                {
+                    return false;
+                }
+                p += nul_rel + 1;
+            }
+            b'B' => {
+                if p + 5 > aux.len() {
+                    return false;
+                }
+                let sub = aux[p];
+                let cnt = u32::from_le_bytes(aux[p + 1..p + 5].try_into().unwrap()) as usize;
+                let elem_sz = match sub {
+                    b'c' | b'C' => 1usize,
+                    b's' | b'S' => 2usize,
+                    b'i' | b'I' | b'f' => 4usize,
+                    _ => return false,
+                };
+                let Some(arr_bytes) = cnt.checked_mul(elem_sz) else {
+                    return false;
+                };
+                let Some(next) = p.checked_add(5).and_then(|v| v.checked_add(arr_bytes)) else {
+                    return false;
+                };
+                p = next;
+            }
+            _ => return false,
+        }
+        if p > aux.len() {
+            return false;
+        }
+    }
+    p == aux.len()
+}

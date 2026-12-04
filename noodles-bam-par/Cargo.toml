@@ -1,0 +1,23 @@
+[package]
+name = "noodles-bam-par"
+version = "0.1.0"
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Parallel BGZF block parsing, BAI byte-weighted scheduling, and zero-copy RecordRef streaming for noodles-bam"
+
+[dependencies]
+libdeflater.workspace = true
+rayon = "1.12.0"
+
+noodles-bam = { path = "../noodles-bam" }
+noodles-bgzf = { path = "../noodles-bgzf", features = ["libdeflate"] }
+noodles-core = { path = "../noodles-core" }
+noodles-csi = { path = "../noodles-csi" }
+noodles-sam = { path = "../noodles-sam" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true

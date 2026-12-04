@@ -1,0 +1,679 @@
+//! `.bai` compressed-byte-weighted partition planning, BED coalescing, and unmapped-tail subdivision.
+
+use std::{io, ops::Bound};
+
+use noodles_bam::bai;
+use noodles_bgzf::VirtualPosition;
+use noodles_core::{Position, Region, region::Interval};
+use noodles_csi::{BinningIndex, binning_index::index::reference_sequence::bin::Chunk};
+use noodles_sam as sam;
+use rayon::prelude::*;
+
+use crate::{block_stream::BlockSource, sync::plan_unindexed_range};
+
+const LINEAR_INDEX_SHIFT: usize = 14; // 16,384 bp per BAI linear index bin
+const LINEAR_INDEX_WINDOW: usize = 1 << LINEAR_INDEX_SHIFT;
+
+/// Tuning parameters for parallel BAM partitioning and BED region coalescing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PlanConfig {
+    /// Target compressed byte budget per Rayon task (default: 4 MiB).
+    pub target_chunk_bytes: u64,
+    /// Maximum compressed byte gap across which adjacent BED targets are grouped
+    /// into a single sequential sweep (default: 512 KiB).
+    pub merge_gap_bytes: u64,
+    /// Optional flanking base pairs added on both sides of `WindowTask::fetch_interval`
+    /// for pileup callers that need local context (default: 0).
+    pub halo_bp: usize,
+}
+
+impl Default for PlanConfig {
+    fn default() -> Self {
+        Self {
+            target_chunk_bytes: 4 * 1024 * 1024,
+            merge_gap_bytes: 512 * 1024,
+            halo_bp: 0,
+        }
+    }
+}
+
+impl PlanConfig {
+    /// Returns a copy with `target_chunk_bytes` set (clamped to at least 1 byte).
+    pub fn with_target_chunk_bytes(mut self, bytes: u64) -> Self {
+        self.target_chunk_bytes = bytes.max(1);
+        self
+    }
+
+    /// Returns a copy with `merge_gap_bytes` set.
+    pub fn with_merge_gap_bytes(mut self, bytes: u64) -> Self {
+        self.merge_gap_bytes = bytes;
+        self
+    }
+
+    /// Returns a copy with `halo_bp` set.
+    pub fn with_halo_bp(mut self, halo_bp: usize) -> Self {
+        self.halo_bp = halo_bp;
+        self
+    }
+}
+
+/// Contiguous whole-file virtual-offset partition aligned to BAM record boundaries.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ByteChunk {
+    /// Zero-based sequential order of this chunk in the BAM file.
+    pub chunk_index: usize,
+    /// Inclusive start virtual position (guaranteed record-aligned).
+    pub start: VirtualPosition,
+    /// Exclusive end virtual position (guaranteed record-aligned or EOF).
+    pub end: VirtualPosition,
+    /// Estimated compressed span in bytes (`end.compressed() - start.compressed()`).
+    pub estimated_comp_bytes: u64,
+}
+
+/// Single resolved region or split sub-tile inside a [`RegionTask`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TargetRegion {
+    /// Original index of this region in the caller's `&[Region]` slice.
+    pub original_index: usize,
+    /// 1-based inclusive start coordinate.
+    pub start: Position,
+    /// 1-based inclusive end coordinate.
+    pub end: Position,
+    /// For hotspot-split non-first tiles, emit only reads with `alignment_start >= d`
+    /// so boundary-spanning reads are never duplicated across tiles.
+    pub dedup_start: Option<Position>,
+}
+
+/// Coalesced parallel region-fetch unit covering one or more targets on one reference sequence.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RegionTask {
+    /// Deterministic sorted task ordinal (`0..N`).
+    pub task_index: usize,
+    /// Reference sequence ID (`tid`) in the BAM header.
+    pub reference_sequence_id: usize,
+    /// Targets sorted by `(start, end, original_index)`.
+    pub targets: Vec<TargetRegion>,
+    /// Maximum `end` coordinate across `targets` (enables early-exit while streaming).
+    pub max_target_end: Position,
+    /// Merged and gap-coalesced BGZF chunks covering `targets`.
+    pub bgzf_chunks: Vec<Chunk>,
+    /// Sum of compressed byte spans across `bgzf_chunks`.
+    pub estimated_comp_bytes: u64,
+}
+
+/// Byte-balanced pileup/analysis window with disjoint `emit_interval` and padded `fetch_interval`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WindowTask {
+    /// Deterministic genomic order ordinal (`0..N`).
+    pub window_index: usize,
+    /// Reference sequence ID (`tid`) in the BAM header.
+    pub reference_sequence_id: usize,
+    /// Strictly disjoint 1-based inclusive interval owned by this window for emission.
+    pub emit_interval: Interval,
+    /// Fetch interval (expanded by `±halo_bp`, clamped to `[1, contig_len]`).
+    pub fetch_interval: Interval,
+    /// Merged and gap-coalesced BGZF chunks covering `fetch_interval`.
+    pub bgzf_chunks: Vec<Chunk>,
+    /// Sum of compressed byte spans across `bgzf_chunks`.
+    pub estimated_comp_bytes: u64,
+}
+
+/// Plans balanced whole-file chunks (`[header_end, eof)`), preserving trailing unmapped reads.
+///
+/// Returned tasks are ordered descending by `estimated_comp_bytes` (LPT scheduling) so
+/// large chunks launch immediately in Rayon; each carries its sequential `chunk_index`.
+pub fn plan_whole_file(
+    header_end: VirtualPosition,
+    file_len: u64,
+    index: &bai::Index,
+    cfg: PlanConfig,
+) -> Vec<ByteChunk> {
+    let eof_c = file_len.min((1u64 << 48) - 1);
+    let eof_vpos = VirtualPosition::new(eof_c, 0).unwrap_or(VirtualPosition::MAX);
+    if header_end >= eof_vpos {
+        return Vec::new();
+    }
+
+    let mut offsets = Vec::with_capacity(8192);
+    offsets.push(header_end);
+    offsets.push(eof_vpos);
+
+    for rs in index.reference_sequences() {
+        for (&bin_id, bin) in rs.bins() {
+            if bin_id == 37_450 {
+                continue;
+            }
+            for chunk in bin.chunks() {
+                for v in [chunk.start(), chunk.end()] {
+                    if v >= header_end && v <= eof_vpos {
+                        offsets.push(v);
+                    }
+                }
+            }
+        }
+        for &v in rs.index() {
+            if v > VirtualPosition::MIN && v >= header_end && v <= eof_vpos {
+                offsets.push(v);
+            }
+        }
+    }
+
+    offsets.sort_unstable();
+    offsets.dedup();
+
+    let target_bytes = cfg.target_chunk_bytes.max(1);
+    let mut chunks = Vec::new();
+    let mut group_start = offsets[0];
+
+    for (idx, &v) in offsets.iter().enumerate().skip(1) {
+        let comp_span = v.compressed().saturating_sub(group_start.compressed());
+        let is_last = idx + 1 == offsets.len();
+        if (comp_span >= target_bytes || is_last) && v > group_start {
+            chunks.push(ByteChunk {
+                chunk_index: chunks.len(),
+                start: group_start,
+                end: v,
+                estimated_comp_bytes: comp_span.max(1),
+            });
+            group_start = v;
+        }
+    }
+
+    chunks.sort_by(|a, b| {
+        b.estimated_comp_bytes
+            .cmp(&a.estimated_comp_bytes)
+            .then_with(|| a.chunk_index.cmp(&b.chunk_index))
+    });
+
+    chunks
+}
+
+/// Plans whole-file chunks from `.bai`, automatically subdividing any oversized gaps or
+/// trailing unmapped regions (`> 2 * target_chunk_bytes`) using speculative record sync.
+pub(crate) fn plan_whole_file_with_tail_sync(
+    header: &sam::Header,
+    header_end: VirtualPosition,
+    source: &BlockSource,
+    index: &bai::Index,
+    verify_crc: bool,
+    cfg: PlanConfig,
+) -> io::Result<Vec<ByteChunk>> {
+    let base = plan_whole_file(header_end, source.file_len(), index, cfg);
+    let split_threshold = cfg.target_chunk_bytes.max(1).saturating_mul(2);
+    if !base.iter().any(|c| c.estimated_comp_bytes > split_threshold) {
+        return Ok(base);
+    }
+
+    let mut ordered = Vec::with_capacity(base.len());
+    for chunk in base {
+        if chunk.estimated_comp_bytes > split_threshold {
+            let sub = plan_unindexed_range(header, chunk.start, chunk.end, source, verify_crc, cfg)?;
+            ordered.extend(sub);
+        } else {
+            ordered.push(chunk);
+        }
+    }
+
+    ordered.sort_by_key(|c| c.start);
+    for (idx, chunk) in ordered.iter_mut().enumerate() {
+        chunk.chunk_index = idx;
+    }
+
+    ordered.sort_by(|a, b| {
+        b.estimated_comp_bytes
+            .cmp(&a.estimated_comp_bytes)
+            .then_with(|| a.chunk_index.cmp(&b.chunk_index))
+    });
+
+    Ok(ordered)
+}
+
+/// Resolves, hotspot-splits, and BGZF-coalesces arbitrary BED/genomic regions into [`RegionTask`]s.
+///
+/// Returned tasks are sorted descending by `estimated_comp_bytes` (LPT scheduling).
+pub fn plan_regions(
+    header: &sam::Header,
+    index: &bai::Index,
+    regions: &[Region],
+    cfg: PlanConfig,
+) -> io::Result<Vec<RegionTask>> {
+    if regions.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    struct RawTile {
+        ref_id: usize,
+        start: Position,
+        end: Position,
+        original_index: usize,
+        dedup_start: Option<Position>,
+        bgzf_chunks: Vec<Chunk>,
+        min_c: u64,
+        max_c: u64,
+    }
+
+    let target_bytes = cfg.target_chunk_bytes.max(1);
+    let mut tiles: Vec<RawTile> = if regions.len() >= 256 {
+        let per_reg = regions
+            .par_iter()
+            .enumerate()
+            .map(|(original_index, region)| -> io::Result<Vec<RawTile>> {
+                let (ref_id, start, end) = resolve_closed_region(header, region)?;
+                let linear = index
+                    .reference_sequences()
+                    .get(ref_id)
+                    .map(|rs| rs.index().as_slice())
+                    .unwrap_or(&[]);
+
+                let sub_intervals = split_interval_by_bai_bytes(linear, start, end, target_bytes);
+                let mut local = Vec::with_capacity(sub_intervals.len());
+                for (sub_idx, (sub_start, sub_end)) in sub_intervals.into_iter().enumerate() {
+                    let interval = Interval::from(sub_start..=sub_end);
+                    let bgzf_chunks = index.query(ref_id, interval)?;
+                    if bgzf_chunks.is_empty() {
+                        continue;
+                    }
+                    let min_c = bgzf_chunks
+                        .iter()
+                        .map(|c| c.start().compressed())
+                        .min()
+                        .unwrap_or(0);
+                    let max_c = bgzf_chunks
+                        .iter()
+                        .map(|c| c.end().compressed())
+                        .max()
+                        .unwrap_or(min_c);
+
+                    local.push(RawTile {
+                        ref_id,
+                        start: sub_start,
+                        end: sub_end,
+                        original_index,
+                        dedup_start: if sub_idx > 0 { Some(sub_start) } else { None },
+                        bgzf_chunks,
+                        min_c,
+                        max_c,
+                    });
+                }
+                Ok(local)
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        per_reg.into_iter().flatten().collect()
+    } else {
+        let mut v = Vec::with_capacity(regions.len());
+        for (original_index, region) in regions.iter().enumerate() {
+            let (ref_id, start, end) = resolve_closed_region(header, region)?;
+            let linear = index
+                .reference_sequences()
+                .get(ref_id)
+                .map(|rs| rs.index().as_slice())
+                .unwrap_or(&[]);
+
+            let sub_intervals = split_interval_by_bai_bytes(linear, start, end, target_bytes);
+            for (sub_idx, (sub_start, sub_end)) in sub_intervals.into_iter().enumerate() {
+                let interval = Interval::from(sub_start..=sub_end);
+                let bgzf_chunks = index.query(ref_id, interval)?;
+                if bgzf_chunks.is_empty() {
+                    continue;
+                }
+                let min_c = bgzf_chunks
+                    .iter()
+                    .map(|c| c.start().compressed())
+                    .min()
+                    .unwrap_or(0);
+                let max_c = bgzf_chunks
+                    .iter()
+                    .map(|c| c.end().compressed())
+                    .max()
+                    .unwrap_or(min_c);
+
+                v.push(RawTile {
+                    ref_id,
+                    start: sub_start,
+                    end: sub_end,
+                    original_index,
+                    dedup_start: if sub_idx > 0 { Some(sub_start) } else { None },
+                    bgzf_chunks,
+                    min_c,
+                    max_c,
+                });
+            }
+        }
+        v
+    };
+
+    tiles.sort_by(|a, b| {
+        a.ref_id
+            .cmp(&b.ref_id)
+            .then_with(|| a.start.cmp(&b.start))
+            .then_with(|| a.end.cmp(&b.end))
+            .then_with(|| a.original_index.cmp(&b.original_index))
+    });
+
+    let mut tasks = Vec::new();
+    let mut cur_tiles: Vec<TargetRegion> = Vec::new();
+    let mut cur_chunks: Vec<Chunk> = Vec::new();
+    let mut cur_ref: Option<usize> = None;
+    let mut cur_min_c = 0u64;
+    let mut cur_max_c = 0u64;
+    let mut cur_max_end = Position::MIN;
+
+    let flush_task = |tasks: &mut Vec<RegionTask>,
+                      ref_id: usize,
+                      tiles_buf: &mut Vec<TargetRegion>,
+                      chunks_buf: &mut Vec<Chunk>,
+                      max_end: Position| {
+        if tiles_buf.is_empty() {
+            return;
+        }
+        let mut sorted_targets = std::mem::take(tiles_buf);
+        sorted_targets.sort_by(|a, b| {
+            a.start
+                .cmp(&b.start)
+                .then_with(|| a.end.cmp(&b.end))
+                .then_with(|| a.original_index.cmp(&b.original_index))
+        });
+        let raw_chunks = std::mem::take(chunks_buf);
+        let merged = merge_bgzf_chunks(raw_chunks, 0);
+        let est_bytes = sum_chunk_comp_bytes(&merged);
+        tasks.push(RegionTask {
+            task_index: tasks.len(),
+            reference_sequence_id: ref_id,
+            targets: sorted_targets,
+            max_target_end: max_end,
+            bgzf_chunks: merged,
+            estimated_comp_bytes: est_bytes,
+        });
+    };
+
+    for tile in tiles {
+        let can_merge = match cur_ref {
+            Some(r) if r == tile.ref_id => {
+                let close_in_file = tile.min_c <= cur_max_c.saturating_add(cfg.merge_gap_bytes);
+                let combined_span = cur_max_c.max(tile.max_c).saturating_sub(cur_min_c);
+                close_in_file && combined_span <= target_bytes
+            }
+            _ => false,
+        };
+
+        if !can_merge {
+            if let Some(r) = cur_ref {
+                flush_task(
+                    &mut tasks,
+                    r,
+                    &mut cur_tiles,
+                    &mut cur_chunks,
+                    cur_max_end,
+                );
+            }
+            cur_ref = Some(tile.ref_id);
+            cur_min_c = tile.min_c;
+            cur_max_c = tile.max_c;
+            cur_max_end = tile.end;
+        } else {
+            cur_min_c = cur_min_c.min(tile.min_c);
+            cur_max_c = cur_max_c.max(tile.max_c);
+            cur_max_end = cur_max_end.max(tile.end);
+        }
+
+        cur_tiles.push(TargetRegion {
+            original_index: tile.original_index,
+            start: tile.start,
+            end: tile.end,
+            dedup_start: tile.dedup_start,
+        });
+        cur_chunks.extend(tile.bgzf_chunks);
+    }
+
+    if let Some(r) = cur_ref {
+        flush_task(
+            &mut tasks,
+            r,
+            &mut cur_tiles,
+            &mut cur_chunks,
+            cur_max_end,
+        );
+    }
+
+    tasks.sort_by(|a, b| {
+        b.estimated_comp_bytes
+            .cmp(&a.estimated_comp_bytes)
+            .then_with(|| a.task_index.cmp(&b.task_index))
+    });
+
+    Ok(tasks)
+}
+
+/// Splits `regions` (or all contigs in `header` when `None`) into `.bai` byte-balanced
+/// pileup/analysis windows with disjoint `emit_interval`s and optional `±halo_bp` padding.
+///
+/// Returned tasks are ordered descending by `estimated_comp_bytes` (LPT scheduling).
+pub fn plan_windows(
+    header: &sam::Header,
+    index: &bai::Index,
+    regions: Option<&[Region]>,
+    cfg: PlanConfig,
+) -> io::Result<Vec<WindowTask>> {
+    let mut resolved: Vec<(usize, Position, Position, usize)> = match regions {
+        Some(regs) => {
+            let mut v = Vec::with_capacity(regs.len());
+            for reg in regs {
+                let (ref_id, start, end) = resolve_closed_region(header, reg)?;
+                let contig_len = header
+                    .reference_sequences()
+                    .get_index(ref_id)
+                    .map(|(_, rs)| rs.length().get())
+                    .unwrap_or(end.get());
+                v.push((ref_id, start, end, contig_len));
+            }
+            v
+        }
+        None => header
+            .reference_sequences()
+            .iter()
+            .enumerate()
+            .map(|(ref_id, (_, rs))| {
+                let len = rs.length().get();
+                let end = Position::try_from(len).expect("NonZeroUsize >= 1");
+                (ref_id, Position::MIN, end, len)
+            })
+            .collect(),
+    };
+
+    if resolved.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    resolved.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+    let mut merged_spans: Vec<(usize, Position, Position, usize)> = Vec::with_capacity(resolved.len());
+    for (ref_id, start, end, contig_len) in resolved {
+        if let Some(last) = merged_spans.last_mut()
+            && last.0 == ref_id
+            && start.get() <= last.2.get().saturating_add(1)
+        {
+            if end > last.2 {
+                last.2 = end;
+            }
+            continue;
+        }
+        merged_spans.push((ref_id, start, end, contig_len));
+    }
+
+    let target_bytes = cfg.target_chunk_bytes.max(1);
+    let mut windows = Vec::new();
+
+    for (ref_id, span_start, span_end, contig_len) in merged_spans {
+        let linear = index
+            .reference_sequences()
+            .get(ref_id)
+            .map(|rs| rs.index().as_slice())
+            .unwrap_or(&[]);
+
+        for (emit_start, emit_end) in
+            split_interval_by_bai_bytes(linear, span_start, span_end, target_bytes)
+        {
+            let fetch_start_bp = emit_start.get().saturating_sub(cfg.halo_bp).max(1);
+            let fetch_end_bp = emit_end.get().saturating_add(cfg.halo_bp).min(contig_len);
+            let fetch_start = Position::try_from(fetch_start_bp).expect("clamped >= 1");
+            let fetch_end = Position::try_from(fetch_end_bp).expect("clamped >= 1");
+
+            let emit_interval = Interval::from(emit_start..=emit_end);
+            let fetch_interval = Interval::from(fetch_start..=fetch_end);
+
+            let raw_chunks = index.query(ref_id, fetch_interval)?;
+            let bgzf_chunks = merge_bgzf_chunks(raw_chunks, 0);
+            if bgzf_chunks.is_empty() {
+                continue;
+            }
+            let est_bytes = sum_chunk_comp_bytes(&bgzf_chunks);
+
+            windows.push(WindowTask {
+                window_index: windows.len(),
+                reference_sequence_id: ref_id,
+                emit_interval,
+                fetch_interval,
+                bgzf_chunks,
+                estimated_comp_bytes: est_bytes,
+            });
+        }
+    }
+
+    windows.sort_by(|a, b| {
+        b.estimated_comp_bytes
+            .cmp(&a.estimated_comp_bytes)
+            .then_with(|| a.window_index.cmp(&b.window_index))
+    });
+
+    Ok(windows)
+}
+
+fn resolve_closed_region(
+    header: &sam::Header,
+    region: &Region,
+) -> io::Result<(usize, Position, Position)> {
+    let ref_sequences = header.reference_sequences();
+    let ref_id = ref_sequences.get_index_of(region.name()).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("region reference sequence not found in BAM header: {region:?}"),
+        )
+    })?;
+    let (_, ref_map) = ref_sequences
+        .get_index(ref_id)
+        .expect("ref_id resolved via get_index_of");
+    let contig_len = ref_map.length().get();
+    let max_pos = Position::try_from(contig_len).expect("NonZeroUsize >= 1");
+
+    let start = match region.start() {
+        Bound::Included(p) => p,
+        Bound::Excluded(p) => p
+            .checked_add(1)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "region start overflow"))?,
+        Bound::Unbounded => Position::MIN,
+    };
+
+    let end = match region.end() {
+        Bound::Included(p) => p.min(max_pos),
+        Bound::Excluded(p) => {
+            let e = p.get().saturating_sub(1);
+            Position::try_from(e.max(1)).expect(">= 1")
+        }
+        Bound::Unbounded => max_pos,
+    };
+
+    if start > end {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("empty or reversed region interval: {region:?}"),
+        ));
+    }
+
+    Ok((ref_id, start, end))
+}
+
+fn split_interval_by_bai_bytes(
+    linear: &[VirtualPosition],
+    start: Position,
+    end: Position,
+    target_bytes: u64,
+) -> Vec<(Position, Position)> {
+    let start_bp = start.get();
+    let end_bp = end.get();
+    if linear.is_empty() {
+        return vec![(start, end)];
+    }
+
+    let bin_start = (start_bp - 1) >> LINEAR_INDEX_SHIFT;
+    if bin_start >= linear.len() {
+        return vec![(start, end)];
+    }
+    let bin_end = ((end_bp - 1) >> LINEAR_INDEX_SHIFT).min(linear.len() - 1);
+
+    let mut out = Vec::new();
+    let mut cur_start = start_bp;
+    let mut anchor_c: Option<u64> = None;
+
+    for (bin_idx, &vpos) in linear.iter().enumerate().take(bin_end + 1).skip(bin_start) {
+        if vpos == VirtualPosition::MIN {
+            continue;
+        }
+        let c = vpos.compressed();
+        match anchor_c {
+            None => anchor_c = Some(c),
+            Some(anchor) => {
+                if c.saturating_sub(anchor) >= target_bytes {
+                    let split_end = bin_idx * LINEAR_INDEX_WINDOW;
+                    if split_end >= cur_start && split_end < end_bp {
+                        out.push((
+                            Position::try_from(cur_start).expect(">= 1"),
+                            Position::try_from(split_end).expect(">= 1"),
+                        ));
+                        cur_start = split_end + 1;
+                        anchor_c = Some(c);
+                    }
+                }
+            }
+        }
+    }
+
+    if cur_start <= end_bp {
+        out.push((
+            Position::try_from(cur_start).expect(">= 1"),
+            Position::try_from(end_bp).expect(">= 1"),
+        ));
+    }
+
+    out
+}
+
+/// Merges overlapping or nearby BGZF [`Chunk`]s sorted by start offset.
+pub fn merge_bgzf_chunks(mut chunks: Vec<Chunk>, merge_gap_bytes: u64) -> Vec<Chunk> {
+    if chunks.is_empty() {
+        return chunks;
+    }
+
+    chunks.sort_by(|a, b| a.start().cmp(&b.start()).then_with(|| a.end().cmp(&b.end())));
+
+    let mut merged = Vec::with_capacity(chunks.len());
+    let mut cur = chunks[0];
+
+    for next in chunks.into_iter().skip(1) {
+        if next.start().compressed() <= cur.end().compressed().saturating_add(merge_gap_bytes) {
+            cur = Chunk::new(cur.start(), cur.end().max(next.end()));
+        } else {
+            merged.push(cur);
+            cur = next;
+        }
+    }
+    merged.push(cur);
+    merged
+}
+
+#[inline]
+fn sum_chunk_comp_bytes(chunks: &[Chunk]) -> u64 {
+    chunks
+        .iter()
+        .map(|c| c.end().compressed().saturating_sub(c.start().compressed()).max(1))
+        .sum::<u64>()
+        .max(1)
+}

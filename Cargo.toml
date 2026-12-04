@@ -2,6 +2,7 @@
 members = [
   "noodles",
   "noodles-bam",
+  "noodles-bam-par",
   "noodles-bcf",
   "noodles-bed",
   "noodles-bgzf",
