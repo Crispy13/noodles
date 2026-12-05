@@ -33,8 +33,10 @@
 
   * bam-par/pileup, reader: Add streaming `pysam`-style per-base column
     pileup engine (`PileupConfig`, `PileupColumn`, `PileupSegment`, `Indel`,
-    `ParallelReader::{par_pileup, par_pileup_with, par_pileup_windows}`) with
-    reusable `RawRecord` pools and `max_depth`/`min_base_quality`/`skip_empty`.
+    `ParallelReaderBuilder::pileup_config`, `ParallelReader::{par_pileup,
+    par_pileup_with, par_pileup_map, par_pileup_filter_map, par_pileup_reduce,
+    par_pileup_windows}`) with reusable `RawRecord` pools and
+    `max_depth`/`min_base_quality`/`skip_empty`.
 
   * bam-par/reader, planner, multi: Add high-level `ParallelReader` helpers
     (`open`, `par_for_each_record`, `par_fold_records`, `par_query`,

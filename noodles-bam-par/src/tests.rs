@@ -2482,3 +2482,124 @@ fn test_par_pileup_matches_par_depth_aligned_depth() -> io::Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn test_par_pileup_map_filter_map_reduce_and_builder_config() -> io::Result<()> {
+    let header = make_coord_sorted_header();
+    let records = make_synthetic_records(false);
+    let fix = TempBamFixture::create(&header, &records, true)?;
+
+    // 1. Default `pileup_config`: verify `par_pileup_map`, `par_pileup_filter_map`, `par_pileup_reduce`.
+    let par = ParallelReader::builder(&fix.bam_path)
+        .threads(4)
+        .filter(RecordFilter::mapped_primary())
+        .pileup_config(PileupConfig::default().with_max_depth(usize::MAX))
+        .plan_config(
+            PlanConfig::default()
+                .with_target_chunk_bytes(1024)
+                .with_max_window_bp(1500),
+        )
+        .build()?;
+    assert_eq!(
+        par.pileup_config(),
+        PileupConfig::default().with_max_depth(usize::MAX)
+    );
+
+    let region: Region = "chr1:1-50000".parse().unwrap();
+    let expected_depths = par.par_depth(&region)?;
+    let expected_cols: Vec<(usize, u32)> = expected_depths
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &d)| (d > 0).then_some((i + 1, d)))
+        .collect();
+
+    let mapped = par.par_pileup_map(&region, |col| Ok((col.pos(), col.aligned_depth() as u32)))?;
+    // `par_pileup_map` also emits D/N-only columns where `depth > 0` and `aligned_depth == 0`.
+    let mapped_aligned: Vec<(usize, u32)> =
+        mapped.iter().copied().filter(|&(_, d)| d > 0).collect();
+    assert!(mapped.len() > mapped_aligned.len());
+    assert_eq!(mapped_aligned, expected_cols);
+
+    let filtered = par.par_pileup_filter_map(&region, |col| {
+        let d = col.aligned_depth() as u32;
+        Ok((d >= 1 && (1000..=10_000).contains(&col.pos())).then_some((col.pos(), d)))
+    })?;
+    let expected_filtered: Vec<(usize, u32)> = expected_cols
+        .iter()
+        .copied()
+        .filter(|&(p, _)| (1000..=10_000).contains(&p))
+        .collect();
+    assert_eq!(filtered, expected_filtered);
+
+    let total_aligned: u64 = par.par_pileup_reduce(
+        &region,
+        || 0u64,
+        |acc, col| {
+            *acc += col.aligned_depth() as u64;
+            Ok(())
+        },
+        |a, b| a + b,
+    )?;
+    let expected_total: u64 = expected_depths.iter().map(|&d| u64::from(d)).sum();
+    assert_eq!(total_aligned, expected_total);
+
+    // Empty region returns `init()` cleanly without panicking.
+    let empty_region: Region = "chr1:180000-180100".parse().unwrap();
+    let empty_reduced: u64 = par.par_pileup_reduce(
+        &empty_region,
+        || 42u64,
+        |acc, col| {
+            *acc += col.aligned_depth() as u64;
+            Ok(())
+        },
+        |a, b| a + b,
+    )?;
+    assert_eq!(empty_reduced, 42);
+
+    // 2. Custom builder `pileup_config` (`min_base_quality` + `skip_empty: false`) honored by all combinators.
+    let cfg = PileupConfig::default()
+        .with_min_base_quality(25)
+        .with_skip_empty(false);
+    let configured = ParallelReader::builder(&fix.bam_path)
+        .threads(2)
+        .filter(RecordFilter::mapped_primary())
+        .pileup_config(cfg)
+        .build()?;
+    assert_eq!(configured.pileup_config(), cfg);
+
+    // Read `i = 1` covers `280..=429` with cyclic Phred qualities `20..=39`.
+    let sub_region: Region = "chr1:270-300".parse().unwrap();
+    let count_via_for_each = AtomicUsize::new(0);
+    configured.par_pileup(&sub_region, |col| {
+        for seg in col.segments() {
+            if !seg.is_del() && !seg.is_refskip() {
+                assert!(seg.qual().unwrap_or(0) >= 25);
+            }
+        }
+        count_via_for_each.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    })?;
+    assert_eq!(count_via_for_each.load(Ordering::Relaxed), 31);
+
+    let all_positions = configured.par_pileup_map(&sub_region, |col| Ok(col.pos()))?;
+    assert_eq!(all_positions, (270..=300).collect::<Vec<_>>());
+
+    let non_empty_positions = configured.par_pileup_filter_map(&sub_region, |col| {
+        Ok((!col.is_empty()).then_some(col.pos()))
+    })?;
+    assert!(!non_empty_positions.is_empty());
+    assert!(non_empty_positions.len() < 31);
+
+    let reduced_cols = configured.par_pileup_reduce(
+        &sub_region,
+        || 0usize,
+        |acc, _col| {
+            *acc += 1;
+            Ok(())
+        },
+        |a, b| a + b,
+    )?;
+    assert_eq!(reduced_cols, 31);
+
+    Ok(())
+}

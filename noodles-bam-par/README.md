@@ -115,7 +115,7 @@ multi.par_windows_with(Some(&[region]), Vec::new, |scratch: &mut Vec<(u32, u32)>
 ```
 
 **Choosing the right pileup API** (on `WES_IL_N_1 chr20:1-20M`, `12T`):
-- **`par_pileup` / `par_pileup_windows`** (`~8 lines`, `171.8 ms`): `pysam`-style per-base columns (`base`, `qual`, `indel`, `RecordRef`); **`2.88×`** faster than 12T Rayon-sharded `rust-htslib` (`495.2 ms`) and **`17.96×`** faster than `rust-htslib set_threads(12)` (`3,085.5 ms`).
+- **`par_pileup` / `par_pileup_map` / `par_pileup_filter_map` / `par_pileup_reduce`** (`~8 lines`, `171.8 ms`): `pysam`-style per-base columns (`base`, `qual`, `indel`, `RecordRef`), Rayon-style return values configured via `builder.pileup_config(...)`; **`2.88×`** faster than 12T Rayon-sharded `rust-htslib` (`495.2 ms`) and **`17.96×`** faster than `rust-htslib set_threads(12)` (`3,085.5 ms`).
 - **`par_depth` / `par_depth_windows`** (`1 line`): `samtools depth` coverage without per-column active-read buffering.
 - **`par_windows_with`** (`106.3 ms`): zero-copy custom read-centric loops (`4.66×` faster than 12T `rust-htslib` `pileup()`).
 

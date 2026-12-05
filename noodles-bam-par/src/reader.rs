@@ -40,6 +40,7 @@ pub struct ParallelReaderBuilder {
     io_mode: IoMode,
     filter: RecordFilter,
     plan_config: PlanConfig,
+    pileup_config: PileupConfig,
     cancel_token: Option<CancelToken>,
     progress: Option<Arc<Progress>>,
 }
@@ -57,6 +58,7 @@ impl ParallelReaderBuilder {
             io_mode: IoMode::Pread,
             filter: RecordFilter::all(),
             plan_config: PlanConfig::default(),
+            pileup_config: PileupConfig::default(),
             cancel_token: None,
             progress: None,
         }
@@ -122,6 +124,14 @@ impl ParallelReaderBuilder {
     /// Sets partitioning and coalescing parameters.
     pub fn plan_config(mut self, config: PlanConfig) -> Self {
         self.plan_config = config;
+        self
+    }
+
+    /// Sets the default [`PileupConfig`] used by [`ParallelReader::par_pileup`],
+    /// [`ParallelReader::par_pileup_map`], [`ParallelReader::par_pileup_filter_map`],
+    /// and [`ParallelReader::par_pileup_reduce`].
+    pub fn pileup_config(mut self, config: PileupConfig) -> Self {
+        self.pileup_config = config;
         self
     }
 
@@ -193,6 +203,7 @@ impl ParallelReaderBuilder {
             io_mode: self.io_mode,
             filter: self.filter,
             plan_config: self.plan_config,
+            pileup_config: self.pileup_config,
             cancel_token: self.cancel_token.unwrap_or_default(),
             progress: self.progress,
             pool,
@@ -252,6 +263,7 @@ pub struct ParallelReader {
     io_mode: IoMode,
     filter: RecordFilter,
     plan_config: PlanConfig,
+    pileup_config: PileupConfig,
     cancel_token: CancelToken,
     progress: Option<Arc<Progress>>,
     pool: Option<rayon::ThreadPool>,
@@ -318,6 +330,11 @@ impl ParallelReader {
     /// Returns the active [`PlanConfig`].
     pub fn plan_config(&self) -> PlanConfig {
         self.plan_config
+    }
+
+    /// Returns the active default [`PileupConfig`].
+    pub fn pileup_config(&self) -> PileupConfig {
+        self.pileup_config
     }
 
     /// Returns the reader's cooperative [`CancelToken`].
@@ -555,7 +572,7 @@ impl ParallelReader {
     }
 
     /// Visits per-base `pysam`-style [`PileupColumn`]s over a single `region` in parallel across
-    /// byte-weighted windows using default [`PileupConfig`] settings.
+    /// byte-weighted windows using [`Self::pileup_config`] (defaults to [`PileupConfig::default`]).
     ///
     /// Honors the reader's configured [`RecordFilter`] (to match `samtools` / `pysam` defaults,
     /// exclude `UNMAPPED | SECONDARY | QC_FAIL | DUPLICATE`).
@@ -563,10 +580,10 @@ impl ParallelReader {
     where
         F: Fn(PileupColumn<'_>) -> io::Result<()> + Sync,
     {
-        self.par_pileup_with(region, PileupConfig::default(), f)
+        self.par_pileup_with(region, self.pileup_config, f)
     }
 
-    /// Like [`Self::par_pileup`], with custom [`PileupConfig`] (`max_depth`, `min_base_quality`,
+    /// Like [`Self::par_pileup`], with explicit [`PileupConfig`] (`max_depth`, `min_base_quality`,
     /// `skip_empty`).
     pub fn par_pileup_with<F>(&self, region: &Region, config: PileupConfig, f: F) -> io::Result<()>
     where
@@ -579,6 +596,68 @@ impl ParallelReader {
             |_, _task, col| f(col),
         )?;
         Ok(())
+    }
+
+    /// Maps every emitted [`PileupColumn`] in `region` to `T` in parallel using
+    /// [`Self::pileup_config`], returning results in strict genomic order.
+    pub fn par_pileup_map<T, F>(&self, region: &Region, f: F) -> io::Result<Vec<T>>
+    where
+        T: Send,
+        F: Fn(PileupColumn<'_>) -> io::Result<T> + Sync,
+    {
+        self.par_pileup_filter_map(region, |col| f(col).map(Some))
+    }
+
+    /// Filters and maps emitted [`PileupColumn`]s in `region` in parallel using
+    /// [`Self::pileup_config`], keeping only `Some(T)` values in strict genomic order without
+    /// allocating for skipped columns.
+    pub fn par_pileup_filter_map<T, F>(&self, region: &Region, f: F) -> io::Result<Vec<T>>
+    where
+        T: Send,
+        F: Fn(PileupColumn<'_>) -> io::Result<Option<T>> + Sync,
+    {
+        let parts = self.par_pileup_windows(
+            Some(std::slice::from_ref(region)),
+            self.pileup_config,
+            Vec::new,
+            |acc, _task, col| {
+                if let Some(item) = f(col)? {
+                    acc.push(item);
+                }
+                Ok(())
+            },
+        )?;
+        let total: usize = parts.iter().map(Vec::len).sum();
+        let mut out = Vec::with_capacity(total);
+        for mut part in parts {
+            out.append(&mut part);
+        }
+        Ok(out)
+    }
+
+    /// Folds [`PileupColumn`]s per window in parallel using [`Self::pileup_config`] and reduces
+    /// window accumulators deterministically in genomic order into a single `T` (returns `init()`
+    /// if no windows match).
+    pub fn par_pileup_reduce<T, Init, Fold, Reduce>(
+        &self,
+        region: &Region,
+        init: Init,
+        fold: Fold,
+        reduce: Reduce,
+    ) -> io::Result<T>
+    where
+        T: Send,
+        Init: Fn() -> T + Sync,
+        Fold: Fn(&mut T, PileupColumn<'_>) -> io::Result<()> + Sync,
+        Reduce: FnMut(T, T) -> T,
+    {
+        let parts = self.par_pileup_windows(
+            Some(std::slice::from_ref(region)),
+            self.pileup_config,
+            &init,
+            |acc, _task, col| fold(acc, col),
+        )?;
+        Ok(parts.into_iter().reduce(reduce).unwrap_or_else(init))
     }
 
     /// Streams per-base [`PileupColumn`]s across byte-balanced windows in parallel, reusing one
