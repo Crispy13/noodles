@@ -258,6 +258,13 @@ pub struct ParallelReader {
 
 impl ParallelReader {
     /// Opens an indexed BAM file at `path` (auto-loads `.bai` or `.csi`) with default settings.
+    ///
+    /// Alias for [`Self::from_path`].
+    pub fn open<P: AsRef<Path>>(path: P) -> io::Result<Self> {
+        Self::from_path(path)
+    }
+
+    /// Opens an indexed BAM file at `path` (auto-loads `.bai` or `.csi`) with default settings.
     pub fn from_path<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         ParallelReaderBuilder::new(path.as_ref()).build()
     }
@@ -436,6 +443,114 @@ impl ParallelReader {
     {
         let _ = self.par_map_chunks(f)?;
         Ok(())
+    }
+
+    /// Visits every matching BAM record in the file in parallel across balanced chunks.
+    pub fn par_for_each_record<F>(&self, f: F) -> io::Result<()>
+    where
+        F: Fn(RecordRef<'_>) -> io::Result<()> + Sync,
+    {
+        self.par_for_each_chunk(|_, stream| stream.for_each_record(&f))
+    }
+
+    /// Folds matching BAM records per whole-file chunk in parallel, returning chunk accumulators
+    /// in deterministic file order.
+    pub fn par_fold_records<T, Init, F>(&self, init: Init, f: F) -> io::Result<Vec<T>>
+    where
+        T: Send,
+        Init: Fn() -> T + Sync,
+        F: Fn(&mut T, RecordRef<'_>) -> io::Result<()> + Sync,
+    {
+        self.par_map_chunks(|_, stream| {
+            let mut acc = init();
+            stream.for_each_record(|rec| f(&mut acc, rec))?;
+            Ok(acc)
+        })
+    }
+
+    /// Visits every matching record overlapping a single `region` in parallel (deduplicated across
+    /// hotspot sub-tiles).
+    pub fn par_query<F>(&self, region: &Region, f: F) -> io::Result<()>
+    where
+        F: Fn(RecordRef<'_>) -> io::Result<()> + Sync,
+    {
+        let _ = self.par_fetch_regions(std::slice::from_ref(region), |_task, stream| {
+            stream.for_each_raw_record(|_orig_idx, raw, _rec| {
+                let rec = RecordRef::new(raw).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "truncated BAM record")
+                })?;
+                f(rec)
+            })
+        })?;
+        Ok(())
+    }
+
+    /// Folds matching records overlapping a single `region` in parallel, returning per-task
+    /// accumulators in deterministic genomic order.
+    pub fn par_query_fold<T, Init, F>(
+        &self,
+        region: &Region,
+        init: Init,
+        f: F,
+    ) -> io::Result<Vec<T>>
+    where
+        T: Send,
+        Init: Fn() -> T + Sync,
+        F: Fn(&mut T, RecordRef<'_>) -> io::Result<()> + Sync,
+    {
+        self.par_fetch_regions(std::slice::from_ref(region), |_task, stream| {
+            let mut acc = init();
+            stream.for_each_raw_record(|_orig_idx, raw, _rec| {
+                let rec = RecordRef::new(raw).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "truncated BAM record")
+                })?;
+                f(&mut acc, rec)
+            })?;
+            Ok(acc)
+        })
+    }
+
+    /// Computes per-base CIGAR-aware read depth (`M`, `=`, `X` ops; `D`/`N` skipped) across
+    /// byte-balanced windows in parallel, reusing one `Vec<u32>` buffer per Rayon worker thread.
+    ///
+    /// Honors the reader's configured [`RecordFilter`] (to match `noodles_util::alignment::iter::Depth`
+    /// / `samtools depth`, exclude `UNMAPPED | SECONDARY | QC_FAIL | DUPLICATE`).
+    pub fn par_depth_windows<T, F>(&self, regions: Option<&[Region]>, f: F) -> io::Result<Vec<T>>
+    where
+        T: Send,
+        F: Fn(&WindowTask, &[u32]) -> io::Result<T> + Sync,
+    {
+        self.par_windows_with(regions, Vec::new, |scratch: &mut Vec<u32>, task, stream| {
+            let (start, end) = task.emit_range();
+            scratch.clear();
+            scratch.resize(task.emit_len(), 0);
+            stream.for_each_record(|rec| accumulate_record_depth(rec, start, end, scratch))?;
+            f(task, scratch)
+        })
+    }
+
+    /// Computes per-base CIGAR-aware read depth (`M`, `=`, `X` ops; `D`/`N` skipped) over a single
+    /// `region` in parallel, returning a dense `Vec<u32>` indexed by `pos - region_start`.
+    ///
+    /// Honors the reader's configured [`RecordFilter`] (to match `noodles_util::alignment::iter::Depth`
+    /// / `samtools depth`, exclude `UNMAPPED | SECONDARY | QC_FAIL | DUPLICATE`).
+    pub fn par_depth(&self, region: &Region) -> io::Result<Vec<u32>> {
+        let _ = self.require_index()?;
+        let (_ref_id, start, end) = crate::planner::resolve_closed_region(&self.header, region)?;
+        let region_start = start.get();
+        let total_len = end.get() - region_start + 1;
+
+        let window_slices = self
+            .par_depth_windows(Some(std::slice::from_ref(region)), |task, depths| {
+                Ok((task.emit_range().0, depths.to_vec()))
+            })?;
+
+        let mut out = vec![0u32; total_len];
+        for (win_start, slice) in window_slices {
+            let offset = win_start - region_start;
+            out[offset..offset + slice.len()].copy_from_slice(&slice);
+        }
+        Ok(out)
     }
 
     /// Streams whole-file chunks in parallel and delivers outputs to `consumer(chunk_idx, item)`
@@ -1029,4 +1144,63 @@ pub fn discover_associated_index<P: AsRef<Path>>(bam_path: P) -> io::Result<Opti
         return csi::fs::read(csi_replaced).map(BamIndex::Csi).map(Some);
     }
     Ok(None)
+}
+
+#[inline]
+fn accumulate_record_depth(
+    rec: RecordRef<'_>,
+    start: usize,
+    end: usize,
+    depths: &mut [u32],
+) -> io::Result<()> {
+    let Some(align_start) = rec.alignment_start().transpose()? else {
+        return Ok(());
+    };
+    let cigar_bytes = rec.cigar().as_bytes();
+    let (chunks, remainder) = cigar_bytes.as_chunks::<4>();
+    if !remainder.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid BAM CIGAR byte length",
+        ));
+    }
+
+    let mut ref_pos = align_start.get();
+    for &chunk in chunks {
+        let word = u32::from_le_bytes(chunk);
+        let code = word & 0x0F;
+        if code > 8 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid BAM CIGAR op code {code}"),
+            ));
+        }
+        if ref_pos > end {
+            break;
+        }
+        let op_len = (word >> 4) as usize;
+        match code {
+            // M, =, X consume reference and contribute read depth.
+            0 | 7 | 8 => {
+                if op_len > 0 {
+                    let op_end = ref_pos.saturating_add(op_len - 1);
+                    if op_end >= start {
+                        let lo = ref_pos.max(start) - start;
+                        let hi = op_end.min(end) - start;
+                        for d in &mut depths[lo..=hi] {
+                            *d = d.saturating_add(1);
+                        }
+                    }
+                    ref_pos = ref_pos.saturating_add(op_len);
+                }
+            }
+            // D, N consume reference without contributing read depth (`samtools depth` parity).
+            2 | 3 => {
+                ref_pos = ref_pos.saturating_add(op_len);
+            }
+            _ => {}
+        }
+    }
+
+    Ok(())
 }

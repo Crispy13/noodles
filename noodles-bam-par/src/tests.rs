@@ -1683,3 +1683,288 @@ fn test_interval_stream_leading_and_interior_overlap_parity() -> io::Result<()> 
 
     Ok(())
 }
+
+#[test]
+fn test_high_level_open_fold_and_query_parity() -> io::Result<()> {
+    let header = make_coord_sorted_header();
+    let records = make_synthetic_records(true);
+    let fix = TempBamFixture::create(&header, &records, true)?;
+
+    // 1. Default `ParallelReader::open` matches `read_all_stock`.
+    let par_open = ParallelReader::open(&fix.bam_path)?;
+    let par_open_count = par_open
+        .par_fold_records(
+            || 0usize,
+            |acc, _rec| {
+                *acc += 1;
+                Ok(())
+            },
+        )?
+        .into_iter()
+        .sum::<usize>();
+    let expected = read_all_stock(&fix.bam_path)?;
+    assert_eq!(par_open_count, expected.len());
+
+    let atomic_count = AtomicUsize::new(0);
+    par_open.par_for_each_record(|_rec| {
+        atomic_count.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    })?;
+    assert_eq!(atomic_count.load(Ordering::Relaxed), expected.len());
+
+    // 2. Small `target_chunk_bytes` + `RecordFilter` forces multi-chunk and multi-tile hotspot
+    // splitting on `par_query` / `par_query_fold` while remaining deduplicated and exact.
+    let filter = RecordFilter::mapped_primary().min_mapq(20);
+    let par_small = ParallelReader::builder(&fix.bam_path)
+        .threads(4)
+        .filter(filter)
+        .plan_config(PlanConfig::default().with_target_chunk_bytes(2048))
+        .build()?;
+
+    let region: Region = "chr1:5000-45000".parse().unwrap();
+    let mut stock_reader = File::open(&fix.bam_path).map(noodles_bam::io::Reader::new)?;
+    let stock_header = stock_reader.read_header()?;
+    let index = bai::fs::read(&fix.bai_path)?;
+    let mut expected_query_names = Vec::new();
+    for res in stock_reader
+        .query(&stock_header, &index, &region)?
+        .records()
+    {
+        let rec = res?;
+        if filter.matches_fields(rec.flags(), rec.mapping_quality()) {
+            expected_query_names.push(rec.name().unwrap().to_string());
+        }
+    }
+
+    let fold_names: Vec<String> = par_small
+        .par_query_fold(&region, Vec::new, |acc, rec| {
+            acc.push(rec.name().unwrap().to_string());
+            Ok(())
+        })?
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(fold_names, expected_query_names);
+
+    let par_query_hits = AtomicUsize::new(0);
+    par_small.par_query(&region, |_rec| {
+        par_query_hits.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    })?;
+    assert_eq!(
+        par_query_hits.load(Ordering::Relaxed),
+        expected_query_names.len()
+    );
+
+    Ok(())
+}
+
+#[test]
+fn test_par_depth_and_depth_windows_cigar_and_gap_parity() -> io::Result<()> {
+    let header = make_coord_sorted_header();
+    let bases = *b"ACGT";
+    let mut records = Vec::new();
+
+    // Cluster 1 at 100..220 with complex CIGAR ops (`H`, `M`, `I`, `D`, `N`, `=`, `X`, `S`).
+    let mut push_complex = |name: &str, pos: usize, flags: Flags, ops: &[Op], seq_len: usize| {
+        let seq: Vec<u8> = (0..seq_len).map(|i| bases[i & 3]).collect();
+        let qual = vec![30u8; seq_len];
+        records.push(
+            RecordBuf::builder()
+                .set_name(name)
+                .set_flags(flags)
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::try_from(pos).unwrap())
+                .set_mapping_quality(MappingQuality::new(60).unwrap())
+                .set_cigar(ops.iter().copied().collect())
+                .set_sequence(Sequence::from(seq))
+                .set_quality_scores(QualityScores::from(qual))
+                .build(),
+        );
+    };
+
+    push_complex(
+        "cigar_all_ops",
+        105,
+        Flags::empty(),
+        &[
+            Op::new(Kind::HardClip, 3),
+            Op::new(Kind::Match, 10),
+            Op::new(Kind::Insertion, 4),
+            Op::new(Kind::Deletion, 5),
+            Op::new(Kind::SequenceMatch, 6),
+            Op::new(Kind::Skip, 10),
+            Op::new(Kind::SequenceMismatch, 4),
+            Op::new(Kind::SoftClip, 2),
+        ],
+        26, // 10 + 4 + 6 + 4 + 2 (H and D/N do not consume query sequence)
+    );
+    push_complex(
+        "span_window",
+        118,
+        Flags::empty(),
+        &[Op::new(Kind::Match, 35)],
+        35,
+    );
+    // Filtered out when `RecordFilter::mapped_primary()` is used.
+    push_complex(
+        "dup_read",
+        120,
+        Flags::DUPLICATE,
+        &[Op::new(Kind::Match, 20)],
+        20,
+    );
+
+    // Uncovered gap between ~155..1000, then cluster 2 spanning 1000..1120.
+    for i in 0..80usize {
+        push_complex(
+            &format!("cluster2_{i:02}"),
+            1000 + i,
+            if i % 5 == 0 {
+                Flags::SECONDARY
+            } else {
+                Flags::empty()
+            },
+            &[
+                Op::new(Kind::Match, 25),
+                Op::new(Kind::Deletion, 3),
+                Op::new(Kind::Match, 15),
+            ],
+            40,
+        );
+    }
+
+    let fix = TempBamFixture::create(&header, &records, true)?;
+    let filter = RecordFilter::mapped_primary();
+    let par = ParallelReader::builder(&fix.bam_path)
+        .threads(4)
+        .filter(filter)
+        .plan_config(
+            PlanConfig::default()
+                .with_target_chunk_bytes(256)
+                .with_max_window_bp(20),
+        )
+        .build()?;
+
+    let region: Region = "chr1:90-1200".parse().unwrap();
+    let region_start = 90usize;
+    let region_end = 1200usize;
+    let total_len = region_end - region_start + 1;
+
+    // Scalar oracle matching `noodles_util::alignment::iter::Depth` / `samtools depth`.
+    let mut expected = vec![0u32; total_len];
+    for rec in &records {
+        let f = rec.flags();
+        if f.is_unmapped() || f.is_secondary() || f.is_qc_fail() || f.is_duplicate() {
+            continue;
+        }
+        let Some(mut rp) = rec.alignment_start().map(usize::from) else {
+            continue;
+        };
+        for op in rec.cigar().as_ref() {
+            match op.kind() {
+                Kind::Match | Kind::SequenceMatch | Kind::SequenceMismatch => {
+                    for p in rp..rp + op.len() {
+                        if p >= region_start && p <= region_end {
+                            expected[p - region_start] += 1;
+                        }
+                    }
+                    rp += op.len();
+                }
+                Kind::Deletion | Kind::Skip => {
+                    rp += op.len();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let actual = par.par_depth(&region)?;
+    assert_eq!(actual.len(), expected.len());
+    assert_eq!(actual, expected);
+
+    // Check `par_depth_windows` matches exact non-empty window slices too.
+    let win_slices =
+        par.par_depth_windows(Some(std::slice::from_ref(&region)), |task, depths| {
+            assert_eq!(depths.len(), task.emit_len());
+            Ok((task.emit_range(), depths.to_vec()))
+        })?;
+    let mut stitched = vec![0u32; total_len];
+    for ((w_start, w_end), slice) in win_slices {
+        assert_eq!(slice.len(), w_end - w_start + 1);
+        let off = w_start - region_start;
+        stitched[off..off + slice.len()].copy_from_slice(&slice);
+    }
+    assert_eq!(stitched, expected);
+
+    // Empty region returns all zeros of exact region length.
+    let empty_region: Region = "chr1:50000-50100".parse().unwrap();
+    assert_eq!(par.par_depth(&empty_region)?, vec![0u32; 101]);
+
+    Ok(())
+}
+
+#[test]
+fn test_window_task_range_helpers() -> io::Result<()> {
+    let header = make_coord_sorted_header();
+    let records = make_synthetic_records(false);
+    let fix1 = TempBamFixture::create(&header, &records, true)?;
+    let fix2 = TempBamFixture::create(&header, &records, true)?;
+
+    let region: Region = "chr1:1000-20000".parse().unwrap();
+    let par1 = ParallelReader::builder(&fix1.bam_path)
+        .plan_config(
+            PlanConfig::default()
+                .with_halo_bp(50)
+                .with_max_window_bp(4000),
+        )
+        .build()?;
+    let index = par1.index().unwrap();
+    let windows = crate::plan_windows(
+        par1.header(),
+        index,
+        Some(std::slice::from_ref(&region)),
+        par1.plan_config(),
+    )?;
+    assert!(!windows.is_empty());
+    for w in &windows {
+        let (es, ee) = w.emit_range();
+        let (fs, fe) = w.fetch_range();
+        assert_eq!(es, w.emit_interval.start().unwrap().get());
+        assert_eq!(ee, w.emit_interval.end().unwrap().get());
+        assert_eq!(w.emit_len(), ee - es + 1);
+        assert_eq!(fs, w.fetch_interval.start().unwrap().get());
+        assert_eq!(fe, w.fetch_interval.end().unwrap().get());
+        assert!(fs <= es && fe >= ee);
+    }
+
+    let r1 = ParallelReader::builder(&fix1.bam_path)
+        .plan_config(
+            PlanConfig::default()
+                .with_halo_bp(25)
+                .with_max_window_bp(4000),
+        )
+        .build()?;
+    let r2 = ParallelReader::builder(&fix2.bam_path)
+        .plan_config(
+            PlanConfig::default()
+                .with_halo_bp(25)
+                .with_max_window_bp(4000),
+        )
+        .build()?;
+    let multi = MultiBamReader::new(vec![r1, r2])?;
+    let mwindows = multi.plan_windows_in_order(Some(std::slice::from_ref(&region)))?;
+    assert!(!mwindows.is_empty());
+    for mw in &mwindows {
+        let (es, ee) = mw.emit_range();
+        let (fs, fe) = mw.fetch_range();
+        assert_eq!(es, mw.emit_interval.start().unwrap().get());
+        assert_eq!(ee, mw.emit_interval.end().unwrap().get());
+        assert_eq!(mw.emit_len(), ee - es + 1);
+        assert_eq!(fs, mw.fetch_interval.start().unwrap().get());
+        assert_eq!(fe, mw.fetch_interval.end().unwrap().get());
+        assert!(fs <= es && fe >= ee);
+    }
+
+    Ok(())
+}

@@ -12,52 +12,47 @@
 //!
 //! ## 1. Read a whole BAM in parallel
 //!
-//! Pushes [`RecordFilter`] to the 32B header and accumulates per-worker totals without locks (supports unindexed/unsorted BAMs via `.allow_unindexed(true)`).
+//! [`ParallelReader::open`] (or [`ParallelReader::builder`] for custom threads/filters/unindexed mode) pairs with `par_fold_records` or `par_for_each_record` for simple parallel loops:
 //!
 //! ```no_run
-//! use noodles_bam_par::{ParallelReader, Progress, RecordFilter, RecordRefExt};
-//!
-//! let progress = Progress::new();
-//! let filter = RecordFilter::mapped_primary().min_mapq(20).proper_pair().abs_tlen_range(50, 1000);
+//! use noodles_bam_par::{ParallelReader, RecordFilter, RecordRefExt};
 //!
 //! let reader = ParallelReader::builder("sample.bam")
 //!     .allow_unindexed(true)
-//!     .threads(12)
-//!     .filter(filter)
-//!     .progress(progress.clone())
+//!     .filter(RecordFilter::mapped_primary().min_mapq(20))
 //!     .build()?;
 //!
-//! let chunks = reader.par_map_chunks(|_, stream| {
-//!     let (mut reads, mut bases, mut nm_sum) = (0u64, 0u64, 0i64);
-//!     stream.for_each_record(|rec| {
-//!         reads += 1;
-//!         bases += rec.sequence().len() as u64;
+//! let totals = reader.par_fold_records(
+//!     || (0u64, 0i64),
+//!     |(reads, nm_sum), rec| {
+//!         *reads += 1;
 //!         if let Some(nm) = rec.aux_int(*b"NM")? {
-//!             nm_sum += nm;
+//!             *nm_sum += nm;
 //!         }
 //!         Ok(())
-//!     })?;
-//!     Ok((reads, bases, nm_sum))
-//! })?;
-//! # let _ = (chunks, progress.snapshot());
+//!     },
+//! )?;
+//! # let _ = totals;
 //! # Ok::<_, std::io::Error>(())
 //! ```
 //!
-//! ## 2. Fetch BED regions with coalesced BGZF reads
+//! ## 2. Query a region & fetch BED intervals
 //!
-//! Merges nearby targets into one [`RegionTask`] so shared BGZF blocks inflate once; [`RawRecord::from_raw_bytes`] clones transiently borrowed slices when keeping owned reads.
+//! [`ParallelReader::par_query`] queries a single region directly, while `par_fetch_regions` coalesces nearby BED intervals so shared BGZF blocks inflate once (`RawRecord::from_raw_bytes` clones kept slices):
 //!
 //! ```no_run
 //! use noodles_bam_par::{ParallelReader, RawRecord, RecordFilter, RecordRefExt};
 //! use noodles_core::Region;
 //!
-//! let regions: Vec<Region> = vec!["chr20:100000-101000".parse()?, "chr20:101500-102000".parse()?];
-//! let reader = ParallelReader::builder("sample.bam").filter(RecordFilter::mapped_primary()).build()?;
+//! let reader = ParallelReader::open("sample.bam")?;
+//! reader.par_query(&"chr20:100000-200000".parse()?, |_rec| Ok(()))?;
 //!
-//! let hits = reader.par_fetch_regions(&regions, |_task, stream| {
+//! let regions: Vec<Region> = vec!["chr20:100000-101000".parse()?, "chr20:101500-102000".parse()?];
+//! let filtered = ParallelReader::builder("sample.bam").filter(RecordFilter::mapped_primary()).build()?;
+//! let hits = filtered.par_fetch_regions(&regions, |_task, stream| {
 //!     let mut local = Vec::new();
 //!     stream.for_each_raw_record(|orig_idx, raw, rec| {
-//!         let _end = rec.alignment_end_fast().transpose()?; // zero-alloc CIGAR end
+//!         let _end = rec.alignment_end_fast().transpose()?;
 //!         local.push((orig_idx, RawRecord::from_raw_bytes(raw)?));
 //!         Ok(())
 //!     })?;
@@ -67,50 +62,25 @@
 //! # Ok::<_, Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! ## 3. Byte-weighted windowed pileup
+//! ## 3. Parallel per-base CIGAR depth & byte-weighted windows
 //!
-//! Allocates one reusable `Vec<u32>` per thread (`Vec::new`), converts `task.emit_interval`'s `Option<Position>` bounds to 1-based `usize`, and clips reads to `[start, end]`.
+//! [`ParallelReader::par_depth`] computes `samtools depth`-style (`M`/`=`/`X`, skipping `D`/`N`) coverage over a region in one call; `par_depth_windows` / `par_windows_with` stream across byte-balanced windows using `task.emit_range()`:
 //!
 //! ```no_run
-//! use noodles_bam_par::{ParallelReader, RecordFilter, RecordRefExt};
+//! use noodles_bam_par::{ParallelReader, RecordFilter};
 //! use noodles_core::Region;
 //!
 //! let region: Region = "chr20:1-1000000".parse()?;
 //! let reader = ParallelReader::builder("sample.bam").filter(RecordFilter::mapped_primary()).build()?;
 //!
-//! let window_counts = reader.par_windows_with(
-//!     Some(std::slice::from_ref(&region)),
-//!     Vec::new, // one reusable scratch buffer per Rayon thread
-//!     |scratch: &mut Vec<u32>, task, stream| {
-//!         // `Interval` uses `Option<Position>` (`NonZeroUsize`); `.get()` yields 1-based `usize`.
-//!         let start = task.emit_interval.start().map(|p| p.get()).unwrap_or(1);
-//!         let end = task.emit_interval.end().map(|p| p.get()).unwrap_or(start);
-//!         scratch.clear();
-//!         scratch.resize(end - start + 1, 0);
-//!
-//!         stream.for_each_record(|rec| {
-//!             if let (Some(s), Some(e)) = (
-//!                 rec.alignment_start().transpose()?,
-//!                 rec.alignment_end_fast().transpose()?,
-//!             ) {
-//!                 // Clip to `[start, end]` so boundary-spanning reads are never double-counted.
-//!                 for pos in s.get().max(start)..=e.get().min(end) {
-//!                     scratch[pos - start] += 1;
-//!                 }
-//!             }
-//!             Ok(())
-//!         })?;
-//!
-//!         Ok(scratch.iter().map(|&c| u64::from(c)).sum::<u64>())
-//!     },
-//! )?;
-//! # let _ = window_counts;
+//! let depths = reader.par_depth(&region)?;
+//! # let _ = depths;
 //! # Ok::<_, Box<dyn std::error::Error>>(())
 //! ```
 //!
 //! ## 4. Synchronized Tumor / Normal streaming
 //!
-//! [`MultiBamReader`] balances windows by joint compressed bytes (`tumor + normal`) and streams both BAMs over the same `task.emit_interval`.
+//! [`MultiBamReader`] balances windows by joint compressed bytes (`tumor + normal`) and exposes `task.emit_range()` / `task.emit_len()`:
 //!
 //! ```no_run
 //! use noodles_bam_par::{MultiBamReader, ParallelReader, RecordFilter, RecordRefExt};
@@ -126,10 +96,9 @@
 //!     Some(std::slice::from_ref(&region)),
 //!     Vec::new,
 //!     |scratch: &mut Vec<(u32, u32)>, task, streams| {
-//!         let start = task.emit_interval.start().map(|p| p.get()).unwrap_or(1);
-//!         let end = task.emit_interval.end().map(|p| p.get()).unwrap_or(start);
+//!         let (start, end) = task.emit_range();
 //!         scratch.clear();
-//!         scratch.resize(end - start + 1, (0, 0));
+//!         scratch.resize(task.emit_len(), (0, 0));
 //!
 //!         for bam_idx in 0..2 {
 //!             streams.for_each_record(bam_idx, |rec| {
@@ -165,15 +134,15 @@
 //!
 //! All **9 optimizations**, ranked by measured runtime reduction:
 //!
-//! 1. **End-to-end per-core pipeline (`−78%` to `−84%`, `4.6×–6.2×` whole-BAM)**: Eliminates the serial consumer thread and cross-thread queue churn; I/O, `libdeflate` inflate+CRC32, validation, filtering, and callbacks run per core (`chrom20` scalar: `1,215 ms -> 195 ms`; `16.2 GB` WGS: `27.2 s -> 5.9 s`).
-//! 2. **Compressed-byte-weighted windows + reusable `scratch` (`−88%` total / `8.57×` WES pileup; `−51%` from `scratch` reuse)**: Splits pileup and [`MultiBamReader`] cohorts by compressed bytes instead of fixed bp (`WES chr20:1-20M: 862 ms -> 101 ms`) and reuses one buffer per thread (`204 ms -> 101 ms`).
-//! 3. **Parallel `.bai`/`.csi` planning, LPT scheduling & zero-gap BED coalescing (`−63%`, `2.72×` on 10k BEDs)**: Queries indices in parallel, schedules largest chunks first (LPT) to prevent tail stragglers, and merges nearby BED intervals into one BGZF sweep (`781 ms -> 287 ms`).
-//! 4. **Adaptive `64–256 KiB` L2-resident `pread` vs `mmap` (`−62%` vs `mmap` on 16.2 GB WGS)**: Fits hot worker buffers inside L2 cache (`~8 MB` RSS vs `13.15 GB` mapped RSS), avoids multi-GB minor page-fault/dTLB shootdowns (`16.45 s -> 6.24 s`), and clamps read-ahead to region spans.
-//! 5. **Zero-allocation raw CIGAR & O(1) raw `aux_*` scanning ([`RecordRefExt`], `−29%` on CIGAR-heavy loops)**: `alignment_end_fast()` reads packed 4-byte CIGAR words inline (no `Box<dyn Cigar>` heap allocation; `1,216 ms -> 862 ms`) and `aux_*()` skips tags in O(1) pointer steps.
-//! 6. **Zero-copy `RecordRef<'_>` over the 64 KiB inflate buffer (+ 1-copy [`RawRecord`])**: Eliminates per-record `memcpy` into `bam::Record` (bundled in #1; only cross-block straddling records touch a reusable `spill_buf`).
-//! 7. **32-byte header [`RecordFilter`] pushdown (`−15%` on selective scans)**: Rejects non-matching reads directly from the raw 32-byte BAM header inside [`BlockStream`] before full bounds validation or callback dispatch (`--tlen 90-150`: `121.5 ms -> 103.4 ms`, `2.88 GB/s`).
-//! 8. **O(1) BGZF framing + 4-record sync ([`plan_unindexed_file`], `−5%` on 16.2 GB WGS; `−99.7%` open time)**: Skips `.bai` parsing (`open: 458 ms -> 1.5 ms`, RSS `38.9 MB -> 8.2 MB`) and unlocks full multi-core scaling on unindexed or unsorted BAMs.
-//! 9. **Per-block atomics & bounded sliding-window ordering (overhead avoidance: `+2.2%` ordered, `~180×` fewer atomics)**: Updates [`Progress`] / checks [`CancelToken`] once per BGZF block (not per record) and preserves strict genomic order via `max_in_flight` backpressure (`124.2 ms`, `6.9 MB` RSS).
+//! 1. **End-to-end per-core pipeline (`−84%`, `6.22×` whole-BAM scalar)**: Eliminates the serial consumer thread and cross-thread queue churn; I/O, `libdeflate` inflate+CRC32, validation, filtering, and callbacks run per core (`chrom20` scalar: `1,215 ms -> 195.3 ms`; `16.2 GB` WGS unindexed: `9.1 s` / `9.2 MB` RSS).
+//! 2. **Compressed-byte-weighted windows + reusable `scratch` (`−88%` total / `8.1×–8.57×` WES pileup; `−51%` from `scratch` reuse)**: Splits pileup and [`MultiBamReader`] cohorts by compressed bytes instead of fixed bp (`WES chr20:1-20M: 862 ms -> 106 ms`) and reuses one buffer per thread (`204 ms -> 101 ms`).
+//! 3. **Parallel `.bai`/`.csi` planning, LPT scheduling & zero-gap BED coalescing (`−64%`, `2.81×` on 10k BEDs)**: Queries indices in parallel, schedules largest chunks first (LPT) to prevent tail stragglers, and merges nearby BED intervals into one BGZF sweep (`781 ms -> 277.7 ms`).
+//! 4. **Adaptive `64–256 KiB` L2-resident `pread` vs `mmap` (`−62%` vs `mmap` on 16.2 GB WGS)**: Fits hot worker buffers inside L2 cache (`~8–9 MB` RSS vs `13.15 GB` mapped RSS), avoids multi-GB minor page-fault/dTLB shootdowns, and clamps read-ahead to region spans (`--tlen 90-150`: `104.1 ms`, `min 100.5 ms` = `2.97 GB/s`).
+//! 5. **Zero-allocation raw CIGAR & O(1) raw `aux_*` scanning ([`RecordRefExt`], `−29%` on CIGAR-heavy loops)**: `alignment_end_fast()` reads packed 4-byte CIGAR words inline (1-op fast path + AVX2 8-op path; no `Box<dyn Cigar>` heap allocation; `1,216 ms -> 862 ms`) and `aux_*()` skips tags in O(1) pointer steps with SIMD NUL scan.
+//! 6. **Zero-copy `RecordRef<'_>` over the sliding inflate buffer (+ 1-copy [`RawRecord`])**: Eliminates per-record `memcpy` into `bam::Record` (bundled in #1; only cross-block straddling records touch a reusable `spill_buf`).
+//! 7. **32-byte header [`RecordFilter`] pushdown + branchless validation**: Rejects non-matching reads directly from the raw 32-byte BAM header inside [`BlockStream`] before full bounds validation or callback dispatch (`--tlen 90-150`: `195.3 ms -> 104.1 ms`, `min 100.5 ms` = `2.97 GB/s`).
+//! 8. **O(1) BGZF framing + 4-record sync ([`plan_unindexed_file`], `−99.7%` open time)**: Skips `.bai` parsing (`16.2 GB` WGS open: `458 ms -> 1.1 ms`, `9.2 MB` RSS) and unlocks full multi-core scaling on unindexed or unsorted BAMs.
+//! 9. **Per-block atomics & bounded sliding-window ordering (`~180×` fewer atomics)**: Updates [`Progress`] / checks [`CancelToken`] once per BGZF block (not per record) and preserves strict genomic order via `max_in_flight` backpressure (`6.9 MB` RSS).
 //!
 //! **Example — why byte-weighted windows beat fixed-bp splits and 1T `pileup()`:**
 //!

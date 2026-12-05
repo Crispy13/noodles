@@ -46,6 +46,31 @@ pub struct MultiWindowTask {
     pub estimated_comp_bytes: u64,
 }
 
+impl MultiWindowTask {
+    /// Returns the 1-based inclusive `(start, end)` bounds of [`Self::emit_interval`].
+    #[inline]
+    pub fn emit_range(&self) -> (usize, usize) {
+        let start = self.emit_interval.start().map(usize::from).unwrap_or(1);
+        let end = self.emit_interval.end().map(usize::from).unwrap_or(start);
+        (start, end)
+    }
+
+    /// Returns the number of bases covered by [`Self::emit_interval`] (`end - start + 1`).
+    #[inline]
+    pub fn emit_len(&self) -> usize {
+        let (start, end) = self.emit_range();
+        end.saturating_sub(start) + 1
+    }
+
+    /// Returns the 1-based inclusive `(start, end)` bounds of [`Self::fetch_interval`].
+    #[inline]
+    pub fn fetch_range(&self) -> (usize, usize) {
+        let start = self.fetch_interval.start().map(usize::from).unwrap_or(1);
+        let end = self.fetch_interval.end().map(usize::from).unwrap_or(start);
+        (start, end)
+    }
+}
+
 /// Synchronized per-worker BAM stream handles for a single [`MultiWindowTask`].
 pub struct MultiWindowStreams<'a> {
     streams: &'a mut [BlockStream],
@@ -133,10 +158,9 @@ impl MultiWindowStreams<'_> {
 ///     Some(std::slice::from_ref(&region)),
 ///     Vec::new, // reusable per-thread `(tumor, normal)` depth scratch
 ///     |scratch: &mut Vec<(u32, u32)>, task, streams| {
-///         let start = task.emit_interval.start().map(|p| p.get()).unwrap_or(1);
-///         let end = task.emit_interval.end().map(|p| p.get()).unwrap_or(start);
+///         let (start, end) = task.emit_range();
 ///         scratch.clear();
-///         scratch.resize(end - start + 1, (0, 0));
+///         scratch.resize(task.emit_len(), (0, 0));
 ///
 ///         for bam_idx in 0..2 {
 ///             streams.for_each_record(bam_idx, |rec| {

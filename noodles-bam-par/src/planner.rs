@@ -136,6 +136,31 @@ pub struct WindowTask {
     pub estimated_comp_bytes: u64,
 }
 
+impl WindowTask {
+    /// Returns the 1-based inclusive `(start, end)` bounds of [`Self::emit_interval`].
+    #[inline]
+    pub fn emit_range(&self) -> (usize, usize) {
+        let start = self.emit_interval.start().map(usize::from).unwrap_or(1);
+        let end = self.emit_interval.end().map(usize::from).unwrap_or(start);
+        (start, end)
+    }
+
+    /// Returns the number of bases covered by [`Self::emit_interval`] (`end - start + 1`).
+    #[inline]
+    pub fn emit_len(&self) -> usize {
+        let (start, end) = self.emit_range();
+        end.saturating_sub(start) + 1
+    }
+
+    /// Returns the 1-based inclusive `(start, end)` bounds of [`Self::fetch_interval`].
+    #[inline]
+    pub fn fetch_range(&self) -> (usize, usize) {
+        let start = self.fetch_interval.start().map(usize::from).unwrap_or(1);
+        let end = self.fetch_interval.end().map(usize::from).unwrap_or(start);
+        (start, end)
+    }
+}
+
 #[inline]
 pub(crate) fn pos_or_err(raw: usize) -> io::Result<Position> {
     Position::try_from(raw).map_err(|e| {

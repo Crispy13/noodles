@@ -31,6 +31,12 @@
     covering flags, MAPQ, read length bounds, absolute template length, and
     reference sequence ID.
 
+  * bam-par/reader, planner, multi: Add high-level `ParallelReader` helpers
+    (`open`, `par_for_each_record`, `par_fold_records`, `par_query`,
+    `par_query_fold`, `par_depth`, `par_depth_windows`) and
+    `WindowTask`/`MultiWindowTask` interval helpers (`emit_range`, `emit_len`,
+    `fetch_range`).
+
   * bam-par/ext, aux: Add `RecordRefExt` with zero-allocation CIGAR
     span/end (`alignment_end_fast`) and zero-copy raw BAM auxiliary tag scanning
     (`aux_raw`, `aux_int`, `aux_str`, `aux_float`).
