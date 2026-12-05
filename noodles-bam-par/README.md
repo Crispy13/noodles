@@ -114,6 +114,11 @@ multi.par_windows_with(Some(&[region]), Vec::new, |scratch: &mut Vec<(u32, u32)>
 })?;
 ```
 
+**Choosing the right pileup API** (on `WES_IL_N_1 chr20:1-20M`, `12T`):
+- **`par_pileup` / `par_pileup_windows`** (`~8 lines`, `171.8 ms`): `pysam`-style per-base columns (`base`, `qual`, `indel`, `RecordRef`); **`2.88×`** faster than 12T Rayon-sharded `rust-htslib` (`495.2 ms`) and **`17.96×`** faster than `rust-htslib set_threads(12)` (`3,085.5 ms`).
+- **`par_depth` / `par_depth_windows`** (`1 line`): `samtools depth` coverage without per-column active-read buffering.
+- **`par_windows_with`** (`106.3 ms`): zero-copy custom read-centric loops (`4.66×` faster than 12T `rust-htslib` `pileup()`).
+
 ## Fair Release Benchmarks (12T AMD Ryzen 7 5800X, CRC32 ON, Exact Parity Verified)
 
 Both stock `noodles` and `noodles-bam-par` execute the **identical** counting loop, raw-CIGAR pileup kernel, reusable `bam::Record` buffers (`query.read_record`), and indexed `query_unmapped`:
@@ -124,7 +129,7 @@ Both stock `noodles` and `noodles-bam-par` execute the **identical** counting lo
 | `NA12878.chrom20` — `--tlen 90-150` header pushdown (4,710 kept) | — | **`104.1 ms`** (`min 100.5 ms`) | **`2.86–2.97 GB/s`** comp |
 | `NA12878.mapped` (16.2 GB WGS, 172.7M reads, `--unindexed`) | — | **`9,164.3 ms` med** (`min 9,101.6 ms`) | `open: 1.1 ms` · **`9.2 MB` RSS** |
 | `WES_IL_N_1` (`chr20:1-20M`, depth=100.5M, reusable scratch) | `862.1 ms` (1T `query.read_record`) | **`106.3 ms`** (`min 100.6 ms`) | **`8.11×`–`8.57×`** · exact 0-mismatch |
-| `WES_IL_N_1` (`chr20:1-20M`, `par_pileup_windows` base+qual+indel) | `1,413.8 ms` (1T `par_pileup_windows`) | **`190.2 ms`** (12T, 69 wins) | **`7.43×`** · 5.41M cols · exact parity |
+| `WES_IL_N_1` (`chr20:1-20M`, `par_pileup_windows` base+qual+indel) | `1,360.6 ms` (1T) / `495.2 ms` (12T `rust-htslib` sharded) / `3,085.5 ms` (`htslib` `set_threads(12)`) | **`171.8 ms`** (12T, 69 wins) | **`7.92×`** vs 1T · **`2.88×`** vs 12T `htslib` · **`17.96×`** vs `set_threads(12)` · exact `htslib` parity (`5.41M` cols) |
 | `WES_IL_N_1` (10,000 BEDs, depth=11.66M) | `780.6 ms` (12T naive Rayon) | **`277.7 ms`** (7,886 coalesced tasks) | **`2.81×`** · exact parity |
 | Paired Tumor/Normal (`WES_IL_T_1` + `WES_IL_N_1`, 26.6 GB, `chr20:1-20M`) | `1,759.0 ms` (1T) / `1,086.4 ms` (2T) | **`265.7 ms`** (`MultiBamReader`, 61 wins) | **`6.62×`** vs 1T · **`4.09×`** vs 2T |
 | `WES_IL_N_1` (`--unmapped`, 0.7 MiB tail, 14,244 reads) | `23.9 ms` (1T `query_unmapped`) | **`19.6 ms`** (`scan=5.8 ms`) | **`1.22×`** · exact parity |
