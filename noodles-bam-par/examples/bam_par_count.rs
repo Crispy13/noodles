@@ -1,5 +1,5 @@
 //! Fair A/B benchmark and parity verifier: stock `noodles` vs `ParallelReader`
-//! across `Pread`, `Mmap`, unindexed sync, SIMD/scalar parity (`--scalar`), `--tlen`, `--ordered`, and `--unmapped`.
+//! across `Pread`, `Mmap`, unindexed sync, `--tlen`, `--ordered`, and `--unmapped`.
 
 use std::{
     env,
@@ -9,8 +9,7 @@ use std::{
 };
 
 use noodles_bam_par::{
-    IoMode, ParallelReader, Progress, RecordFilter, bam, count_gc_fast, discover_associated_index,
-    qual_stats_fast,
+    IoMode, ParallelReader, Progress, RecordFilter, bam, discover_associated_index,
 };
 use noodles_bgzf as bgzf;
 use noodles_sam::alignment::record::Flags;
@@ -53,7 +52,6 @@ fn tally_seq_qual(
     seq_raw: &[u8],
     seq_len: usize,
     qual_raw: &[u8],
-    use_simd: bool,
 ) {
     st.total_reads += 1;
     if flags.is_unmapped() {
@@ -62,27 +60,20 @@ fn tally_seq_qual(
         st.mapped += 1;
     }
     st.total_bases += seq_len as u64;
+    st.gc_bases += count_gc_nibbles_scalar(seq_raw, seq_len);
 
-    if use_simd {
-        st.gc_bases += count_gc_fast(seq_raw, seq_len);
-        let (qsum, q30) = qual_stats_fast(qual_raw, 30);
-        st.qual_sum += qsum;
-        st.q30_bases += q30;
-    } else {
-        st.gc_bases += count_gc_nibbles_scalar(seq_raw, seq_len);
-        let mut qsum = 0u64;
-        let mut q30 = 0u64;
-        for &q in qual_raw {
-            if q != 0xFF {
-                qsum += u64::from(q);
-                if q >= 30 {
-                    q30 += 1;
-                }
+    let mut qsum = 0u64;
+    let mut q30 = 0u64;
+    for &q in qual_raw {
+        if q != 0xFF {
+            qsum += u64::from(q);
+            if q >= 30 {
+                q30 += 1;
             }
         }
-        st.qual_sum += qsum;
-        st.q30_bases += q30;
     }
+    st.qual_sum += qsum;
+    st.q30_bases += q30;
 }
 
 fn median(mut values: Vec<f64>) -> f64 {
@@ -107,7 +98,6 @@ fn run_stock_pass(
     filter: RecordFilter,
     unmapped_only: bool,
     unindexed: bool,
-    use_simd: bool,
 ) -> io::Result<(f64, BamStats)> {
     let t0 = Instant::now();
     let mut st = BamStats::default();
@@ -145,7 +135,6 @@ fn run_stock_pass(
                 seq.as_bytes(),
                 seq.len(),
                 rec.quality_scores().as_bytes(),
-                use_simd,
             );
         }
     } else {
@@ -175,7 +164,6 @@ fn run_stock_pass(
                 seq.as_bytes(),
                 seq.len(),
                 rec.quality_scores().as_bytes(),
-                use_simd,
             );
         }
     }
@@ -193,7 +181,6 @@ fn run_par_pass(
     filter: RecordFilter,
     ordered: bool,
     unmapped_only: bool,
-    use_simd: bool,
     progress: &std::sync::Arc<Progress>,
 ) -> io::Result<(f64, f64, f64, BamStats)> {
     progress.reset();
@@ -217,7 +204,6 @@ fn run_par_pass(
             seq.as_bytes(),
             seq.len(),
             rec.quality_scores().as_bytes(),
-            use_simd,
         );
     };
 
@@ -292,12 +278,11 @@ fn run_par_pass(
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args().skip(1);
     let bam_path = args.next().expect(
-        "usage: bam_par_count <bam_path> [--threads N] [--iters N] [--scalar] [--no-crc] [--skip-stock] [--mmap] [--unindexed] [--filter-mapped] [--tlen MIN-MAX] [--ordered] [--unmapped]",
+        "usage: bam_par_count <bam_path> [--threads N] [--iters N] [--no-crc] [--skip-stock] [--mmap] [--unindexed] [--filter-mapped] [--tlen MIN-MAX] [--ordered] [--unmapped]",
     );
 
     let mut threads: Option<usize> = None;
     let mut iters: usize = 3;
-    let mut use_simd = true;
     let mut verify_crc = true;
     let mut skip_stock = false;
     let mut io_mode = IoMode::Pread;
@@ -319,7 +304,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .parse::<usize>()?
                     .max(1);
             }
-            "--scalar" => use_simd = false,
             "--no-crc" => verify_crc = false,
             "--skip-stock" => skip_stock = true,
             "--mmap" => io_mode = IoMode::Mmap,
@@ -357,14 +341,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let warmup = iters > 1;
     if warmup {
         if !skip_stock {
-            let _ = run_stock_pass(
-                &bam_path,
-                n_threads,
-                filter,
-                unmapped_only,
-                unindexed,
-                use_simd,
-            )?;
+            let _ = run_stock_pass(&bam_path, n_threads, filter, unmapped_only, unindexed)?;
         }
         let _ = run_par_pass(
             &bam_path,
@@ -375,7 +352,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             filter,
             ordered,
             unmapped_only,
-            use_simd,
             &progress,
         )?;
     }
@@ -389,14 +365,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     for _ in 0..iters {
         if !skip_stock {
-            let (ms, st) = run_stock_pass(
-                &bam_path,
-                n_threads,
-                filter,
-                unmapped_only,
-                unindexed,
-                use_simd,
-            )?;
+            let (ms, st) = run_stock_pass(&bam_path, n_threads, filter, unmapped_only, unindexed)?;
             stock_times.push(ms);
             stock_stats = Some(st);
         }
@@ -410,7 +379,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             filter,
             ordered,
             unmapped_only,
-            use_simd,
             &progress,
         )?;
         par_open_times.push(open_ms);
@@ -445,7 +413,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &format!("{n_threads}T MultithreadedReader")
         };
         println!(
-            "[stock noodles ({stock_label}) simd={use_simd} filter={} iters={iters} warmup={warmup}] median={stock_med:.1} ms (min={stock_min:.1}, max={stock_max:.1}) | reads={} (mapped={}, unmapped={}) bases={} gc={} q30={} qual_sum={}",
+            "[stock noodles ({stock_label}) filter={} iters={iters} warmup={warmup}] median={stock_med:.1} ms (min={stock_min:.1}, max={stock_max:.1}) | reads={} (mapped={}, unmapped={}) bases={} gc={} q30={} qual_sum={}",
             !filter.is_noop(),
             st.total_reads,
             st.mapped,
@@ -463,7 +431,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|| "n/a".to_string());
 
     println!(
-        "[parallel noodles-bam-par {n_threads}T mode={io_mode:?} simd={use_simd} unindexed={unindexed} ordered={ordered} crc={verify_crc} iters={iters} warmup={warmup}] median={par_med_tot:.1} ms (open={par_med_open:.1}, scan={par_med_scan:.1}, min={par_min:.1}, max={par_max:.1}) | peak_rss={rss_str} | blocks={} ({:.1} MiB) passed={} filtered={} | reads={} (mapped={}, unmapped={}) bases={} gc={} q30={} qual_sum={}",
+        "[parallel noodles-bam-par {n_threads}T mode={io_mode:?} unindexed={unindexed} ordered={ordered} crc={verify_crc} iters={iters} warmup={warmup}] median={par_med_tot:.1} ms (open={par_med_open:.1}, scan={par_med_scan:.1}, min={par_min:.1}, max={par_max:.1}) | peak_rss={rss_str} | blocks={} ({:.1} MiB) passed={} filtered={} | reads={} (mapped={}, unmapped={}) bases={} gc={} q30={} qual_sum={}",
         snap.blocks_inflated,
         snap.comp_bytes_done as f64 / (1024.0 * 1024.0),
         snap.records_passed,

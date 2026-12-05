@@ -36,11 +36,11 @@ pub struct MultiWindowTask {
     pub window_index: usize,
     /// Reference sequence name (e.g. `"chr20"`).
     pub reference_name: BString,
-    /// Strictly disjoint 1-based inclusive emission interval.
+    /// Strictly disjoint 1-based inclusive emission interval shared across all BAMs (`Option<Position>` -> `usize` via `.get()`).
     pub emit_interval: Interval,
-    /// Fetch interval (expanded by `±halo_bp`, clamped to `[1, contig_len]`).
+    /// Fetch interval (expanded around `emit_interval` by `±halo_bp`, clamped to `[1, contig_len]`).
     pub fetch_interval: Interval,
-    /// Per-BAM chunk lists indexed identically to `readers[bam_idx]`.
+    /// Per-BAM chunk lists indexed identically to `readers[bam_idx]` (`0` = first BAM, `1` = second BAM, ...).
     pub per_bam: Vec<PerBamWindow>,
     /// Total estimated compressed bytes summed across all BAMs for this window.
     pub estimated_comp_bytes: u64,
@@ -120,29 +120,41 @@ impl MultiWindowStreams<'_> {
 /// # Examples
 ///
 /// ```no_run
-/// use noodles_bam_par::{MultiBamReader, ParallelReader, RecordFilter};
+/// use noodles_bam_par::{MultiBamReader, ParallelReader, RecordFilter, RecordRefExt};
 /// use noodles_core::Region;
 ///
 /// let region: Region = "chr20:1-1000000".parse()?;
 /// let filter = RecordFilter::mapped_primary();
 /// let tumor = ParallelReader::builder("tumor.bam").filter(filter).build()?;
 /// let normal = ParallelReader::builder("normal.bam").filter(filter).build()?;
-/// let multi = MultiBamReader::new(vec![tumor, normal])?;
+/// let multi = MultiBamReader::new(vec![tumor, normal])?; // 0 = tumor, 1 = normal
 ///
 /// let counts = multi.par_windows_with(
 ///     Some(std::slice::from_ref(&region)),
-///     || (),
-///     |_, _task, streams| {
-///         let (mut t_n, mut n_n) = (0u64, 0u64);
-///         streams.for_each_record(0, |_| {
-///             t_n += 1;
-///             Ok(())
-///         })?;
-///         streams.for_each_record(1, |_| {
-///             n_n += 1;
-///             Ok(())
-///         })?;
-///         Ok((t_n, n_n))
+///     Vec::new, // reusable per-thread `(tumor, normal)` depth scratch
+///     |scratch: &mut Vec<(u32, u32)>, task, streams| {
+///         let start = task.emit_interval.start().map(|p| p.get()).unwrap_or(1);
+///         let end = task.emit_interval.end().map(|p| p.get()).unwrap_or(start);
+///         scratch.clear();
+///         scratch.resize(end - start + 1, (0, 0));
+///
+///         for bam_idx in 0..2 {
+///             streams.for_each_record(bam_idx, |rec| {
+///                 if let (Some(s), Some(e)) = (
+///                     rec.alignment_start().transpose()?,
+///                     rec.alignment_end_fast().transpose()?,
+///                 ) {
+///                     for pos in s.get().max(start)..=e.get().min(end) {
+///                         if bam_idx == 0 { scratch[pos - start].0 += 1; } else { scratch[pos - start].1 += 1; }
+///                     }
+///                 }
+///                 Ok(())
+///             })?;
+///         }
+///         Ok((
+///             scratch.iter().map(|&(t, _)| u64::from(t)).sum::<u64>(),
+///             scratch.iter().map(|&(_, n)| u64::from(n)).sum::<u64>(),
+///         ))
 ///     },
 /// )?;
 /// # let _ = counts;

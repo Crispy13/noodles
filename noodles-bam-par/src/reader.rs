@@ -209,12 +209,12 @@ impl ParallelReaderBuilder {
 ///
 /// let reader = ParallelReader::from_path("sample.bam")?;
 ///
-/// // Bounded-memory ordered streaming in strict file order:
+/// // Bounded-memory ordered streaming (`max_in_flight = 16`, `|| ()` worker state init):
 /// let mut total_reads = 0u64;
 /// reader.par_chunks_ordered(
 ///     16,
 ///     || (),
-///     |_, stream| {
+///     |_state, stream| { // Parallel worker closure
 ///         let mut count = 0u64;
 ///         stream.for_each_record(|_rec| {
 ///             count += 1;
@@ -222,13 +222,13 @@ impl ParallelReaderBuilder {
 ///         })?;
 ///         Ok(count)
 ///     },
-///     |_chunk_idx, count| {
+///     |_chunk_idx, count| { // Sequential consumer in strict file order
 ///         total_reads += count;
 ///         Ok(())
 ///     },
 /// )?;
 ///
-/// // Dedicated parallel unplaced-unmapped tail scan:
+/// // Parallel scan of the trailing unplaced-unmapped (`tid == -1`) blocks:
 /// let unmapped_batches = reader.par_unmapped(|_, stream| {
 ///     let mut count = 0u64;
 ///     stream.for_each_record(|_rec| {
@@ -537,6 +537,9 @@ impl ParallelReader {
 
     /// Dispatches byte-balanced `(emit_interval, fetch_interval)` windows across `regions`
     /// (or the entire genome when `None`) with zero-allocation [`RecordRefExt::alignment_end_fast`].
+    ///
+    /// Workers receive reads overlapping `task.fetch_interval` (`emit_interval ± halo_bp`) and
+    /// should clip output to the disjoint 1-based `task.emit_interval` (`start..=end`).
     pub fn par_windows<T, F>(&self, regions: Option<&[Region]>, f: F) -> io::Result<Vec<T>>
     where
         T: Send,
@@ -545,7 +548,8 @@ impl ParallelReader {
         self.par_windows_with(regions, || (), |_, task, ws| f(task, ws))
     }
 
-    /// Like [`Self::par_windows`], keeping one reusable worker-local state `S` across windows per thread.
+    /// Like [`Self::par_windows`], creating one reusable worker-local state `S` via `init` per
+    /// Rayon thread (e.g. `Vec::new` indexed by `scratch[pos - start]`).
     pub fn par_windows_with<S, T, Init, F>(
         &self,
         regions: Option<&[Region]>,
@@ -592,6 +596,9 @@ impl ParallelReader {
 
     /// Streams byte-balanced genomic windows in parallel while delivering outputs to
     /// `consumer(window_index, item)` in strict genomic order with bounded memory (`<= max_in_flight`).
+    ///
+    /// Pairs [`Self::par_windows_with`]'s disjoint `emit_interval` / reusable `init` state with
+    /// ordered backpressure for streaming writers.
     pub fn par_windows_ordered<S, T, Init, Prod, Cons>(
         &self,
         regions: Option<&[Region]>,
@@ -802,10 +809,10 @@ impl RegionRecordStream<'_> {
                 bgzf_chunk.start(),
                 bgzf_chunk.end(),
                 |raw, rec| {
-                    let Some(rec_ref_res) = rec.reference_sequence_id() else {
+                    let (rec_ref, align_start_opt) = parse_raw_ref_and_pos(raw)?;
+                    let Some(rec_ref) = rec_ref else {
                         return Ok(false);
                     };
-                    let rec_ref = rec_ref_res?;
                     if rec_ref < task.reference_sequence_id {
                         return Ok(true);
                     }
@@ -813,16 +820,16 @@ impl RegionRecordStream<'_> {
                         return Ok(false);
                     }
 
-                    let Some(align_start) = rec.alignment_start().transpose()? else {
+                    let Some(align_start_bp) = align_start_opt else {
                         return Ok(true);
                     };
 
-                    if align_start > task.max_target_end {
+                    if align_start_bp > task.max_target_end.get() {
                         return Ok(false);
                     }
 
                     while cursor_idx < task.targets.len()
-                        && task.targets[cursor_idx].end < align_start
+                        && task.targets[cursor_idx].end.get() < align_start_bp
                     {
                         cursor_idx += 1;
                     }
@@ -830,17 +837,32 @@ impl RegionRecordStream<'_> {
                         return Ok(false);
                     }
 
+                    let cur_target = &task.targets[cursor_idx];
+                    if cursor_idx + 1 == task.targets.len()
+                        && align_start_bp >= cur_target.start.get()
+                    {
+                        if align_start_bp <= cur_target.end.get()
+                            && cur_target
+                                .dedup_start
+                                .is_none_or(|d| align_start_bp >= d.get())
+                        {
+                            f(cur_target.original_index, raw, &rec)?;
+                        }
+                        return Ok(true);
+                    }
+
                     let Some(align_end) = rec.alignment_end_fast().transpose()? else {
                         return Ok(true);
                     };
+                    let align_end_bp = align_end.get();
 
                     for t in &task.targets[cursor_idx..] {
-                        if t.start > align_end {
+                        if t.start.get() > align_end_bp {
                             break;
                         }
-                        if align_end >= t.start
-                            && align_start <= t.end
-                            && t.dedup_start.is_none_or(|d| align_start >= d)
+                        if align_end_bp >= t.start.get()
+                            && align_start_bp <= t.end.get()
+                            && t.dedup_start.is_none_or(|d| align_start_bp >= d.get())
                         {
                             f(t.original_index, raw, &rec)?;
                         }
@@ -894,6 +916,39 @@ impl WindowRecordStream<'_> {
     }
 }
 
+#[inline(always)]
+fn parse_raw_ref_and_pos(raw: &[u8]) -> io::Result<(Option<usize>, Option<usize>)> {
+    debug_assert!(raw.len() >= 32);
+    let raw_ref = i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    let ref_id = if raw_ref == -1 {
+        None
+    } else if raw_ref < -1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid BAM reference sequence ID {raw_ref}"),
+        ));
+    } else {
+        Some(raw_ref as usize)
+    };
+
+    let raw_pos = i32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+    let align_start_bp = if raw_pos == -1 {
+        None
+    } else if raw_pos < -1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid BAM alignment start position {raw_pos}"),
+        ));
+    } else {
+        let bp = (raw_pos as usize).checked_add(1).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "BAM alignment start overflow")
+        })?;
+        Some(bp)
+    };
+
+    Ok((ref_id, align_start_bp))
+}
+
 pub(crate) fn stream_interval_records<F>(
     stream: &mut BlockStream,
     ref_id: usize,
@@ -905,13 +960,16 @@ pub(crate) fn stream_interval_records<F>(
 where
     F: FnMut(&[u8], RecordRef<'_>) -> io::Result<()>,
 {
+    let fetch_start_bp = fetch_start.get();
+    let fetch_end_bp = fetch_end.get();
+
     for bgzf_chunk in bgzf_chunks {
         let keep_going =
             stream.stream_raw_while(bgzf_chunk.start(), bgzf_chunk.end(), |raw, rec| {
-                let Some(rec_ref_res) = rec.reference_sequence_id() else {
+                let (rec_ref, align_start_opt) = parse_raw_ref_and_pos(raw)?;
+                let Some(rec_ref) = rec_ref else {
                     return Ok(false);
                 };
-                let rec_ref = rec_ref_res?;
                 if rec_ref < ref_id {
                     return Ok(true);
                 }
@@ -919,19 +977,24 @@ where
                     return Ok(false);
                 }
 
-                let Some(align_start) = rec.alignment_start().transpose()? else {
+                let Some(align_start_bp) = align_start_opt else {
                     return Ok(true);
                 };
 
-                if align_start > fetch_end {
+                if align_start_bp > fetch_end_bp {
                     return Ok(false);
+                }
+
+                if align_start_bp >= fetch_start_bp {
+                    f(raw, rec)?;
+                    return Ok(true);
                 }
 
                 let Some(align_end) = rec.alignment_end_fast().transpose()? else {
                     return Ok(true);
                 };
 
-                if align_end >= fetch_start {
+                if align_end.get() >= fetch_start_bp {
                     f(raw, rec)?;
                 }
 

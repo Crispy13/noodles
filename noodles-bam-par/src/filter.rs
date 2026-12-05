@@ -168,6 +168,13 @@ impl RecordFilter {
         if rec.len() < 32 {
             return false;
         }
+        self.matches_raw_head_unchecked_len(rec)
+    }
+
+    /// Evaluates the filter on a raw BAM payload already verified to have `rec.len() >= 32`.
+    #[inline(always)]
+    pub(crate) fn matches_raw_head_unchecked_len(self, rec: &[u8]) -> bool {
+        debug_assert!(rec.len() >= 32);
         let flags = u16::from_le_bytes([rec[14], rec[15]]);
         if (flags & self.exclude_flags) != 0 {
             return false;

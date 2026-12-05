@@ -31,10 +31,9 @@
     covering flags, MAPQ, read length bounds, absolute template length, and
     reference sequence ID.
 
-  * bam-par/ext, aux, simd: Add `RecordRefExt` with zero-allocation CIGAR
-    span/end (`alignment_end_fast`), zero-copy raw BAM auxiliary tag scanning,
-    and runtime-dispatched AVX2 sequence nibble unpacking, GC counting, and
-    Phred quality stats.
+  * bam-par/ext, aux: Add `RecordRefExt` with zero-allocation CIGAR
+    span/end (`alignment_end_fast`) and zero-copy raw BAM auxiliary tag scanning
+    (`aux_raw`, `aux_int`, `aux_str`, `aux_float`).
 
   * bam-par/raw_record, progress: Add 1-copy owned `RawRecord` (implementing
     `sam::alignment::Record` and `to_bam_record()`), cooperative `CancelToken`,

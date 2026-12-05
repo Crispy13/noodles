@@ -247,19 +247,23 @@ pub(crate) fn parse_bgzf_header(
     }
 
     let mut bsize: Option<usize> = None;
-    let mut epos = extra_start;
-    while epos + 4 <= extra_end {
-        let si1 = slice[epos];
-        let si2 = slice[epos + 1];
-        let slen = usize::from(u16::from_le_bytes([slice[epos + 2], slice[epos + 3]]));
-        if si1 == b'B' && si2 == b'C' && slen == 2 && epos + 6 <= extra_end {
-            bsize = Some(usize::from(u16::from_le_bytes([
-                slice[epos + 4],
-                slice[epos + 5],
-            ])));
-            break;
+    if xlen == 6 && slice[12] == b'B' && slice[13] == b'C' && slice[14] == 2 && slice[15] == 0 {
+        bsize = Some(usize::from(u16::from_le_bytes([slice[16], slice[17]])));
+    } else {
+        let mut epos = extra_start;
+        while epos + 4 <= extra_end {
+            let si1 = slice[epos];
+            let si2 = slice[epos + 1];
+            let slen = usize::from(u16::from_le_bytes([slice[epos + 2], slice[epos + 3]]));
+            if si1 == b'B' && si2 == b'C' && slen == 2 && epos + 6 <= extra_end {
+                bsize = Some(usize::from(u16::from_le_bytes([
+                    slice[epos + 4],
+                    slice[epos + 5],
+                ])));
+                break;
+            }
+            epos += 4 + slen;
         }
-        epos += 4 + slen;
     }
 
     let block_total = bsize.ok_or_else(|| {
@@ -521,6 +525,8 @@ impl BlockStream {
 
         let filter = self.filter;
         let check_filter = !filter.is_noop();
+        let end_c = end.compressed();
+        let end_u = usize::from(end.uncompressed());
         let mut blk_passed = 0u64;
         let mut blk_filtered = 0u64;
 
@@ -531,8 +537,7 @@ impl BlockStream {
                     return Ok(false);
                 }
                 let next_c = self.next_block_coffset;
-                let next_vpos = VirtualPosition::new(next_c, 0).unwrap_or(VirtualPosition::MAX);
-                if next_vpos >= end || next_c >= self.file_len {
+                if (next_c > end_c || (next_c == end_c && end_u == 0)) || next_c >= self.file_len {
                     return Ok(true);
                 }
                 match self.load_block_at(next_c, end_hint_c)? {
@@ -542,60 +547,88 @@ impl BlockStream {
                 }
             }
 
-            let cur_u16 = u16::try_from(self.uoffset).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "BGZF uncompressed offset exceeds u16::MAX",
-                )
-            })?;
-            let cur_vpos =
-                VirtualPosition::new(self.block_coffset, cur_u16).unwrap_or(VirtualPosition::MAX);
-            if cur_vpos >= end {
+            if self.block_coffset > end_c || (self.block_coffset == end_c && self.uoffset >= end_u)
+            {
                 self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
                 return Ok(true);
             }
 
-            if self.uoffset + 4 <= self.uncomp_len {
-                let bs = le_u32(&self.uncomp_buf[self.uoffset..self.uoffset + 4])? as usize;
-                if self.uoffset + 4 + bs <= self.uncomp_len {
-                    let rec_start = self.uoffset + 4;
-                    let rec_end = rec_start + bs;
-                    self.uoffset = rec_end;
+            let block_end_u = if self.block_coffset == end_c {
+                end_u.min(self.uncomp_len)
+            } else {
+                self.uncomp_len
+            };
 
-                    let rec_slice = &self.uncomp_buf[rec_start..rec_end];
-                    if rec_slice.len() < MIN_BAM_RECORD_SIZE {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!(
-                                "BAM record length {} smaller than 32-byte header",
-                                rec_slice.len()
-                            ),
-                        ));
+            let uncomp_len = self.uncomp_len;
+            let uncomp_slice = &self.uncomp_buf[..uncomp_len];
+            let mut u = self.uoffset;
+            let mut hit_straddle = false;
+
+            while u < block_end_u {
+                if uncomp_len - u < 4 {
+                    hit_straddle = true;
+                    break;
+                }
+                let bs = u32::from_le_bytes([
+                    uncomp_slice[u],
+                    uncomp_slice[u + 1],
+                    uncomp_slice[u + 2],
+                    uncomp_slice[u + 3],
+                ]) as usize;
+                let rec_start = u + 4;
+                if bs > uncomp_len - rec_start {
+                    hit_straddle = true;
+                    break;
+                }
+                u = rec_start + bs;
+                let rec_slice = &uncomp_slice[rec_start..u];
+                if rec_slice.len() < MIN_BAM_RECORD_SIZE {
+                    self.uoffset = u;
+                    self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "BAM record length {} smaller than 32-byte header",
+                            rec_slice.len()
+                        ),
+                    ));
+                }
+                if check_filter && !filter.matches_raw_head_unchecked_len(rec_slice) {
+                    blk_filtered += 1;
+                    continue;
+                }
+                if let Err(e) = validate_bam_record_bounds_ge32(rec_slice) {
+                    self.uoffset = u;
+                    self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
+                    return Err(e);
+                }
+                let Some(rec) = RecordRef::new(rec_slice) else {
+                    self.uoffset = u;
+                    self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "BAM record shorter than 32 bytes",
+                    ));
+                };
+                blk_passed += 1;
+                match f(rec_slice, rec) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        self.uoffset = u;
+                        self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
+                        return Ok(false);
                     }
-                    if check_filter && !filter.matches_raw_head(rec_slice) {
-                        blk_filtered += 1;
-                        continue;
-                    }
-                    validate_bam_record_bounds(rec_slice)?;
-                    let rec = RecordRef::new(rec_slice).ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "BAM record shorter than 32 bytes",
-                        )
-                    })?;
-                    blk_passed += 1;
-                    match f(rec_slice, rec) {
-                        Ok(true) => continue,
-                        Ok(false) => {
-                            self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
-                            return Ok(false);
-                        }
-                        Err(e) => {
-                            self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
-                            return Err(e);
-                        }
+                    Err(e) => {
+                        self.uoffset = u;
+                        self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
+                        return Err(e);
                     }
                 }
+            }
+
+            self.uoffset = u;
+            if !hit_straddle {
+                continue;
             }
 
             let mut bs_buf = [0u8; 4];
@@ -639,7 +672,7 @@ impl BlockStream {
                 blk_filtered += 1;
                 continue;
             }
-            if let Err(e) = validate_bam_record_bounds(&spill) {
+            if let Err(e) = validate_bam_record_bounds_ge32(&spill) {
                 self.spill_buf = spill;
                 return Err(e);
             }
@@ -759,18 +792,52 @@ impl BlockStream {
 
     fn ensure_comp_window(&mut self, coffset: u64, end_hint_c: u64) -> io::Result<()> {
         let win_end = self.comp_file_pos + self.comp_valid as u64;
-        if self.comp_valid > 0 && coffset >= self.comp_file_pos && coffset < win_end {
-            let avail = (win_end - coffset) as usize;
-            if avail >= MAX_BGZF_BLOCK_SIZE || win_end == self.file_len {
-                return Ok(());
-            }
-        }
-
         let desired = end_hint_c
             .saturating_sub(coffset)
             .saturating_add(MAX_BGZF_BLOCK_SIZE as u64)
             .clamp(MAX_BGZF_BLOCK_SIZE as u64, self.comp_buf.len() as u64)
             as usize;
+
+        if self.comp_valid > 0 && coffset >= self.comp_file_pos && coffset < win_end {
+            let buf_off = (coffset - self.comp_file_pos) as usize;
+            let avail = self.comp_valid - buf_off;
+            if avail >= MAX_BGZF_BLOCK_SIZE || win_end == self.file_len {
+                return Ok(());
+            }
+            // Peek standard BGZF BSIZE: most BAM blocks are 16-22 KiB and already buffered.
+            if avail >= 18 {
+                let s = &self.comp_buf[buf_off..self.comp_valid];
+                if s[0] == 0x1f
+                    && s[1] == 0x8b
+                    && s[2] == 0x08
+                    && (s[3] & 0x04) != 0
+                    && s[10] == 6
+                    && s[11] == 0
+                    && s[12] == b'B'
+                    && s[13] == b'C'
+                    && s[14] == 2
+                    && s[15] == 0
+                {
+                    let block_total = usize::from(u16::from_le_bytes([s[16], s[17]])) + 1;
+                    if (26..=MAX_BGZF_BLOCK_SIZE).contains(&block_total) && avail >= block_total {
+                        return Ok(());
+                    }
+                }
+            }
+            // Slide remaining tail forward and pread only `[win_end..]` to eliminate duplicate I/O.
+            self.comp_buf.copy_within(buf_off..self.comp_valid, 0);
+            let to_read = desired.saturating_sub(avail);
+            let got = if to_read > 0 {
+                self.source
+                    .read_window(win_end, &mut self.comp_buf[avail..avail + to_read])?
+            } else {
+                0
+            };
+            self.comp_file_pos = coffset;
+            self.comp_valid = avail + got;
+            return Ok(());
+        }
+
         let filled = self
             .source
             .read_window(coffset, &mut self.comp_buf[..desired])?;
@@ -791,7 +858,12 @@ pub(crate) fn validate_bam_record_bounds(rec: &[u8]) -> io::Result<()> {
             ),
         ));
     }
+    validate_bam_record_bounds_ge32(rec)
+}
 
+#[inline(always)]
+pub(crate) fn validate_bam_record_bounds_ge32(rec: &[u8]) -> io::Result<()> {
+    debug_assert!(rec.len() >= MIN_BAM_RECORD_SIZE);
     let l_read_name = usize::from(rec[8]);
     let n_cigar_op = usize::from(u16::from_le_bytes([rec[12], rec[13]]));
     let l_seq_i32 = i32::from_le_bytes([rec[16], rec[17], rec[18], rec[19]]);
@@ -803,6 +875,10 @@ pub(crate) fn validate_bam_record_bounds(rec: &[u8]) -> io::Result<()> {
     }
     let l_seq = l_seq_i32 as usize;
 
+    #[cfg(target_pointer_width = "64")]
+    let min_len = MIN_BAM_RECORD_SIZE + l_read_name + (n_cigar_op << 2) + l_seq.div_ceil(2) + l_seq;
+
+    #[cfg(not(target_pointer_width = "64"))]
     let min_len = MIN_BAM_RECORD_SIZE
         .checked_add(l_read_name)
         .and_then(|v| v.checked_add(n_cigar_op.saturating_mul(4)))

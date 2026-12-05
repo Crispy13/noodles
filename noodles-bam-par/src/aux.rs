@@ -2,6 +2,8 @@
 
 use std::io;
 
+use bstr::ByteSlice;
+
 /// Zero-copy borrowed auxiliary tag value decoded directly from BAM binary `data()` bytes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum AuxValueRef<'a> {
@@ -129,7 +131,7 @@ pub fn find_aux_raw<'a>(aux: &'a [u8], target: [u8; 2]) -> io::Result<Option<Aux
                 }
             }
             b'Z' | b'H' => {
-                let Some(nul_rel) = aux[p..].iter().position(|&b| b == 0) else {
+                let Some(nul_rel) = aux[p..].find_byte(0) else {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "unterminated BAM aux string tag",

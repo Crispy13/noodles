@@ -114,15 +114,21 @@ pub struct RegionTask {
 }
 
 /// Byte-balanced pileup/analysis window with disjoint `emit_interval` and padded `fetch_interval`.
+///
+/// Adjacent windows partition coordinates disjointly (`emit_interval`), while `fetch_interval`
+/// streams overlapping reads. Extract 1-based `usize` bounds via
+/// `task.emit_interval.start().map(|p| p.get()).unwrap_or(1)` and clip read updates to
+/// `start..=end` (`buf[pos - start]`) so boundary-crossing reads are never double-counted. Use
+/// [`PlanConfig::with_max_window_bp`] to cap buffer length in sparse regions.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WindowTask {
     /// Deterministic genomic order ordinal (`0..N`).
     pub window_index: usize,
     /// Reference sequence ID (`tid`) in the BAM header.
     pub reference_sequence_id: usize,
-    /// Strictly disjoint 1-based inclusive interval owned by this window for emission.
+    /// Strictly disjoint 1-based inclusive interval owned by this window (`Option<Position>` -> `usize` via `.get()`).
     pub emit_interval: Interval,
-    /// Fetch interval (expanded by `±halo_bp`, clamped to `[1, contig_len]`).
+    /// Fetch interval (expanded around `emit_interval` by `±`[`PlanConfig::halo_bp`], clamped to `[1, contig_len]`).
     pub fetch_interval: Interval,
     /// Merged BGZF chunks covering `fetch_interval`.
     pub bgzf_chunks: Vec<Chunk>,
@@ -776,7 +782,14 @@ fn split_interval_by_index_bytes(
 ) -> io::Result<Vec<(Position, Position)>> {
     let start_bp = start.get();
     let end_bp = end.get();
-    let (shift, pts) = collect_bin_compressed_points(index, ref_id, start_bp, end_bp);
+    let shift = index_shift(index);
+    if max_window_bp.is_none()
+        && (start_bp.saturating_sub(1) >> shift) == (end_bp.saturating_sub(1) >> shift)
+    {
+        return Ok(vec![(start, end)]);
+    }
+
+    let (_, pts) = collect_bin_compressed_points(index, ref_id, start_bp, end_bp);
     if pts.is_empty() {
         let mut out = Vec::new();
         push_capped_range(&mut out, start_bp, end_bp, max_window_bp)?;

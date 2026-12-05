@@ -41,7 +41,6 @@ use noodles_sam::{
 use crate::{
     AuxValueRef, BlockStream, CancelToken, IoMode, MultiBamReader, ParallelReader, PlanConfig,
     Progress, RawRecord, RecordFilter, RecordRefExt,
-    simd::{count_gc_scalar, qual_stats_scalar, unpack_lut_scalar_slice},
 };
 
 static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -399,52 +398,6 @@ fn test_aux_tag_scanner_parity() -> io::Result<()> {
     })?;
 
     Ok(())
-}
-
-#[test]
-fn test_simd_helpers_parity() {
-    let lut_ascii = *b"=ACMGRSVTWYHKDBN";
-    let lut_code = [4, 0, 1, 4, 2, 4, 4, 4, 3, 4, 4, 4, 4, 4, 4, 4];
-
-    for len in [0usize, 1, 7, 15, 31, 32, 33, 63, 64, 65, 101, 151, 300] {
-        let raw_len = len.div_ceil(2);
-        let raw: Vec<u8> = (0..raw_len)
-            .map(|i| {
-                let hi = [1u8, 2, 4, 8, 15][(i * 3) % 5];
-                let lo = [1u8, 2, 4, 8, 15][(i * 7 + 1) % 5];
-                (hi << 4) | lo
-            })
-            .collect();
-
-        let mut fast_ascii = Vec::new();
-        crate::unpack_seq_ascii_into(&raw, len, &mut fast_ascii);
-        let mut scalar_ascii = vec![0u8; len];
-        unpack_lut_scalar_slice(&raw, len, &mut scalar_ascii, &lut_ascii);
-        assert_eq!(fast_ascii, scalar_ascii, "ascii mismatch at len={len}");
-
-        let mut fast_codes = Vec::new();
-        crate::unpack_seq_codes_into(&raw, len, &mut fast_codes);
-        let mut scalar_codes = vec![0u8; len];
-        unpack_lut_scalar_slice(&raw, len, &mut scalar_codes, &lut_code);
-        assert_eq!(fast_codes, scalar_codes, "codes mismatch at len={len}");
-
-        assert_eq!(
-            crate::count_gc_fast(&raw, len),
-            count_gc_scalar(&raw, len),
-            "GC mismatch at len={len}"
-        );
-
-        let quals: Vec<u8> = (0..len)
-            .map(|i| if i % 29 == 0 { 0xFF } else { (i % 42) as u8 })
-            .collect();
-        for thresh in [0u8, 20, 30, 40] {
-            assert_eq!(
-                crate::qual_stats_fast(&quals, thresh),
-                qual_stats_scalar(&quals, thresh),
-                "qual mismatch at len={len}, thresh={thresh}"
-            );
-        }
-    }
 }
 
 #[test]
@@ -961,8 +914,7 @@ fn test_edge_cases_and_malformed_bams_no_panic() -> io::Result<()> {
             let mut v = Vec::new();
             s.for_each_record(|rec| {
                 let _ = rec.aux_raw(*b"NM")?;
-                let _ = rec.count_gc_fast();
-                let _ = rec.qual_stats_fast(20);
+                let _ = rec.alignment_end_fast().transpose()?;
                 v.push(RecordBuf::try_from_alignment_record(
                     edge_par.header(),
                     &rec,
@@ -1519,4 +1471,215 @@ fn test_record_filter_edge_cases_short_slice_ref_id_and_matches_fields() {
     assert!(f.matches_fields(Flags::empty(), MappingQuality::new(30)));
     assert!(!f.matches_fields(Flags::UNMAPPED, MappingQuality::new(30)));
     assert!(!f.matches_fields(Flags::empty(), MappingQuality::new(10)));
+}
+
+#[test]
+fn test_alignment_span_fast_avx2_and_scalar_parity() -> io::Result<()> {
+    for n_ops in [0usize, 1, 2, 7, 15, 16, 17, 31, 32, 64, 300] {
+        let mut raw = Vec::with_capacity(n_ops * 4);
+        for i in 0..n_ops {
+            let code = (i % 9) as u32;
+            let len = ((i * 7) % 50 + 1) as u32;
+            let word = (len << 4) | code;
+            raw.extend_from_slice(&word.to_le_bytes());
+        }
+        let fast = crate::ext::alignment_span_fast_bytes(&raw)?;
+        let scalar = crate::ext::alignment_span_scalar(&raw)?;
+        assert_eq!(fast, scalar, "mismatch at n_ops={n_ops}");
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            let avx = unsafe { crate::ext::alignment_span_avx2(&raw)? };
+            assert_eq!(avx, scalar, "avx2 mismatch at n_ops={n_ops}");
+        }
+    }
+
+    assert!(crate::ext::alignment_span_fast_bytes(&[0u8; 3]).is_err());
+
+    let mut bad_cigar = Vec::with_capacity(16 * 4);
+    for i in 0..16u32 {
+        let code = if i == 11 { 9 } else { 0 };
+        let word = (10u32 << 4) | code;
+        bad_cigar.extend_from_slice(&word.to_le_bytes());
+    }
+    assert_eq!(
+        crate::ext::alignment_span_fast_bytes(&bad_cigar)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidData
+    );
+
+    Ok(())
+}
+
+#[test]
+fn test_sliding_comp_window_and_bsize_peek_parity() -> io::Result<()> {
+    let header = make_coord_sorted_header();
+    let bases = *b"ACGT";
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next_u64 = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        seed
+    };
+
+    let mut records = Vec::with_capacity(2200);
+    for i in 0..2200usize {
+        let len = 250usize;
+        let seq: Vec<u8> = (0..len)
+            .map(|_| bases[(next_u64() >> 62) as usize])
+            .collect();
+        let qual: Vec<u8> = (0..len)
+            .map(|_| 10 + ((next_u64() >> 56) as u8 % 32))
+            .collect();
+        let pos = 100 + (i * 80) % 190_000;
+        let mut data = Data::default();
+        if i % 3 == 0 {
+            data.insert(Tag::from(*b"RG"), Value::from("grp_slide"));
+        }
+        records.push(
+            RecordBuf::builder()
+                .set_name(format!("slide_{i:04}"))
+                .set_flags(Flags::empty())
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::try_from(pos).unwrap())
+                .set_mapping_quality(MappingQuality::new(50).unwrap())
+                .set_cigar([Op::new(Kind::Match, len)].into_iter().collect())
+                .set_sequence(Sequence::from(seq))
+                .set_quality_scores(QualityScores::from(qual))
+                .set_data(data)
+                .build(),
+        );
+    }
+
+    let fix = TempBamFixture::create(&header, &records, false)?;
+    let comp_len = fs::metadata(&fix.bam_path)?.len();
+    assert!(
+        comp_len > 2 * crate::block_stream::COMP_READAHEAD_BYTES as u64,
+        "fixture too small ({comp_len} bytes) to force multiple sliding comp windows"
+    );
+
+    let expected = read_all_stock(&fix.bam_path)?;
+    let par = ParallelReader::builder(&fix.bam_path)
+        .allow_unindexed(true)
+        .threads(4)
+        .plan_config(PlanConfig::default().with_target_chunk_bytes(160 * 1024))
+        .build()?;
+
+    let per_chunk: Vec<Vec<RecordBuf>> = par.par_map_chunks(|_, s| {
+        let mut v = Vec::new();
+        s.for_each_record(|rec| {
+            let _ = rec.aux_str(*b"RG")?;
+            v.push(RecordBuf::try_from_alignment_record(par.header(), &rec)?);
+            Ok(())
+        })?;
+        Ok(v)
+    })?;
+    let actual: Vec<RecordBuf> = per_chunk.into_iter().flatten().collect();
+    assert_eq!(actual, expected);
+
+    Ok(())
+}
+
+#[test]
+fn test_interval_stream_leading_and_interior_overlap_parity() -> io::Result<()> {
+    let header = make_coord_sorted_header();
+    let bases = *b"ACGT";
+    let seq50: Vec<u8> = (0..50).map(|i| bases[i & 3]).collect();
+    let qual50 = vec![30u8; 50];
+
+    let records = vec![
+        // Starts at 900, ends at 949 -> misses 1000..=1050
+        RecordBuf::builder()
+            .set_name("before_miss")
+            .set_flags(Flags::empty())
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::try_from(900).unwrap())
+            .set_mapping_quality(MappingQuality::new(60).unwrap())
+            .set_cigar([Op::new(Kind::Match, 50)].into_iter().collect())
+            .set_sequence(Sequence::from(seq50.clone()))
+            .set_quality_scores(QualityScores::from(qual50.clone()))
+            .build(),
+        // Starts at 970 (< fetch_start 1000), ends at 1019 -> hits via alignment_end check
+        RecordBuf::builder()
+            .set_name("leading_hit")
+            .set_flags(Flags::empty())
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::try_from(970).unwrap())
+            .set_mapping_quality(MappingQuality::new(60).unwrap())
+            .set_cigar([Op::new(Kind::Match, 50)].into_iter().collect())
+            .set_sequence(Sequence::from(seq50.clone()))
+            .set_quality_scores(QualityScores::from(qual50.clone()))
+            .build(),
+        // Starts at 1020 (>= fetch_start 1000 && <= fetch_end 1050) -> hits interior fast path
+        RecordBuf::builder()
+            .set_name("interior_hit")
+            .set_flags(Flags::empty())
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::try_from(1020).unwrap())
+            .set_mapping_quality(MappingQuality::new(60).unwrap())
+            .set_cigar([Op::new(Kind::Match, 50)].into_iter().collect())
+            .set_sequence(Sequence::from(seq50.clone()))
+            .set_quality_scores(QualityScores::from(qual50.clone()))
+            .build(),
+        // Placed unmapped at 1025 with empty CIGAR (`span = None`, treated as `[1025, 1025]`)
+        RecordBuf::builder()
+            .set_name("placed_unmapped_hit")
+            .set_flags(Flags::UNMAPPED)
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::try_from(1025).unwrap())
+            .build(),
+        // Starts at 1060 (> fetch_end 1050) -> stops scan
+        RecordBuf::builder()
+            .set_name("after_miss")
+            .set_flags(Flags::empty())
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::try_from(1060).unwrap())
+            .set_mapping_quality(MappingQuality::new(60).unwrap())
+            .set_cigar([Op::new(Kind::Match, 50)].into_iter().collect())
+            .set_sequence(Sequence::from(seq50))
+            .set_quality_scores(QualityScores::from(qual50))
+            .build(),
+    ];
+
+    let fix = TempBamFixture::create(&header, &records, true)?;
+    let reg: Region = "chr1:1000-1050".parse().unwrap();
+    let par = ParallelReader::builder(&fix.bam_path).threads(2).build()?;
+
+    let mut fetch_names: Vec<String> = par
+        .par_fetch_regions(std::slice::from_ref(&reg), |_, s| {
+            let mut v = Vec::new();
+            s.for_each_record(|_, rec| {
+                v.push(rec.name().unwrap().to_string());
+                Ok(())
+            })?;
+            Ok(v)
+        })?
+        .into_iter()
+        .flatten()
+        .collect();
+    fetch_names.sort();
+    assert_eq!(
+        fetch_names,
+        vec![
+            "interior_hit".to_string(),
+            "leading_hit".to_string(),
+            "placed_unmapped_hit".to_string()
+        ]
+    );
+
+    let mut win_names: Vec<String> = par
+        .par_windows(Some(std::slice::from_ref(&reg)), |_, s| {
+            let mut v = Vec::new();
+            s.for_each_record(|rec| {
+                v.push(rec.name().unwrap().to_string());
+                Ok(())
+            })?;
+            Ok(v)
+        })?
+        .into_iter()
+        .flatten()
+        .collect();
+    win_names.sort();
+    assert_eq!(win_names, fetch_names);
+
+    Ok(())
 }
