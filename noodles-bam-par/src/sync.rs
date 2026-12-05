@@ -18,6 +18,13 @@ const LOOKAHEAD_BLOCKS: usize = 4;
 const SYNC_CHAIN_RECORDS: usize = 4;
 const MAX_SYNC_RECORD_SIZE: usize = 16 * 1024 * 1024;
 const QUERY_CONSUMING_MASK: u32 = (1 << 0) | (1 << 1) | (1 << 4) | (1 << 7) | (1 << 8); // M, I, S, =, X
+pub(crate) const MAX_UNINDEXED_CHUNKS: usize = 512;
+
+#[inline]
+pub(crate) fn effective_unindexed_target(span: u64, target: u64) -> u64 {
+    let target = target.max(1);
+    target.max(span.div_ceil(MAX_UNINDEXED_CHUNKS as u64))
+}
 
 /// Splits an unindexed or unsorted BAM file over `[header_end, eof)` into compressed-byte-balanced chunks.
 pub fn plan_unindexed_file(
@@ -53,10 +60,10 @@ pub(crate) fn plan_unindexed_range(
         return Ok(Vec::new());
     }
 
-    let target = cfg.target_chunk_bytes.max(1);
     let span = end_vpos
         .compressed()
         .saturating_sub(start_vpos.compressed());
+    let target = effective_unindexed_target(span, cfg.target_chunk_bytes);
     if span <= target {
         return Ok(vec![ByteChunk {
             chunk_index: 0,
@@ -72,7 +79,7 @@ pub(crate) fn plan_unindexed_range(
         .map(|rs| rs.length().get())
         .collect();
 
-    let num_parts = (span / target).max(1) as usize;
+    let num_parts = span.div_ceil(target).max(1) as usize;
     let start_c = start_vpos.compressed();
     let end_c = end_vpos.compressed().min(file_len);
     let guesses: Vec<u64> = (1..num_parts)

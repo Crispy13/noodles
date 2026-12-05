@@ -486,6 +486,40 @@ impl ParallelReader {
         })
     }
 
+    /// Filters and maps matching BAM records across the whole file in parallel, returning kept
+    /// items in deterministic file order.
+    pub fn par_filter_map_records<T, F>(&self, f: F) -> io::Result<Vec<T>>
+    where
+        T: Send,
+        F: Fn(RecordRef<'_>) -> io::Result<Option<T>> + Sync,
+    {
+        let parts = self.par_fold_records(Vec::new, |acc, rec| {
+            if let Some(item) = f(rec)? {
+                acc.push(item);
+            }
+            Ok(())
+        })?;
+        Ok(flatten_window_vecs(parts))
+    }
+
+    /// Folds matching BAM records per chunk in parallel and reduces chunk accumulators in
+    /// deterministic file order into a single `T` (returns `init()` if empty).
+    pub fn par_reduce_records<T, Init, Fold, Reduce>(
+        &self,
+        init: Init,
+        fold: Fold,
+        reduce: Reduce,
+    ) -> io::Result<T>
+    where
+        T: Send,
+        Init: Fn() -> T + Sync,
+        Fold: Fn(&mut T, RecordRef<'_>) -> io::Result<()> + Sync,
+        Reduce: FnMut(T, T) -> T,
+    {
+        let parts = self.par_fold_records(&init, fold)?;
+        Ok(parts.into_iter().reduce(reduce).unwrap_or_else(init))
+    }
+
     /// Visits every matching record overlapping a single `region` in parallel (deduplicated across
     /// hotspot sub-tiles).
     pub fn par_query<F>(&self, region: &Region, f: F) -> io::Result<()>
@@ -526,6 +560,41 @@ impl ParallelReader {
             })?;
             Ok(acc)
         })
+    }
+
+    /// Filters and maps matching records overlapping `region` in parallel, returning kept items
+    /// in deterministic genomic order.
+    pub fn par_query_filter_map<T, F>(&self, region: &Region, f: F) -> io::Result<Vec<T>>
+    where
+        T: Send,
+        F: Fn(RecordRef<'_>) -> io::Result<Option<T>> + Sync,
+    {
+        let parts = self.par_query_fold(region, Vec::new, |acc, rec| {
+            if let Some(item) = f(rec)? {
+                acc.push(item);
+            }
+            Ok(())
+        })?;
+        Ok(flatten_window_vecs(parts))
+    }
+
+    /// Folds matching records overlapping `region` per task in parallel and reduces task
+    /// accumulators in deterministic genomic order into a single `T` (returns `init()` if empty).
+    pub fn par_query_reduce<T, Init, Fold, Reduce>(
+        &self,
+        region: &Region,
+        init: Init,
+        fold: Fold,
+        reduce: Reduce,
+    ) -> io::Result<T>
+    where
+        T: Send,
+        Init: Fn() -> T + Sync,
+        Fold: Fn(&mut T, RecordRef<'_>) -> io::Result<()> + Sync,
+        Reduce: FnMut(T, T) -> T,
+    {
+        let parts = self.par_query_fold(region, &init, fold)?;
+        Ok(parts.into_iter().reduce(reduce).unwrap_or_else(init))
     }
 
     /// Computes per-base CIGAR-aware read depth (`M`, `=`, `X` ops; `D`/`N` skipped) across
@@ -571,6 +640,22 @@ impl ParallelReader {
         Ok(out)
     }
 
+    /// Returns a fluent parallel pileup query over a single `region`, inheriting [`Self::pileup_config`].
+    #[inline]
+    pub fn pileup<'a>(&'a self, region: &'a Region) -> PileupQuery<'a> {
+        self.pileup_regions(std::slice::from_ref(region))
+    }
+
+    /// Returns a fluent parallel pileup query over arbitrary `regions`, inheriting [`Self::pileup_config`].
+    #[inline]
+    pub fn pileup_regions<'a>(&'a self, regions: &'a [Region]) -> PileupQuery<'a> {
+        PileupQuery {
+            reader: self,
+            regions,
+            config: self.pileup_config,
+        }
+    }
+
     /// Visits per-base `pysam`-style [`PileupColumn`]s over a single `region` in parallel across
     /// byte-weighted windows using [`Self::pileup_config`] (defaults to [`PileupConfig::default`]).
     ///
@@ -580,7 +665,7 @@ impl ParallelReader {
     where
         F: Fn(PileupColumn<'_>) -> io::Result<()> + Sync,
     {
-        self.par_pileup_with(region, self.pileup_config, f)
+        self.pileup(region).for_each(f)
     }
 
     /// Like [`Self::par_pileup`], with explicit [`PileupConfig`] (`max_depth`, `min_base_quality`,
@@ -589,13 +674,7 @@ impl ParallelReader {
     where
         F: Fn(PileupColumn<'_>) -> io::Result<()> + Sync,
     {
-        let _ = self.par_pileup_windows(
-            Some(std::slice::from_ref(region)),
-            config,
-            || (),
-            |_, _task, col| f(col),
-        )?;
-        Ok(())
+        self.pileup(region).config(config).for_each(f)
     }
 
     /// Maps every emitted [`PileupColumn`] in `region` to `T` in parallel using
@@ -605,7 +684,7 @@ impl ParallelReader {
         T: Send,
         F: Fn(PileupColumn<'_>) -> io::Result<T> + Sync,
     {
-        self.par_pileup_filter_map(region, |col| f(col).map(Some))
+        self.pileup(region).map(f)
     }
 
     /// Filters and maps emitted [`PileupColumn`]s in `region` in parallel using
@@ -616,23 +695,7 @@ impl ParallelReader {
         T: Send,
         F: Fn(PileupColumn<'_>) -> io::Result<Option<T>> + Sync,
     {
-        let parts = self.par_pileup_windows(
-            Some(std::slice::from_ref(region)),
-            self.pileup_config,
-            Vec::new,
-            |acc, _task, col| {
-                if let Some(item) = f(col)? {
-                    acc.push(item);
-                }
-                Ok(())
-            },
-        )?;
-        let total: usize = parts.iter().map(Vec::len).sum();
-        let mut out = Vec::with_capacity(total);
-        for mut part in parts {
-            out.append(&mut part);
-        }
-        Ok(out)
+        self.pileup(region).filter_map(f)
     }
 
     /// Folds [`PileupColumn`]s per window in parallel using [`Self::pileup_config`] and reduces
@@ -651,13 +714,7 @@ impl ParallelReader {
         Fold: Fn(&mut T, PileupColumn<'_>) -> io::Result<()> + Sync,
         Reduce: FnMut(T, T) -> T,
     {
-        let parts = self.par_pileup_windows(
-            Some(std::slice::from_ref(region)),
-            self.pileup_config,
-            &init,
-            |acc, _task, col| fold(acc, col),
-        )?;
-        Ok(parts.into_iter().reduce(reduce).unwrap_or_else(init))
+        self.pileup(region).reduce(init, fold, reduce)
     }
 
     /// Streams per-base [`PileupColumn`]s across byte-balanced windows in parallel, reusing one
@@ -1079,12 +1136,18 @@ impl RegionRecordStream<'_> {
         F: FnMut(usize, &[u8], &RecordRef<'_>) -> io::Result<()>,
     {
         let task = self.task;
+        let task_end_hint_c = task
+            .bgzf_chunks
+            .last()
+            .map(|c| c.end().compressed())
+            .unwrap_or(0);
         let mut cursor_idx = 0usize;
 
         for bgzf_chunk in &task.bgzf_chunks {
-            let keep_going = self.stream.stream_raw_while(
+            let keep_going = self.stream.stream_raw_while_with_hint(
                 bgzf_chunk.start(),
                 bgzf_chunk.end(),
+                task_end_hint_c,
                 |raw, rec| {
                     let (rec_ref, align_start_opt) = parse_raw_ref_and_pos(raw)?;
                     let Some(rec_ref) = rec_ref else {
@@ -1239,10 +1302,17 @@ where
 {
     let fetch_start_bp = fetch_start.get();
     let fetch_end_bp = fetch_end.get();
+    let task_end_hint_c = bgzf_chunks
+        .last()
+        .map(|c| c.end().compressed())
+        .unwrap_or(0);
 
     for bgzf_chunk in bgzf_chunks {
-        let keep_going =
-            stream.stream_raw_while(bgzf_chunk.start(), bgzf_chunk.end(), |raw, rec| {
+        let keep_going = stream.stream_raw_while_with_hint(
+            bgzf_chunk.start(),
+            bgzf_chunk.end(),
+            task_end_hint_c,
+            |raw, rec| {
                 let (rec_ref, align_start_opt) = parse_raw_ref_and_pos(raw)?;
                 let Some(rec_ref) = rec_ref else {
                     return Ok(false);
@@ -1276,7 +1346,8 @@ where
                 }
 
                 Ok(true)
-            })?;
+            },
+        )?;
 
         if !keep_going {
             break;
@@ -1365,4 +1436,120 @@ fn accumulate_record_depth(
     }
 
     Ok(())
+}
+
+/// Fluent builder-style handle returned by [`ParallelReader::pileup`] and
+/// [`ParallelReader::pileup_regions`].
+#[derive(Clone, Copy, Debug)]
+pub struct PileupQuery<'a> {
+    reader: &'a ParallelReader,
+    regions: &'a [Region],
+    config: PileupConfig,
+}
+
+impl<'a> PileupQuery<'a> {
+    /// Overrides the [`PileupConfig`] for this query.
+    #[inline]
+    pub const fn config(mut self, config: PileupConfig) -> Self {
+        self.config = config;
+        self
+    }
+
+    /// Sets [`PileupConfig::max_depth`] for this query.
+    #[inline]
+    pub const fn max_depth(mut self, max_depth: usize) -> Self {
+        self.config.max_depth = max_depth;
+        self
+    }
+
+    /// Sets [`PileupConfig::min_base_quality`] for this query.
+    #[inline]
+    pub const fn min_base_quality(mut self, min_base_quality: u8) -> Self {
+        self.config.min_base_quality = min_base_quality;
+        self
+    }
+
+    /// Sets [`PileupConfig::skip_empty`] for this query.
+    #[inline]
+    pub const fn skip_empty(mut self, skip_empty: bool) -> Self {
+        self.config.skip_empty = skip_empty;
+        self
+    }
+
+    /// Visits every emitted [`PileupColumn`] in parallel across byte-weighted windows.
+    pub fn for_each<F>(self, f: F) -> io::Result<()>
+    where
+        F: Fn(PileupColumn<'_>) -> io::Result<()> + Sync,
+    {
+        let _ = self.reader.par_pileup_windows(
+            Some(self.regions),
+            self.config,
+            || (),
+            |_, _task, col| f(col),
+        )?;
+        Ok(())
+    }
+
+    /// Maps every emitted [`PileupColumn`] to `T` in parallel, returning results in strict genomic order.
+    pub fn map<T, F>(self, f: F) -> io::Result<Vec<T>>
+    where
+        T: Send,
+        F: Fn(PileupColumn<'_>) -> io::Result<T> + Sync,
+    {
+        self.filter_map(|col| f(col).map(Some))
+    }
+
+    /// Filters and maps emitted [`PileupColumn`]s in parallel, keeping only `Some(T)` in strict genomic order.
+    pub fn filter_map<T, F>(self, f: F) -> io::Result<Vec<T>>
+    where
+        T: Send,
+        F: Fn(PileupColumn<'_>) -> io::Result<Option<T>> + Sync,
+    {
+        let parts = self.windows(Vec::new, |acc, _task, col| {
+            if let Some(item) = f(col)? {
+                acc.push(item);
+            }
+            Ok(())
+        })?;
+        Ok(flatten_window_vecs(parts))
+    }
+
+    /// Folds [`PileupColumn`]s per window in parallel and reduces window accumulators in strict
+    /// genomic order into a single `T` (returns `init()` if no windows match).
+    pub fn reduce<T, Init, Fold, Reduce>(
+        self,
+        init: Init,
+        fold: Fold,
+        reduce: Reduce,
+    ) -> io::Result<T>
+    where
+        T: Send,
+        Init: Fn() -> T + Sync,
+        Fold: Fn(&mut T, PileupColumn<'_>) -> io::Result<()> + Sync,
+        Reduce: FnMut(T, T) -> T,
+    {
+        let parts = self.windows(&init, |acc, _task, col| fold(acc, col))?;
+        Ok(parts.into_iter().reduce(reduce).unwrap_or_else(init))
+    }
+
+    /// Streams [`PileupColumn`]s across byte-balanced windows reusing per-window accumulators.
+    pub fn windows<T, Init, F>(self, init: Init, f: F) -> io::Result<Vec<T>>
+    where
+        T: Send,
+        Init: Fn() -> T + Sync,
+        F: Fn(&mut T, &WindowTask, PileupColumn<'_>) -> io::Result<()> + Sync,
+    {
+        self.reader
+            .par_pileup_windows(Some(self.regions), self.config, init, f)
+    }
+}
+
+#[inline]
+pub(crate) fn flatten_window_vecs<T>(parts: Vec<Vec<T>>) -> Vec<T> {
+    let total: usize = parts.iter().map(Vec::len).sum();
+    let mut out = Vec::with_capacity(total);
+    for mut part in parts {
+        out.append(&mut part);
+    }
+    out
 }

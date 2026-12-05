@@ -1,16 +1,19 @@
 //! Synchronized multi-BAM parallel window streaming (Tumor/Normal & cohort `mpileup`).
 
-use std::io;
+use std::{collections::VecDeque, io};
 
-use bstr::BString;
+use bstr::{BStr, BString};
 use noodles_bam::RecordRef;
 use noodles_core::{Position, Region, region::Interval};
 use noodles_csi::{BinningIndex, binning_index::index::reference_sequence::bin::Chunk};
 use rayon::prelude::*;
 
 use crate::{
+    RawRecord,
     block_stream::BlockStream,
+    ext::RecordRefExt,
     ordered::run_ordered_bounded,
+    pileup::{PileupColumn, PileupConfig, PileupEngine},
     planner::{
         collect_bin_compressed_points, index_shift, merge_bgzf_chunks, pos_or_err,
         push_capped_range, resolve_closed_region, sum_chunk_comp_bytes,
@@ -99,7 +102,7 @@ impl MultiWindowStreams<'_> {
     }
 
     /// Streams every matching record from BAM `bam_idx` passing both the raw binary bytes
-    /// (for 1-copy [`RawRecord`](crate::RawRecord)) and zero-copy [`RecordRef`].
+    /// (for 1-copy [`RawRecord`]) and zero-copy [`RecordRef`].
     pub fn for_each_raw_record<F>(&mut self, bam_idx: usize, f: F) -> io::Result<()>
     where
         F: FnMut(&[u8], RecordRef<'_>) -> io::Result<()>,
@@ -221,6 +224,14 @@ impl MultiBamReader {
     pub fn plan_windows_in_order(
         &self,
         regions: Option<&[Region]>,
+    ) -> io::Result<Vec<MultiWindowTask>> {
+        self.plan_windows_in_order_all(regions, false)
+    }
+
+    pub(crate) fn plan_windows_in_order_all(
+        &self,
+        regions: Option<&[Region]>,
+        include_empty: bool,
     ) -> io::Result<Vec<MultiWindowTask>> {
         let primary = &self.readers[0];
         let cfg = primary.plan_config();
@@ -359,7 +370,7 @@ impl MultiBamReader {
                     }
                 }
 
-                if !any_chunks {
+                if !include_empty && !any_chunks {
                     continue;
                 }
 
@@ -478,6 +489,285 @@ impl MultiBamReader {
             },
             consumer,
         )
+    }
+
+    /// Visits synchronized per-base [`MultiPileupColumn`]s (`mpileup`) over a single `region` in
+    /// parallel across joint byte-balanced windows.
+    pub fn par_pileup<F>(&self, region: &Region, config: PileupConfig, f: F) -> io::Result<()>
+    where
+        F: Fn(MultiPileupColumn<'_>) -> io::Result<()> + Sync,
+    {
+        let _ = self.par_pileup_windows(
+            Some(std::slice::from_ref(region)),
+            config,
+            || (),
+            |_, _task, col| f(col),
+        )?;
+        Ok(())
+    }
+
+    /// Streams synchronized per-base [`MultiPileupColumn`]s across joint byte-balanced windows in
+    /// parallel, returning per-window accumulators in deterministic genomic order.
+    pub fn par_pileup_windows<T, Init, F>(
+        &self,
+        regions: Option<&[Region]>,
+        config: PileupConfig,
+        init: Init,
+        f: F,
+    ) -> io::Result<Vec<T>>
+    where
+        T: Send,
+        Init: Fn() -> T + Sync,
+        F: Fn(&mut T, &MultiWindowTask, MultiPileupColumn<'_>) -> io::Result<()> + Sync,
+    {
+        for r in &self.readers {
+            r.source_ref().advise_sequential();
+        }
+        let mut windows = self.plan_windows_in_order_all(regions, !config.skip_empty)?;
+        windows.sort_by(|a, b| {
+            b.estimated_comp_bytes
+                .cmp(&a.estimated_comp_bytes)
+                .then_with(|| a.window_index.cmp(&b.window_index))
+        });
+
+        let num_bams = self.readers.len();
+        struct WorkerState {
+            streams: Vec<BlockStream>,
+            engines: Vec<PileupEngine>,
+            buffered: Vec<VecDeque<(usize, usize, RawRecord)>>,
+        }
+
+        let batch_cancel = CancelToken::new();
+        let make_worker = || -> io::Result<WorkerState> {
+            let mut streams = Vec::with_capacity(num_bams);
+            let mut engines = Vec::with_capacity(num_bams);
+            let mut buffered = Vec::with_capacity(num_bams);
+            for r in &self.readers {
+                streams.push(r.make_worker_stream(Some(&batch_cancel))?);
+                engines.push(PileupEngine::new());
+                buffered.push(VecDeque::new());
+            }
+            Ok(WorkerState {
+                streams,
+                engines,
+                buffered,
+            })
+        };
+
+        let run = || {
+            windows
+                .par_iter()
+                .map_init(make_worker, |ws_res, task| {
+                    let ws = match ws_res {
+                        Ok(s) => s,
+                        Err(e) => return Err(io::Error::new(e.kind(), e.to_string())),
+                    };
+
+                    let res = (|| -> io::Result<T> {
+                        let (start, end) = task.emit_range();
+                        for i in 0..num_bams {
+                            ws.engines[i].clear_active(config.max_depth);
+                            for (_, _, raw) in ws.buffered[i].drain(..) {
+                                ws.engines[i].recycle_raw(raw, config.max_depth);
+                            }
+                        }
+
+                        {
+                            let mut mws = MultiWindowStreams {
+                                streams: &mut ws.streams,
+                                task,
+                            };
+                            for i in 0..num_bams {
+                                let engine = &mut ws.engines[i];
+                                let q = &mut ws.buffered[i];
+                                mws.for_each_raw_record(i, |raw, rec| {
+                                    let Some(align_start) =
+                                        rec.alignment_start().transpose()?.map(usize::from)
+                                    else {
+                                        return Ok(());
+                                    };
+                                    if align_start > end {
+                                        return Ok(());
+                                    }
+                                    let Some(span) = rec.alignment_span_fast()? else {
+                                        return Ok(());
+                                    };
+                                    let align_end =
+                                        align_start.checked_add(span - 1).ok_or_else(|| {
+                                            io::Error::new(
+                                                io::ErrorKind::InvalidData,
+                                                "alignment end position overflow",
+                                            )
+                                        })?;
+                                    if align_end < start {
+                                        return Ok(());
+                                    }
+                                    let mut owned = engine.pop_raw();
+                                    owned.copy_from_validated_slice(raw);
+                                    q.push_back((align_start, align_end, owned));
+                                    Ok(())
+                                })?;
+                            }
+                        }
+
+                        let mut acc = init();
+                        let mut cur_pos = start;
+                        while cur_pos <= end {
+                            let mut any_active = false;
+                            let mut any_entries = false;
+                            for i in 0..num_bams {
+                                let engine = &mut ws.engines[i];
+                                let q = &mut ws.buffered[i];
+                                while q.front().is_some_and(|r| r.0 <= cur_pos) {
+                                    let (as_, ae_, owned) = q.pop_front().unwrap();
+                                    if ae_ < cur_pos {
+                                        engine.recycle_raw(owned, config.max_depth);
+                                        continue;
+                                    }
+                                    engine.push_owned_read(
+                                        owned,
+                                        as_,
+                                        ae_,
+                                        cur_pos,
+                                        config.max_depth,
+                                    )?;
+                                }
+                                if engine.step_pos(
+                                    cur_pos,
+                                    config.min_base_quality,
+                                    config.max_depth,
+                                )? {
+                                    any_entries = true;
+                                }
+                                if engine.has_active() {
+                                    any_active = true;
+                                }
+                            }
+
+                            if !any_active && config.skip_empty {
+                                let next_pos = ws
+                                    .buffered
+                                    .iter()
+                                    .filter_map(|q| q.front().map(|r| r.0))
+                                    .min()
+                                    .unwrap_or(end.saturating_add(1));
+                                cur_pos = next_pos.max(cur_pos + 1);
+                                continue;
+                            }
+
+                            if any_entries || !config.skip_empty {
+                                let position = pos_or_err(cur_pos)?;
+                                let col = MultiPileupColumn {
+                                    reference_name: task.reference_name.as_ref(),
+                                    position,
+                                    per_bam: &task.per_bam,
+                                    engines: &ws.engines,
+                                };
+                                f(&mut acc, task, col)?;
+                            }
+
+                            cur_pos += 1;
+                        }
+
+                        for i in 0..num_bams {
+                            ws.engines[i].clear_active(config.max_depth);
+                            for (_, _, raw) in ws.buffered[i].drain(..) {
+                                ws.engines[i].recycle_raw(raw, config.max_depth);
+                            }
+                        }
+
+                        Ok(acc)
+                    })();
+
+                    if res.is_err() {
+                        batch_cancel.cancel();
+                    }
+                    Ok((task.window_index, res?))
+                })
+                .collect::<io::Result<Vec<(usize, T)>>>()
+        };
+
+        let mut results = match self.readers[0].pool_ref() {
+            Some(pool) => pool.install(run),
+            None => run(),
+        }?;
+
+        results.sort_unstable_by_key(|(idx, _)| *idx);
+        Ok(results.into_iter().map(|(_, v)| v).collect())
+    }
+}
+
+/// Synchronized per-base pileup column across all BAM samples in a [`MultiBamReader`] (`mpileup`).
+pub struct MultiPileupColumn<'a> {
+    reference_name: &'a BStr,
+    position: Position,
+    per_bam: &'a [PerBamWindow],
+    engines: &'a [PileupEngine],
+}
+
+impl<'a> MultiPileupColumn<'a> {
+    /// Returns the reference sequence name (e.g. `"chr20"`).
+    #[inline]
+    pub fn reference_name(&self) -> &'a BStr {
+        self.reference_name
+    }
+
+    /// Returns the 1-based genomic [`Position`] of this column.
+    #[inline]
+    pub fn position(&self) -> Position {
+        self.position
+    }
+
+    /// Returns the 1-based genomic coordinate of this column (`position().get()`).
+    #[inline]
+    pub fn pos(&self) -> usize {
+        self.position.get()
+    }
+
+    /// Returns the number of BAM samples (`readers.len()`).
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.engines.len()
+    }
+
+    /// Returns `true` if there are no BAM samples.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.engines.is_empty()
+    }
+
+    /// Returns the [`PileupColumn`] for sample `bam_idx` (empty if that sample lacks this contig).
+    #[inline]
+    pub fn sample(&self, bam_idx: usize) -> PileupColumn<'a> {
+        self.get(bam_idx)
+            .unwrap_or_else(|| panic!("BAM index {bam_idx} out of range"))
+    }
+
+    /// Checked version of [`Self::sample`].
+    #[inline]
+    pub fn get(&self, bam_idx: usize) -> Option<PileupColumn<'a>> {
+        let engine = self.engines.get(bam_idx)?;
+        let per = self.per_bam.get(bam_idx)?;
+        match per.reference_sequence_id {
+            Some(tid) => Some(engine.column_view(tid, self.position)),
+            None => Some(PileupColumn::empty(0, self.position)),
+        }
+    }
+
+    /// Returns the summed total segment depth across all BAM samples at this position.
+    #[inline]
+    pub fn total_depth(&self) -> usize {
+        (0..self.engines.len())
+            .map(|i| self.sample(i).depth())
+            .sum()
+    }
+
+    /// Returns the summed aligned-base depth (`!is_del && !is_refskip`) across all BAM samples.
+    #[inline]
+    pub fn total_aligned_depth(&self) -> usize {
+        (0..self.engines.len())
+            .map(|i| self.sample(i).aligned_depth())
+            .sum()
     }
 }
 

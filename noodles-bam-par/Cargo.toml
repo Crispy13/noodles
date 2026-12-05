@@ -27,3 +27,15 @@ libc = "0.2"
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "bam_par_count"
+harness = false
+
+[[bench]]
+name = "bam_par_pileup"
+harness = false
+
+[[bench]]
+name = "bam_par_vcf_count"
+harness = false

@@ -489,6 +489,21 @@ impl BlockStream {
         &mut self,
         start: VirtualPosition,
         end: VirtualPosition,
+        f: F,
+    ) -> io::Result<bool>
+    where
+        F: FnMut(&[u8], RecordRef<'_>) -> io::Result<bool>,
+    {
+        self.stream_raw_while_with_hint(start, end, end.compressed(), f)
+    }
+
+    /// Like [`Self::stream_raw_while`], accepting a task-wide compressed end hint (`end_hint_c`)
+    /// so consecutive small chunks share one sliding `comp_buf` read-ahead window without extra `pread`s.
+    pub(crate) fn stream_raw_while_with_hint<F>(
+        &mut self,
+        start: VirtualPosition,
+        end: VirtualPosition,
+        end_hint_c: u64,
         mut f: F,
     ) -> io::Result<bool>
     where
@@ -501,7 +516,7 @@ impl BlockStream {
             return Ok(false);
         }
 
-        let end_hint_c = end.compressed().min(self.file_len);
+        let end_hint_c = end_hint_c.max(end.compressed()).min(self.file_len);
         let start_c = start.compressed();
         if !self.block_loaded || self.block_coffset != start_c {
             match self.load_block_at(start_c, end_hint_c)? {
@@ -911,7 +926,18 @@ fn read_at_pos(file: &File, offset: u64, dst: &mut [u8]) -> io::Result<usize> {
             }
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        loop {
+            match file.seek_read(dst, offset) {
+                Ok(n) => return Ok(n),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         use std::io::{Read, Seek, SeekFrom};
         let mut f = file.try_clone()?;

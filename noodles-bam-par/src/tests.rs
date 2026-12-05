@@ -2603,3 +2603,384 @@ fn test_par_pileup_map_filter_map_reduce_and_builder_config() -> io::Result<()> 
 
     Ok(())
 }
+
+#[test]
+fn test_pileup_fluent_query_and_record_query_symmetry() -> io::Result<()> {
+    let header = make_coord_sorted_header();
+    let records = make_synthetic_records(true);
+    let fix = TempBamFixture::create(&header, &records, true)?;
+
+    let filter = RecordFilter::mapped_primary().min_mapq(20);
+    let par = ParallelReader::builder(&fix.bam_path)
+        .threads(4)
+        .filter(filter)
+        .plan_config(
+            PlanConfig::default()
+                .with_target_chunk_bytes(1024)
+                .with_max_window_bp(2000),
+        )
+        .build()?;
+
+    // 1. Symmetric record & query combinators match stock `noodles-bam`.
+    let stock_all = read_all_stock(&fix.bam_path)?;
+    let expected_all_names: Vec<String> = stock_all
+        .iter()
+        .filter(|r| filter.matches_fields(r.flags(), r.mapping_quality()))
+        .map(|r| r.name().unwrap().to_string())
+        .collect();
+
+    let par_all_names =
+        par.par_filter_map_records(|rec| Ok(Some(rec.name().unwrap().to_string())))?;
+    assert_eq!(par_all_names, expected_all_names);
+
+    let reduced_count = par.par_reduce_records(
+        || 0usize,
+        |acc, _rec| {
+            *acc += 1;
+            Ok(())
+        },
+        |a, b| a + b,
+    )?;
+    assert_eq!(reduced_count, expected_all_names.len());
+
+    let region: Region = "chr1:5000-45000".parse().unwrap();
+    let mut stock_reader = File::open(&fix.bam_path).map(noodles_bam::io::Reader::new)?;
+    let stock_header = stock_reader.read_header()?;
+    let index = bai::fs::read(&fix.bai_path)?;
+    let mut expected_query_names = Vec::new();
+    for res in stock_reader
+        .query(&stock_header, &index, &region)?
+        .records()
+    {
+        let rec = res?;
+        if filter.matches_fields(rec.flags(), rec.mapping_quality()) {
+            expected_query_names.push(rec.name().unwrap().to_string());
+        }
+    }
+
+    let par_q_names =
+        par.par_query_filter_map(&region, |rec| Ok(Some(rec.name().unwrap().to_string())))?;
+    assert_eq!(par_q_names, expected_query_names);
+
+    let par_q_count = par.par_query_reduce(
+        &region,
+        || 0usize,
+        |acc, _rec| {
+            *acc += 1;
+            Ok(())
+        },
+        |a, b| a + b,
+    )?;
+    assert_eq!(par_q_count, expected_query_names.len());
+
+    // 2. Fluent `PileupQuery` matches `par_pileup_*` and supports multi-region queries.
+    let sub: Region = "chr1:270-450".parse().unwrap();
+    let fluent_vals = par
+        .pileup(&sub)
+        .min_base_quality(22)
+        .max_depth(16)
+        .filter_map(|col| Ok(Some((col.pos(), col.aligned_depth()))))?;
+    let direct_vals = par
+        .pileup_regions(std::slice::from_ref(&sub))
+        .config(
+            PileupConfig::default()
+                .with_min_base_quality(22)
+                .with_max_depth(16),
+        )
+        .map(|col| Ok((col.pos(), col.aligned_depth())))?;
+    assert_eq!(fluent_vals, direct_vals);
+
+    let mut fluent_sum = 0usize;
+    par.pileup(&sub)
+        .min_base_quality(22)
+        .max_depth(16)
+        .for_each(|_col| Ok(()))?;
+    let reduced = par.pileup(&sub).min_base_quality(22).max_depth(16).reduce(
+        || 0usize,
+        |acc, col| {
+            *acc += col.aligned_depth();
+            Ok(())
+        },
+        |a, b| a + b,
+    )?;
+    for (_, d) in &fluent_vals {
+        fluent_sum += *d;
+    }
+    assert_eq!(reduced, fluent_sum);
+
+    // Multi-region fluent query across chr1 and chr2.
+    let r1: Region = "chr1:280-1000".parse().unwrap();
+    let r2: Region = "chr2:500-2000".parse().unwrap();
+    let multi_wins =
+        par.pileup_regions(&[r1, r2])
+            .skip_empty(false)
+            .windows(Vec::new, |acc, _task, col| {
+                acc.push((col.reference_sequence_id(), col.pos()));
+                Ok(())
+            })?;
+    let multi_flat: Vec<(usize, usize)> = multi_wins.into_iter().flatten().collect();
+    assert_eq!(multi_flat.first(), Some(&(0, 280)));
+    assert_eq!(multi_flat.last(), Some(&(1, 2000)));
+    assert_eq!(multi_flat.len(), (1000 - 280 + 1) + (2000 - 500 + 1));
+
+    Ok(())
+}
+
+#[test]
+fn test_multi_bam_par_pileup_mpileup_parity() -> io::Result<()> {
+    let header = make_coord_sorted_header();
+    let bases = *b"ACGT";
+
+    // Build two distinct sorted BAMs (tumor has deletions/insertions, normal has different reads/gaps).
+    let mut tumor_recs = Vec::new();
+    let mut normal_recs = Vec::new();
+    for i in 0..40usize {
+        let tpos = 100 + i * 15;
+        let tseq: Vec<u8> = (0..32).map(|k| bases[(i + k) & 3]).collect();
+        let tqual: Vec<u8> = (0..32).map(|k| 15 + ((i + k) % 25) as u8).collect();
+        let tcigar = if i % 3 == 0 {
+            [
+                Op::new(Kind::Match, 10),
+                Op::new(Kind::Deletion, 2),
+                Op::new(Kind::Insertion, 2),
+                Op::new(Kind::Match, 20),
+            ]
+            .into_iter()
+            .collect()
+        } else {
+            [Op::new(Kind::Match, 32)].into_iter().collect()
+        };
+        tumor_recs.push(
+            RecordBuf::builder()
+                .set_name(format!("t_{i:02}"))
+                .set_flags(Flags::empty())
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::try_from(tpos).unwrap())
+                .set_mapping_quality(MappingQuality::new(60).unwrap())
+                .set_cigar(tcigar)
+                .set_sequence(Sequence::from(tseq))
+                .set_quality_scores(QualityScores::from(tqual))
+                .build(),
+        );
+
+        let npos = if i < 20 {
+            110 + i * 20
+        } else {
+            1500 + (i - 20) * 18
+        };
+        let nseq: Vec<u8> = (0..28).map(|k| bases[(i * 3 + k) & 3]).collect();
+        let nqual: Vec<u8> = (0..28).map(|k| 18 + ((i + k * 2) % 20) as u8).collect();
+        normal_recs.push(
+            RecordBuf::builder()
+                .set_name(format!("n_{i:02}"))
+                .set_flags(Flags::empty())
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::try_from(npos).unwrap())
+                .set_mapping_quality(MappingQuality::new(50).unwrap())
+                .set_cigar([Op::new(Kind::Match, 28)].into_iter().collect())
+                .set_sequence(Sequence::from(nseq))
+                .set_quality_scores(QualityScores::from(nqual))
+                .build(),
+        );
+    }
+
+    let fix_t = TempBamFixture::create(&header, &tumor_recs, true)?;
+    let fix_n = TempBamFixture::create(&header, &normal_recs, true)?;
+    let cfg_plan = PlanConfig::default()
+        .with_target_chunk_bytes(512)
+        .with_max_window_bp(250);
+
+    let r_t = ParallelReader::builder(&fix_t.bam_path)
+        .threads(4)
+        .plan_config(cfg_plan)
+        .build()?;
+    let r_n = ParallelReader::builder(&fix_n.bam_path)
+        .threads(4)
+        .plan_config(cfg_plan)
+        .build()?;
+
+    let region: Region = "chr1:90-2000".parse().unwrap();
+
+    for skip_empty in [true, false] {
+        type SampleColSummary = (usize, usize, Vec<Option<u8>>, Vec<Indel>);
+        let pile_cfg = PileupConfig::default()
+            .with_min_base_quality(20)
+            .with_skip_empty(skip_empty);
+
+        // Reference per-position summaries from single-BAM `par_pileup`.
+        let collect_single = |reader: &ParallelReader| -> io::Result<
+            std::collections::BTreeMap<usize, SampleColSummary>,
+        > {
+            let map_vec = reader.pileup(&region).config(pile_cfg).filter_map(|col| {
+                if col.is_empty() && skip_empty {
+                    return Ok(None);
+                }
+                let bases: Vec<Option<u8>> = col.segments().map(|s| s.base()).collect();
+                let indels: Vec<Indel> = col.segments().map(|s| s.indel()).collect();
+                Ok(Some((
+                    col.pos(),
+                    (col.depth(), col.aligned_depth(), bases, indels),
+                )))
+            })?;
+            Ok(map_vec.into_iter().collect())
+        };
+
+        let exp_t = collect_single(&r_t)?;
+        let exp_n = collect_single(&r_n)?;
+
+        let r_t2 = ParallelReader::builder(&fix_t.bam_path)
+            .threads(4)
+            .plan_config(cfg_plan)
+            .build()?;
+        let r_n2 = ParallelReader::builder(&fix_n.bam_path)
+            .threads(4)
+            .plan_config(cfg_plan)
+            .build()?;
+        let multi = MultiBamReader::new(vec![r_t2, r_n2])?;
+
+        let wins = multi.par_pileup_windows(
+            Some(std::slice::from_ref(&region)),
+            pile_cfg,
+            Vec::new,
+            |acc, _task, mcol| {
+                assert_eq!(mcol.reference_name(), b"chr1");
+                assert_eq!(mcol.len(), 2);
+                let st = mcol.sample(0);
+                let sn = mcol.sample(1);
+                assert_eq!(mcol.total_depth(), st.depth() + sn.depth());
+                assert_eq!(
+                    mcol.total_aligned_depth(),
+                    st.aligned_depth() + sn.aligned_depth()
+                );
+                let tb: Vec<Option<u8>> = st.segments().map(|s| s.base()).collect();
+                let ti: Vec<Indel> = st.segments().map(|s| s.indel()).collect();
+                let nb: Vec<Option<u8>> = sn.segments().map(|s| s.base()).collect();
+                let ni: Vec<Indel> = sn.segments().map(|s| s.indel()).collect();
+                acc.push((
+                    mcol.pos(),
+                    (st.depth(), st.aligned_depth(), tb, ti),
+                    (sn.depth(), sn.aligned_depth(), nb, ni),
+                ));
+                Ok(())
+            },
+        )?;
+
+        let flat: Vec<_> = wins.into_iter().flatten().collect();
+        for pair in flat.windows(2) {
+            assert!(pair[0].0 < pair[1].0);
+        }
+
+        if !skip_empty {
+            assert_eq!(flat.len(), 2000 - 90 + 1);
+        }
+
+        let mut actual_t = std::collections::BTreeMap::new();
+        let mut actual_n = std::collections::BTreeMap::new();
+        for (pos, ts, ns) in flat {
+            if ts.0 > 0 || !skip_empty {
+                actual_t.insert(pos, ts);
+            }
+            if ns.0 > 0 || !skip_empty {
+                actual_n.insert(pos, ns);
+            }
+        }
+        assert_eq!(actual_t, exp_t);
+        assert_eq!(actual_n, exp_n);
+
+        // Smoke-check `MultiBamReader::par_pileup` convenience wrapper.
+        let m_count = AtomicUsize::new(0);
+        multi.par_pileup(&region, pile_cfg, |_col| {
+            m_count.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })?;
+        assert!(m_count.load(Ordering::Relaxed) > 0);
+    }
+
+    Ok(())
+}
+
+#[test]
+fn test_unindexed_sync_cap_bounds_cut_count() {
+    let default_target = 4 * 1024 * 1024u64;
+
+    // Small BAM (298 MiB) preserves the requested 4 MiB chunk budget.
+    let small_span = 298 * 1024 * 1024u64;
+    assert_eq!(
+        crate::sync::effective_unindexed_target(small_span, default_target),
+        default_target
+    );
+
+    // Huge BAM (200 GiB) scales chunk size so unindexed cut count stays <= MAX_UNINDEXED_CHUNKS.
+    let huge_span = 200 * 1024 * 1024 * 1024u64;
+    let eff = crate::sync::effective_unindexed_target(huge_span, default_target);
+    assert!(eff > default_target);
+    assert!((huge_span.div_ceil(eff) as usize) <= crate::sync::MAX_UNINDEXED_CHUNKS);
+}
+
+#[test]
+fn test_region_multi_chunk_sliding_window_hint_parity() -> io::Result<()> {
+    let header = make_coord_sorted_header();
+    let bases = *b"ACGT";
+    let mut records = Vec::new();
+    for i in 0..1200usize {
+        let pos = 100 + i * 120;
+        let seq: Vec<u8> = (0..80).map(|k| bases[(i + k) & 3]).collect();
+        let qual = vec![30u8; 80];
+        records.push(
+            RecordBuf::builder()
+                .set_name(format!("mc_{i:04}"))
+                .set_flags(Flags::empty())
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::try_from(pos).unwrap())
+                .set_mapping_quality(MappingQuality::new(60).unwrap())
+                .set_cigar([Op::new(Kind::Match, 80)].into_iter().collect())
+                .set_sequence(Sequence::from(seq))
+                .set_quality_scores(QualityScores::from(qual))
+                .build(),
+        );
+    }
+
+    let fix = TempBamFixture::create(&header, &records, true)?;
+    let regions: Vec<Region> = (0..40)
+        .map(|k| {
+            let p = 500 + k * 3200;
+            format!("chr1:{p}-{}", p + 120).parse().unwrap()
+        })
+        .collect();
+
+    let par = ParallelReader::builder(&fix.bam_path)
+        .threads(2)
+        .plan_config(
+            PlanConfig::default()
+                .with_target_chunk_bytes(256 * 1024)
+                .with_merge_gap_bytes(64 * 1024),
+        )
+        .build()?;
+
+    let par_hits: Vec<Vec<(usize, String)>> =
+        par.par_fetch_regions(&regions, |_task, stream| {
+            let mut out = Vec::new();
+            stream.for_each_record(|orig_idx, rec| {
+                out.push((orig_idx, rec.name().unwrap().to_string()));
+                Ok(())
+            })?;
+            Ok(out)
+        })?;
+    let mut par_pairs: Vec<(usize, String)> = par_hits.into_iter().flatten().collect();
+    par_pairs.sort();
+
+    let mut stock = File::open(&fix.bam_path).map(noodles_bam::io::Reader::new)?;
+    let shdr = stock.read_header()?;
+    let idx = bai::fs::read(&fix.bai_path)?;
+    let mut exp_pairs = Vec::new();
+    for (orig_idx, reg) in regions.iter().enumerate() {
+        for res in stock.query(&shdr, &idx, reg)?.records() {
+            let rec = res?;
+            exp_pairs.push((orig_idx, rec.name().unwrap().to_string()));
+        }
+    }
+    exp_pairs.sort();
+    assert_eq!(par_pairs, exp_pairs);
+
+    Ok(())
+}

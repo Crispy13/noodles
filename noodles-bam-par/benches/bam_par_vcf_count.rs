@@ -784,9 +784,8 @@ fn summarize_counts(counts: &[VarCount]) -> (u64, u64, u64, u64) {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args().skip(1);
-    let bam_path = args.next().expect(
-        "usage: bam_par_vcf_count <bam_path> [--count N] [--tsv FILE] [--vcf FILE] [--threads N] [--iters N] [--min-mapq Q] [--min-baseq Q] [--mmap] [--skip-stock-1t] [--skip-whole-scan]",
-    );
+    let mut bam_path: Option<String> = None;
+    let mut saw_bench = false;
 
     let mut target_count = 10_000usize;
     let mut tsv_path: Option<String> = None;
@@ -801,6 +800,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--bench" => saw_bench = true,
             "--count" => target_count = args.next().expect("missing --count").parse()?,
             "--tsv" => tsv_path = Some(args.next().expect("missing --tsv")),
             "--vcf" => vcf_path = Some(args.next().expect("missing --vcf")),
@@ -817,9 +817,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--mmap" => io_mode = IoMode::Mmap,
             "--skip-stock-1t" => skip_stock_1t = true,
             "--skip-whole-scan" => skip_whole_scan = true,
+            other if !other.starts_with('-') && bam_path.is_none() => {
+                bam_path = Some(arg);
+            }
             other => return Err(format!("unknown flag: {other}").into()),
         }
     }
+
+    let Some(bam_path) = bam_path else {
+        if saw_bench {
+            eprintln!("skipping bam_par_vcf_count bench (pass `<bam_path> [flags...]` after `--`)");
+            return Ok(());
+        }
+        return Err("usage: bam_par_vcf_count <bam_path> [--count N] [--tsv FILE] [--vcf FILE] [--threads N] [--iters N] [--min-mapq Q] [--min-baseq Q] [--mmap] [--skip-stock-1t] [--skip-whole-scan]".into());
+    };
 
     let n_threads = threads.unwrap_or_else(rayon::current_num_threads);
     let filter = RecordFilter::mapped_primary().min_mapq(min_mapq);

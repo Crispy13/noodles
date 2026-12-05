@@ -69,55 +69,41 @@ let hits = filtered.par_fetch_regions(&regions, |_task, stream| {
 })?;
 ```
 
-### 3. Parallel `pysam`-Style Column Pileup, Depth, & Paired Tumor/Normal
+### 3. Parallel `pysam`-Style Column Pileup, Depth, & Paired Tumor/Normal `mpileup`
 
-`par_pileup` yields per-base columns (`pos`, `depth`, base/qual, indels) across parallel byte-weighted windows, `par_depth` matches `samtools depth` (`M`/`=`/`X`, skipping `D`/`N`) in one call, and `MultiBamReader` pairs cohorts using `task.emit_range()` / `task.emit_len()`:
+`reader.pileup(&region)` builds a fluent `PileupQuery` yielding per-base columns (`pos`, `depth`, lazy `base()`/`qual()`, indels) across parallel byte-weighted windows; `par_depth` matches `samtools depth` (`M`/`=`/`X`, skipping `D`/`N`) in one call; and `MultiBamReader::par_pileup` steps multiple BAM cohorts in lockstep:
 
 ```rust
-use noodles_bam_par::{MultiBamReader, ParallelReader, RecordFilter, RecordRefExt};
+use noodles_bam_par::{MultiBamReader, ParallelReader, PileupConfig, RecordFilter};
 use noodles_core::Region;
 
 let region: Region = "chr20:1-20000000".parse()?;
 let filter = RecordFilter::mapped_primary();
 
 let single = ParallelReader::builder("sample.bam").filter(filter).build()?;
-single.par_pileup(&region, |col| {
-    for seg in col.segments() {
-        if let Some(_base) = seg.base() {
-            let _qual = seg.qual();
-        }
-    }
-    Ok(())
-})?;
+let col_counts = single
+    .pileup(&region)
+    .min_base_quality(20)
+    .skip_empty(true)
+    .map(|col| Ok((col.pos(), col.depth())))?;
 let depths = single.par_depth(&region)?; // 1-line region depth
 
 let tumor = ParallelReader::builder("tumor.bam").filter(filter).build()?;
 let normal = ParallelReader::builder("normal.bam").filter(filter).build()?;
 let multi = MultiBamReader::new(vec![tumor, normal])?; // index 0 = tumor, 1 = normal
 
-multi.par_windows_with(Some(&[region]), Vec::new, |scratch: &mut Vec<(u32, u32)>, task, streams| {
-    let (start, end) = task.emit_range();
-    scratch.clear();
-    scratch.resize(task.emit_len(), (0, 0));
-
-    for bam_idx in 0..2 {
-        streams.for_each_record(bam_idx, |rec| {
-            if let (Some(s), Some(e)) = (rec.alignment_start().transpose()?, rec.alignment_end_fast().transpose()?) {
-                for pos in s.get().max(start)..=e.get().min(end) {
-                    if bam_idx == 0 { scratch[pos - start].0 += 1; } else { scratch[pos - start].1 += 1; }
-                }
-            }
-            Ok(())
-        })?;
-    }
-    Ok(task.window_index)
+multi.par_pileup(&region, PileupConfig::default().with_min_base_quality(20), |col| {
+    let _tumor_depth = col.sample(0).depth();
+    let _normal_depth = col.sample(1).depth();
+    Ok(())
 })?;
 ```
 
 **Choosing the right pileup API** (on `WES_IL_N_1 chr20:1-20M`, `12T`):
-- **`par_pileup` / `par_pileup_map` / `par_pileup_filter_map` / `par_pileup_reduce`** (`~8 lines`, `171.8 ms`): `pysam`-style per-base columns (`base`, `qual`, `indel`, `RecordRef`), Rayon-style return values configured via `builder.pileup_config(...)`; **`2.88×`** faster than 12T Rayon-sharded `rust-htslib` (`495.2 ms`) and **`17.96×`** faster than `rust-htslib set_threads(12)` (`3,085.5 ms`).
+- **`pileup(...)` / `par_pileup*`** (`199.1 ms`, `8.46×` vs 1T): fluent `pysam`-style per-base columns (`base`, `qual`, `indel`, `RecordRef`) with 16-byte packed active segments and lazy base/qual decoding; **`2.49×`** faster than prior 12T Rayon-sharded `rust-htslib` baseline (`495.2 ms`) and **`15.5×`** faster than `rust-htslib set_threads(12)` (`3,085.5 ms`).
 - **`par_depth` / `par_depth_windows`** (`1 line`): `samtools depth` coverage without per-column active-read buffering.
-- **`par_windows_with`** (`106.3 ms`): zero-copy custom read-centric loops (`4.66×` faster than 12T `rust-htslib` `pileup()`).
+- **`par_windows_with`** (`90.5 ms`, `9.63×` vs stock 1T `871.4 ms`): zero-copy custom read-centric loops (`5.47×` faster than prior 12T `rust-htslib` `pileup()` baseline).
+- **`MultiBamReader::par_pileup`** (`316.5 ms`, `8.09×` vs 1T `2,561.1 ms`): lockstep multi-sample `mpileup` over joint byte-balanced windows.
 
 ## Fair Release Benchmarks (12T AMD Ryzen 7 5800X, CRC32 ON, Exact Parity Verified)
 
@@ -128,23 +114,32 @@ Both stock `noodles` and `noodles-bam-par` execute the **identical** counting lo
 | `NA12878.chrom20` (298 MiB, 3.24M reads) — Whole-BAM scan (scalar) | `1,214.7 ms` (12T) | **`195.3 ms`** | **`6.22×`** · `--unindexed`: `193.6 ms` |
 | `NA12878.chrom20` — `--tlen 90-150` header pushdown (4,710 kept) | — | **`104.1 ms`** (`min 100.5 ms`) | **`2.86–2.97 GB/s`** comp |
 | `NA12878.mapped` (16.2 GB WGS, 172.7M reads, `--unindexed`) | — | **`9,164.3 ms` med** (`min 9,101.6 ms`) | `open: 1.1 ms` · **`9.2 MB` RSS** |
-| `WES_IL_N_1` (`chr20:1-20M`, depth=100.5M, reusable scratch) | `862.1 ms` (1T `query.read_record`) | **`106.3 ms`** (`min 100.6 ms`) | **`8.11×`–`8.57×`** · exact 0-mismatch |
-| `WES_IL_N_1` (`chr20:1-20M`, `par_pileup_windows` base+qual+indel) | `1,360.6 ms` (1T) / `495.2 ms` (12T `rust-htslib` sharded) / `3,085.5 ms` (`htslib` `set_threads(12)`) | **`171.8 ms`** (12T, 69 wins) | **`7.92×`** vs 1T · **`2.88×`** vs 12T `htslib` · **`17.96×`** vs `set_threads(12)` · exact `htslib` parity (`5.41M` cols) |
+| `WES_IL_N_1` (`chr20:1-20M`, depth=100.5M, `par_windows_with`) | `871.4 ms` (1T `query.read_record`) | **`90.5 ms`** (12T, 69 wins) | **`9.63×`** · exact 0-mismatch |
+| `WES_IL_N_1` (`chr20:1-20M`, `par_pileup` base+qual+indel) | `1,684.3 ms` (1T) / `495.2 ms` (prior 12T `rust-htslib` sharded) / `3,085.5 ms` (prior `htslib` `set_threads(12)`) | **`199.1 ms`** (12T, 69 wins) | **`8.46×`** vs 1T · **`1798.0 MB` RSS** · exact `par_depth` + 1T/12T parity (`5.41M` cols) |
 | `WES_IL_N_1` (10,000 BEDs, depth=11.66M) | `780.6 ms` (12T naive Rayon) | **`277.7 ms`** (7,886 coalesced tasks) | **`2.81×`** · exact parity |
-| Paired Tumor/Normal (`WES_IL_T_1` + `WES_IL_N_1`, 26.6 GB, `chr20:1-20M`) | `1,759.0 ms` (1T) / `1,086.4 ms` (2T) | **`265.7 ms`** (`MultiBamReader`, 61 wins) | **`6.62×`** vs 1T · **`4.09×`** vs 2T |
+| Paired Tumor/Normal (`WES_IL_T_1` + `WES_IL_N_1`, 26.6 GB, `chr20:1-20M`) | `1,824.3 ms` (1T) / `1,183.9 ms` (2T) | **`207.4 ms`** (`MultiBamReader`, 61 wins) | **`8.80×`** vs 1T · **`5.71×`** vs 2T · exact match |
+| Paired Tumor/Normal `mpileup` (`MultiBamReader::par_pileup`, `chr20:1-20M`) | `2,561.1 ms` (1T) | **`316.5 ms`** (12T, 61 joint wins) | **`8.09×`** · `9.17M` cols · exact `par_depth` + 1T/12T parity |
 | `WES_IL_N_1` (`--unmapped`, 0.7 MiB tail, 14,244 reads) | `23.9 ms` (1T `query_unmapped`) | **`19.6 ms`** (`scan=5.8 ms`) | **`1.22×`** · exact parity |
 | VCF variant REF/ALT count (`chrom20`, 1k / 10k / 50k sites) | `114.2` / `1,080.3` / `5,277.9 ms` (12T) | **`10.2` / `107.7` / `109.2 ms`** | **`11.2×` / `10.0×` / `48.4×`** vs 12T |
-| VCF variant REF/ALT count (`WES_IL_N_1`, 1k / 10k / 50k sites) | `115.3` / `830.5` / `3,614.0 ms` (12T) | **`10.9` / `253.8` / `3,019.7 ms`** | **`10.6×` / `3.27×` / `1.20×`** vs 12T |
+| VCF variant REF/ALT count (`WES_IL_N_1`, 50,000 sites) | `3,198.7 ms` (12T naive Rayon) | **`3,045.5 ms`** (`par_fetch_regions`, 12T) | **`1.05×`** · **`148.7 MB` RSS** · exact parity |
 
-## Verify & Run Examples
+## Verify, Examples, & Benchmarks
 
 ```bash
 cargo clippy -p noodles-bam-par --all-targets -- -D warnings
 cargo test -p noodles-bam-par --all-features
 cargo doc -p noodles-bam-par --no-deps
-cargo run --release -p noodles-bam-par --example bam_par_count -- <sample.bam> --threads 12
-cargo run --release -p noodles-bam-par --example bam_par_pileup -- <sample.bam> --threads 12 --verify-region chr20:1-20000000 --verify-columns chr20:1-20000000
-cargo run --release -p noodles-bam-par --example bam_par_vcf_count -- <sample.bam> --threads 12 --count 10000
+
+# Crisp SDK examples
+cargo run --release -p noodles-bam-par --example bam_par_count -- <sample.bam>
+cargo run --release -p noodles-bam-par --example bam_par_depth -- <sample.bam> chr20:1-20000000
+cargo run --release -p noodles-bam-par --example bam_par_pileup -- <sample.bam> chr20:1-20000000
+
+# Full parity & A/B release benchmarks
+cargo bench -p noodles-bam-par --bench bam_par_count -- <sample.bam> --threads 12
+cargo bench -p noodles-bam-par --bench bam_par_pileup -- <sample.bam> --threads 12 --verify-region chr20:1-20000000 --verify-columns chr20:1-20000000
+cargo bench -p noodles-bam-par --bench bam_par_pileup -- <tumor.bam> --normal <normal.bam> --threads 12 --verify-region chr20:1-20000000 --verify-mpileup chr20:1-20000000
+cargo bench -p noodles-bam-par --bench bam_par_vcf_count -- <sample.bam> --threads 12 --count 50000
 ```
 
 ## Under the Hood: How It Makes BAM Loading Faster

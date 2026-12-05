@@ -64,9 +64,10 @@
 //!
 //! ## 3. Parallel `pysam`-style column pileup & per-base depth
 //!
-//! [`ParallelReader::par_pileup`] yields `pysam`-style per-base columns (`pos`, `depth`, base/qual,
-//! indels) across parallel byte-weighted windows, while [`ParallelReader::par_depth`] computes
-//! `samtools depth`-style coverage (`M`/`=`/`X`, skipping `D`/`N`):
+//! [`ParallelReader::pileup`] builds a fluent [`PileupQuery`] yielding `pysam`-style per-base
+//! columns (`pos`, `depth`, lazy base/qual, indels) across parallel byte-weighted windows, while
+//! [`ParallelReader::par_depth`] computes `samtools depth`-style coverage (`M`/`=`/`X`, skipping
+//! `D`/`N`):
 //!
 //! ```no_run
 //! use noodles_bam_par::{ParallelReader, RecordFilter};
@@ -75,26 +76,28 @@
 //! let region: Region = "chr20:1-1000000".parse()?;
 //! let reader = ParallelReader::builder("sample.bam").filter(RecordFilter::mapped_primary()).build()?;
 //!
-//! reader.par_pileup(&region, |col| {
-//!     for seg in col.segments() {
-//!         if let Some(_base) = seg.base() {
-//!             let _qual = seg.qual();
-//!         }
-//!     }
-//!     Ok(())
-//! })?;
+//! let mut non_ref_sites = reader
+//!     .pileup(&region)
+//!     .min_base_quality(20)
+//!     .skip_empty(true)
+//!     .map(|col| {
+//!         let high_q = col.segments().filter(|s| s.base().is_some()).count();
+//!         Ok((col.pos(), high_q))
+//!     })?;
 //!
 //! let depths = reader.par_depth(&region)?;
-//! # let _ = depths;
+//! # let _ = (&mut non_ref_sites, depths);
 //! # Ok::<_, Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! ## 4. Synchronized Tumor / Normal streaming
+//! ## 4. Synchronized Tumor / Normal streaming & `mpileup`
 //!
-//! [`MultiBamReader`] balances windows by joint compressed bytes (`tumor + normal`) and exposes `task.emit_range()` / `task.emit_len()`:
+//! [`MultiBamReader`] balances windows by joint compressed bytes (`tumor + normal`), provides
+//! lockstep column pileup via [`MultiBamReader::par_pileup`] ([`MultiPileupColumn`]), and exposes
+//! `task.emit_range()` / `task.emit_len()` on custom windowed passes:
 //!
 //! ```no_run
-//! use noodles_bam_par::{MultiBamReader, ParallelReader, RecordFilter, RecordRefExt};
+//! use noodles_bam_par::{MultiBamReader, ParallelReader, PileupConfig, RecordFilter};
 //! use noodles_core::Region;
 //!
 //! let region: Region = "chr20:1-1000000".parse()?;
@@ -103,34 +106,12 @@
 //! let normal = ParallelReader::builder("normal.bam").filter(filter).build()?;
 //! let multi = MultiBamReader::new(vec![tumor, normal])?; // index 0 = tumor, 1 = normal
 //!
-//! let depths = multi.par_windows_with(
-//!     Some(std::slice::from_ref(&region)),
-//!     Vec::new,
-//!     |scratch: &mut Vec<(u32, u32)>, task, streams| {
-//!         let (start, end) = task.emit_range();
-//!         scratch.clear();
-//!         scratch.resize(task.emit_len(), (0, 0));
-//!
-//!         for bam_idx in 0..2 {
-//!             streams.for_each_record(bam_idx, |rec| {
-//!                 if let (Some(s), Some(e)) = (
-//!                     rec.alignment_start().transpose()?,
-//!                     rec.alignment_end_fast().transpose()?,
-//!                 ) {
-//!                     for pos in s.get().max(start)..=e.get().min(end) {
-//!                         if bam_idx == 0 { scratch[pos - start].0 += 1; } else { scratch[pos - start].1 += 1; }
-//!                     }
-//!                 }
-//!                 Ok(())
-//!             })?;
-//!         }
-//!         Ok((
-//!             scratch.iter().map(|&(t, _)| u64::from(t)).sum::<u64>(),
-//!             scratch.iter().map(|&(_, n)| u64::from(n)).sum::<u64>(),
-//!         ))
-//!     },
-//! )?;
-//! # let _ = depths;
+//! multi.par_pileup(&region, PileupConfig::default().with_min_base_quality(20), |col| {
+//!     let _pos = col.pos();
+//!     let _tumor_depth = col.sample(0).depth();
+//!     let _normal_depth = col.sample(1).depth();
+//!     Ok(())
+//! })?;
 //! # Ok::<_, Box<dyn std::error::Error>>(())
 //! ```
 //!
@@ -188,7 +169,7 @@ pub use self::{
     block_stream::{BlockStream, IoMode},
     ext::RecordRefExt,
     filter::RecordFilter,
-    multi::{MultiBamReader, MultiWindowStreams, MultiWindowTask, PerBamWindow},
+    multi::{MultiBamReader, MultiPileupColumn, MultiWindowStreams, MultiWindowTask, PerBamWindow},
     pileup::{Indel, PileupColumn, PileupConfig, PileupSegment, PileupSegments},
     planner::{
         ByteChunk, PlanConfig, RegionTask, TargetRegion, WindowTask, merge_bgzf_chunks,
@@ -197,8 +178,8 @@ pub use self::{
     progress::{CancelToken, Progress, ProgressSnapshot},
     raw_record::RawRecord,
     reader::{
-        ChunkStream, ParallelReader, ParallelReaderBuilder, RegionRecordStream, WindowRecordStream,
-        discover_associated_index,
+        ChunkStream, ParallelReader, ParallelReaderBuilder, PileupQuery, RegionRecordStream,
+        WindowRecordStream, discover_associated_index,
     },
     sync::plan_unindexed_file,
 };
