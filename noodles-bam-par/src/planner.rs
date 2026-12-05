@@ -562,6 +562,16 @@ pub fn plan_windows(
     regions: Option<&[Region]>,
     cfg: PlanConfig,
 ) -> io::Result<Vec<WindowTask>> {
+    plan_windows_all(header, index, regions, cfg, false)
+}
+
+pub(crate) fn plan_windows_all(
+    header: &sam::Header,
+    index: &BamIndex,
+    regions: Option<&[Region]>,
+    cfg: PlanConfig,
+    include_empty: bool,
+) -> io::Result<Vec<WindowTask>> {
     let mut resolved: Vec<(usize, Position, Position, usize)> = match regions {
         Some(regs) => {
             let mut v = Vec::with_capacity(regs.len());
@@ -633,7 +643,7 @@ pub fn plan_windows(
 
             let raw_chunks = index.query(ref_id, fetch_interval)?;
             let bgzf_chunks = merge_bgzf_chunks(raw_chunks, 0);
-            if bgzf_chunks.is_empty() {
+            if !include_empty && bgzf_chunks.is_empty() {
                 continue;
             }
             let est_bytes = sum_chunk_comp_bytes(&bgzf_chunks);

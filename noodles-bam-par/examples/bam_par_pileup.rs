@@ -10,7 +10,7 @@ use std::{
 };
 
 use noodles_bam_par::{
-    IoMode, MultiBamReader, ParallelReader, PlanConfig, RecordFilter, bam,
+    Indel, IoMode, MultiBamReader, ParallelReader, PileupConfig, PlanConfig, RecordFilter, bam,
     discover_associated_index,
 };
 use noodles_bgzf as bgzf;
@@ -276,13 +276,14 @@ struct BedTaskScratch {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args().skip(1);
     let bam_path = args.next().expect(
-        "usage: bam_par_pileup <bam_path> [--threads N] [--iters N] [--bed-count K] [--verify-region chr:start-end] [--normal <normal_bam>] [--mmap]",
+        "usage: bam_par_pileup <bam_path> [--threads N] [--iters N] [--bed-count K] [--verify-region chr:start-end] [--verify-columns chr:start-end] [--normal <normal_bam>] [--mmap]",
     );
 
     let mut threads: Option<usize> = None;
     let mut iters: usize = 3;
     let mut bed_count = 10_000usize;
     let mut verify_region: Option<String> = None;
+    let mut verify_columns: Option<String> = None;
     let mut normal_path: Option<String> = None;
     let mut io_mode = IoMode::Pread;
 
@@ -303,6 +304,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--verify-region" => {
                 verify_region = Some(args.next().expect("missing --verify-region value"));
+            }
+            "--verify-columns" => {
+                verify_columns = Some(args.next().expect("missing --verify-columns value"));
             }
             "--normal" => {
                 normal_path = Some(args.next().expect("missing --normal value"));
@@ -653,6 +657,150 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "[parallel {n_threads}T mode={io_mode:?} par_windows_with ({last_wins} wins) iters={iters}] median={p_med:.1} ms ({:.2}x) | EXACT 0-mismatch column parity!",
             s_med / p_med
         );
+    }
+
+    // -------------------------------------------------------------------------
+    // Mode B2: Tier 2 `par_pileup_windows` 1T vs NT column parity & speedup
+    // -------------------------------------------------------------------------
+    if let Some(ref reg_str) = verify_columns {
+        #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+        struct ColTotals {
+            columns: u64,
+            total_segments: u64,
+            aligned_bases: u64,
+            bases: [u64; 5], // A, C, G, T, other
+            dels: u64,
+            refskips: u64,
+            ins_events: u64,
+            del_events: u64,
+        }
+
+        let region: Region = reg_str.parse()?;
+        let index = Arc::new(discover_associated_index(&bam_path)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("no associated .bai/.csi index found for {bam_path}"),
+            )
+        })?);
+        let cfg = PileupConfig::default().with_max_depth(usize::MAX);
+
+        let run_col_pileup = |t: usize| -> io::Result<(f64, usize, ColTotals)> {
+            let t0 = Instant::now();
+            let reader = ParallelReader::builder(&bam_path)
+                .index(index.clone())
+                .threads(t)
+                .io_mode(io_mode)
+                .filter(pileup_filter)
+                .plan_config(PlanConfig::default().with_target_chunk_bytes(1024 * 1024))
+                .build()?;
+            let part_totals = reader.par_pileup_windows(
+                Some(std::slice::from_ref(&region)),
+                cfg,
+                ColTotals::default,
+                |acc, _task, col| {
+                    acc.columns += 1;
+                    acc.total_segments += col.depth() as u64;
+                    for seg in col.segments() {
+                        if seg.is_del() {
+                            acc.dels += 1;
+                        } else if seg.is_refskip() {
+                            acc.refskips += 1;
+                        } else {
+                            acc.aligned_bases += 1;
+                            if let Some(b) = seg.base() {
+                                let idx = match b {
+                                    b'A' => 0,
+                                    b'C' => 1,
+                                    b'G' => 2,
+                                    b'T' => 3,
+                                    _ => 4,
+                                };
+                                acc.bases[idx] += 1;
+                            }
+                        }
+                        match seg.indel() {
+                            Indel::Insertion(_) => acc.ins_events += 1,
+                            Indel::Deletion(_) => acc.del_events += 1,
+                            Indel::None => {}
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+            let wins = part_totals.len();
+            let mut tot = ColTotals::default();
+            for p in part_totals {
+                tot.columns += p.columns;
+                tot.total_segments += p.total_segments;
+                tot.aligned_bases += p.aligned_bases;
+                for i in 0..5 {
+                    tot.bases[i] += p.bases[i];
+                }
+                tot.dels += p.dels;
+                tot.refskips += p.refskips;
+                tot.ins_events += p.ins_events;
+                tot.del_events += p.del_events;
+            }
+            Ok((t0.elapsed().as_secs_f64() * 1000.0, wins, tot))
+        };
+
+        // Cross-check aligned_bases against `par_depth`.
+        let depth_reader = ParallelReader::builder(&bam_path)
+            .index(index.clone())
+            .threads(n_threads)
+            .io_mode(io_mode)
+            .filter(pileup_filter)
+            .build()?;
+        let expected_aligned_bases: u64 = depth_reader
+            .par_depth(&region)?
+            .into_iter()
+            .map(u64::from)
+            .sum();
+
+        if warmup {
+            let _ = run_col_pileup(1)?;
+            let _ = run_col_pileup(n_threads)?;
+        }
+
+        let mut t1_times = Vec::with_capacity(iters);
+        let mut tn_times = Vec::with_capacity(iters);
+        let mut last_wins = 0usize;
+        let mut ref_totals = ColTotals::default();
+        for iter in 0..iters {
+            let (ms1, _w1, tot1) = run_col_pileup(1)?;
+            let (msn, wn, totn) = run_col_pileup(n_threads)?;
+            assert_eq!(tot1, totn, "par_pileup 1T vs {n_threads}T mismatch!");
+            assert_eq!(
+                totn.aligned_bases, expected_aligned_bases,
+                "par_pileup aligned_bases != par_depth sum!"
+            );
+            if iter == 0 {
+                ref_totals = totn;
+            }
+            t1_times.push(ms1);
+            tn_times.push(msn);
+            last_wins = wn;
+        }
+
+        let t1_med = median(t1_times);
+        let tn_med = median(tn_times);
+        let rss_str = peak_rss_mb()
+            .map(|m| format!("{m:.1} MB"))
+            .unwrap_or_else(|| "n/a".to_string());
+        println!(
+            "[par_pileup {reg_str} | {last_wins} wins mode={io_mode:?} iters={iters} warmup={warmup}] 1T={t1_med:.1} ms vs {n_threads}T={tn_med:.1} ms ({:.2}x) | peak_rss={rss_str} | cols={} aligned={} dels={} refskips={} ins_ev={} del_ev={} | EXACT par_depth + 1T/{n_threads}T parity!",
+            t1_med / tn_med,
+            ref_totals.columns,
+            ref_totals.aligned_bases,
+            ref_totals.dels,
+            ref_totals.refskips,
+            ref_totals.ins_events,
+            ref_totals.del_events
+        );
+    }
+
+    if bed_count == 0 {
+        return Ok(());
     }
 
     // -------------------------------------------------------------------------

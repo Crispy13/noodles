@@ -62,9 +62,11 @@
 //! # Ok::<_, Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! ## 3. Parallel per-base CIGAR depth & byte-weighted windows
+//! ## 3. Parallel `pysam`-style column pileup & per-base depth
 //!
-//! [`ParallelReader::par_depth`] computes `samtools depth`-style (`M`/`=`/`X`, skipping `D`/`N`) coverage over a region in one call; `par_depth_windows` / `par_windows_with` stream across byte-balanced windows using `task.emit_range()`:
+//! [`ParallelReader::par_pileup`] yields `pysam`-style per-base columns (`pos`, `depth`, base/qual,
+//! indels) across parallel byte-weighted windows, while [`ParallelReader::par_depth`] computes
+//! `samtools depth`-style coverage (`M`/`=`/`X`, skipping `D`/`N`):
 //!
 //! ```no_run
 //! use noodles_bam_par::{ParallelReader, RecordFilter};
@@ -72,6 +74,15 @@
 //!
 //! let region: Region = "chr20:1-1000000".parse()?;
 //! let reader = ParallelReader::builder("sample.bam").filter(RecordFilter::mapped_primary()).build()?;
+//!
+//! reader.par_pileup(&region, |col| {
+//!     for seg in col.segments() {
+//!         if let Some(_base) = seg.base() {
+//!             let _qual = seg.qual();
+//!         }
+//!     }
+//!     Ok(())
+//! })?;
 //!
 //! let depths = reader.par_depth(&region)?;
 //! # let _ = depths;
@@ -160,6 +171,7 @@ pub mod ext;
 pub mod filter;
 pub mod multi;
 pub mod ordered;
+pub mod pileup;
 pub mod planner;
 pub mod progress;
 pub mod raw_record;
@@ -177,6 +189,7 @@ pub use self::{
     ext::RecordRefExt,
     filter::RecordFilter,
     multi::{MultiBamReader, MultiWindowStreams, MultiWindowTask, PerBamWindow},
+    pileup::{Indel, PileupColumn, PileupConfig, PileupSegment, PileupSegments},
     planner::{
         ByteChunk, PlanConfig, RegionTask, TargetRegion, WindowTask, merge_bgzf_chunks,
         plan_regions, plan_whole_file, plan_windows,

@@ -69,9 +69,14 @@ impl RawRecord {
     /// Reuses an existing buffer to store a copy of validated raw BAM record bytes.
     pub fn copy_from_slice(&mut self, bytes: &[u8]) -> io::Result<()> {
         validate_bam_record_bounds(bytes)?;
+        self.copy_from_validated_slice(bytes);
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn copy_from_validated_slice(&mut self, bytes: &[u8]) {
         self.0.clear();
         self.0.extend_from_slice(bytes);
-        Ok(())
     }
 
     /// Returns the raw BAM binary payload (`refID..aux`).

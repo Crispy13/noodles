@@ -7,7 +7,7 @@
 - **Whole-BAM, `.bai`/`.csi` & unindexed**: Auto-discovers `.bam.bai` / `.bai` / `.bam.csi` / `.csi`, or uses O(1) BGZF + 4-record sync (`allow_unindexed(true)`) for unindexed/unsorted BAMs.
 - **L2-resident I/O & full validation**: Chunk-aware `pread` (or opt-in Unix `mmap`) keeping RSS at `~7–9 MB`, with hardware `libdeflate` CRC32 (`verify_crc: true`) and upstream BAM record bounds checks enabled by default.
 - **Zero-copy BAM extensions**: `RecordRefExt` adds allocation-free `alignment_end_fast()` (no `Box<dyn Cigar>`), zero-copy `aux_*` lookups, 32B header `RecordFilter` pushdown, and 1-copy `RawRecord`.
-- **BED coalescing, pileup windows & telemetry**: Deduplicates overlapping BGZF sweeps (`par_fetch_regions`), balances exon/intron depth (`par_windows_with`, `MultiBamReader`), and supports bounded ordered streaming, `CancelToken`, and `Progress`.
+- **BED coalescing, column pileup & telemetry**: Deduplicates overlapping BGZF sweeps (`par_fetch_regions`), runs `pysam`-style per-base column pileups (`par_pileup`, `par_pileup_windows`), computes CIGAR depth (`par_depth`), balances exon/intron windows (`par_windows_with`, `MultiBamReader`), and supports bounded ordered streaming, `CancelToken`, and `Progress`.
 
 ## Usage
 
@@ -69,9 +69,9 @@ let hits = filtered.par_fetch_regions(&regions, |_task, stream| {
 })?;
 ```
 
-### 3. Parallel Per-Base Depth & Paired Tumor/Normal `MultiBamReader`
+### 3. Parallel `pysam`-Style Column Pileup, Depth, & Paired Tumor/Normal
 
-`par_depth` matches `samtools depth` / `noodles_util::Depth` (`M`/`=`/`X`, skipping `D`/`N`) in one call; for custom paired Tumor/Normal pileups, `task.emit_range()` and `task.emit_len()` unpack window bounds cleanly:
+`par_pileup` yields per-base columns (`pos`, `depth`, base/qual, indels) across parallel byte-weighted windows, `par_depth` matches `samtools depth` (`M`/`=`/`X`, skipping `D`/`N`) in one call, and `MultiBamReader` pairs cohorts using `task.emit_range()` / `task.emit_len()`:
 
 ```rust
 use noodles_bam_par::{MultiBamReader, ParallelReader, RecordFilter, RecordRefExt};
@@ -81,6 +81,14 @@ let region: Region = "chr20:1-20000000".parse()?;
 let filter = RecordFilter::mapped_primary();
 
 let single = ParallelReader::builder("sample.bam").filter(filter).build()?;
+single.par_pileup(&region, |col| {
+    for seg in col.segments() {
+        if let Some(_base) = seg.base() {
+            let _qual = seg.qual();
+        }
+    }
+    Ok(())
+})?;
 let depths = single.par_depth(&region)?; // 1-line region depth
 
 let tumor = ParallelReader::builder("tumor.bam").filter(filter).build()?;
@@ -116,6 +124,7 @@ Both stock `noodles` and `noodles-bam-par` execute the **identical** counting lo
 | `NA12878.chrom20` — `--tlen 90-150` header pushdown (4,710 kept) | — | **`104.1 ms`** (`min 100.5 ms`) | **`2.86–2.97 GB/s`** comp |
 | `NA12878.mapped` (16.2 GB WGS, 172.7M reads, `--unindexed`) | — | **`9,164.3 ms` med** (`min 9,101.6 ms`) | `open: 1.1 ms` · **`9.2 MB` RSS** |
 | `WES_IL_N_1` (`chr20:1-20M`, depth=100.5M, reusable scratch) | `862.1 ms` (1T `query.read_record`) | **`106.3 ms`** (`min 100.6 ms`) | **`8.11×`–`8.57×`** · exact 0-mismatch |
+| `WES_IL_N_1` (`chr20:1-20M`, `par_pileup_windows` base+qual+indel) | `1,413.8 ms` (1T `par_pileup_windows`) | **`190.2 ms`** (12T, 69 wins) | **`7.43×`** · 5.41M cols · exact parity |
 | `WES_IL_N_1` (10,000 BEDs, depth=11.66M) | `780.6 ms` (12T naive Rayon) | **`277.7 ms`** (7,886 coalesced tasks) | **`2.81×`** · exact parity |
 | Paired Tumor/Normal (`WES_IL_T_1` + `WES_IL_N_1`, 26.6 GB, `chr20:1-20M`) | `1,759.0 ms` (1T) / `1,086.4 ms` (2T) | **`265.7 ms`** (`MultiBamReader`, 61 wins) | **`6.62×`** vs 1T · **`4.09×`** vs 2T |
 | `WES_IL_N_1` (`--unmapped`, 0.7 MiB tail, 14,244 reads) | `23.9 ms` (1T `query_unmapped`) | **`19.6 ms`** (`scan=5.8 ms`) | **`1.22×`** · exact parity |
@@ -129,7 +138,7 @@ cargo clippy -p noodles-bam-par --all-targets -- -D warnings
 cargo test -p noodles-bam-par --all-features
 cargo doc -p noodles-bam-par --no-deps
 cargo run --release -p noodles-bam-par --example bam_par_count -- <sample.bam> --threads 12
-cargo run --release -p noodles-bam-par --example bam_par_pileup -- <sample.bam> --threads 12 --verify-region chr20:1-20000000
+cargo run --release -p noodles-bam-par --example bam_par_pileup -- <sample.bam> --threads 12 --verify-region chr20:1-20000000 --verify-columns chr20:1-20000000
 cargo run --release -p noodles-bam-par --example bam_par_vcf_count -- <sample.bam> --threads 12 --count 10000
 ```
 

@@ -1,0 +1,745 @@
+//! Streaming per-base column pileup (`pysam`/`htslib`-style) parallelized across byte-weighted windows.
+
+use std::{io, iter::FusedIterator, ops::Range};
+
+use noodles_bam::RecordRef;
+use noodles_core::Position;
+
+use crate::{RawRecord, ext::RecordRefExt, planner::WindowTask, reader::WindowRecordStream};
+
+const BAM_BASE_LUT: [u8; 16] = *b"=ACMGRSVTWYHKDBN";
+
+const SEG_FLAG_DEL: u8 = 1 << 0;
+const SEG_FLAG_REFSKIP: u8 = 1 << 1;
+const SEG_FLAG_HEAD: u8 = 1 << 2;
+const SEG_FLAG_TAIL: u8 = 1 << 3;
+const SEG_FLAG_HAS_QUERY_POS: u8 = 1 << 4;
+const SEG_FLAG_HAS_BASE: u8 = 1 << 5;
+const SEG_FLAG_HAS_QUAL: u8 = 1 << 6;
+
+#[inline(always)]
+fn decode_bam_base(raw_seq: &[u8], idx: usize) -> u8 {
+    let byte = raw_seq[idx >> 1];
+    let nib = if (idx & 1) == 0 {
+        byte >> 4
+    } else {
+        byte & 0x0F
+    };
+    BAM_BASE_LUT[usize::from(nib)]
+}
+
+/// Configuration for [`ParallelReader::par_pileup_with`](crate::ParallelReader::par_pileup_with)
+/// and [`ParallelReader::par_pileup_windows`](crate::ParallelReader::par_pileup_windows).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PileupConfig {
+    /// Maximum active overlapping reads kept at any column (default: `8_000`, matching `samtools`/`pysam`).
+    pub max_depth: usize,
+    /// Minimum Phred base quality required for aligned bases (`M`/`=`/`X`); deletions and ref-skips
+    /// are unaffected (default: `0`).
+    pub min_base_quality: u8,
+    /// Skip columns with zero depth (default: `true`, matching `pysam.pileup`).
+    pub skip_empty: bool,
+}
+
+impl Default for PileupConfig {
+    fn default() -> Self {
+        Self {
+            max_depth: 8_000,
+            min_base_quality: 0,
+            skip_empty: true,
+        }
+    }
+}
+
+impl PileupConfig {
+    /// Returns a copy with `max_depth` set.
+    #[inline]
+    pub const fn with_max_depth(mut self, max_depth: usize) -> Self {
+        self.max_depth = max_depth;
+        self
+    }
+
+    /// Returns a copy with `min_base_quality` set.
+    #[inline]
+    pub const fn with_min_base_quality(mut self, min_base_quality: u8) -> Self {
+        self.min_base_quality = min_base_quality;
+        self
+    }
+
+    /// Returns a copy with `skip_empty` set.
+    #[inline]
+    pub const fn with_skip_empty(mut self, skip_empty: bool) -> Self {
+        self.skip_empty = skip_empty;
+        self
+    }
+}
+
+/// Indel event immediately following a [`PileupSegment`]'s current column.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Indel {
+    /// No indel immediately follows this column.
+    None,
+    /// Insertion of `usize` query bases immediately following this column.
+    Insertion(usize),
+    /// Deletion of `usize` reference bases starting at `pos + 1`.
+    Deletion(usize),
+}
+
+/// Read-only view of all reads covering one reference position.
+pub struct PileupColumn<'a> {
+    reference_sequence_id: usize,
+    position: Position,
+    active: &'a [ActiveRead],
+    entries: &'a [SegmentEntry],
+}
+
+impl<'a> PileupColumn<'a> {
+    /// Returns the reference sequence ID (`tid`) in the BAM header.
+    #[inline]
+    pub fn reference_sequence_id(&self) -> usize {
+        self.reference_sequence_id
+    }
+
+    /// Returns the 1-based genomic [`Position`] of this column.
+    #[inline]
+    pub fn position(&self) -> Position {
+        self.position
+    }
+
+    /// Returns the 1-based genomic coordinate of this column (`position().get()`).
+    #[inline]
+    pub fn pos(&self) -> usize {
+        self.position.get()
+    }
+
+    /// Returns total active segments at this position (including deletions/ref-skips, matching `pysam`).
+    #[inline]
+    pub fn depth(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns the number of aligned base segments (`!is_del && !is_refskip`, matching `par_depth`).
+    #[inline]
+    pub fn aligned_depth(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| (e.flags & (SEG_FLAG_DEL | SEG_FLAG_REFSKIP)) == 0)
+            .count()
+    }
+
+    /// Returns `true` if no segments cover this column.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Iterates over all [`PileupSegment`] entries at this position in genomic/file order.
+    #[inline]
+    pub fn segments(&self) -> PileupSegments<'a> {
+        PileupSegments {
+            active: self.active,
+            entries: self.entries.iter(),
+        }
+    }
+
+    /// Returns the `index`-th [`PileupSegment`], if in bounds.
+    #[inline]
+    pub fn get(&self, index: usize) -> Option<PileupSegment<'a>> {
+        self.entries.get(index).map(|entry| PileupSegment {
+            active: self.active,
+            entry,
+        })
+    }
+}
+
+/// Exact-size iterator over [`PileupSegment`]s in a [`PileupColumn`].
+pub struct PileupSegments<'a> {
+    active: &'a [ActiveRead],
+    entries: std::slice::Iter<'a, SegmentEntry>,
+}
+
+impl<'a> Iterator for PileupSegments<'a> {
+    type Item = PileupSegment<'a>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.entries.next().map(|entry| PileupSegment {
+            active: self.active,
+            entry,
+        })
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.entries.size_hint()
+    }
+}
+
+impl ExactSizeIterator for PileupSegments<'_> {}
+
+impl DoubleEndedIterator for PileupSegments<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.entries.next_back().map(|entry| PileupSegment {
+            active: self.active,
+            entry,
+        })
+    }
+}
+
+impl FusedIterator for PileupSegments<'_> {}
+
+/// Single read overlapping a [`PileupColumn`].
+#[derive(Clone, Copy)]
+pub struct PileupSegment<'a> {
+    active: &'a [ActiveRead],
+    entry: &'a SegmentEntry,
+}
+
+impl<'a> PileupSegment<'a> {
+    /// Returns the raw zero-copy [`RecordRef`] view for this read.
+    #[inline]
+    pub fn record(&self) -> RecordRef<'a> {
+        self.raw_record().as_record_ref()
+    }
+
+    /// Returns the underlying reusable [`RawRecord`] storage for this read.
+    #[inline]
+    pub fn raw_record(&self) -> &'a RawRecord {
+        &self.active[self.entry.active_idx].raw
+    }
+
+    /// Returns the 0-based read coordinate at this column (`None` for deletions and ref-skips).
+    #[inline]
+    pub fn query_pos(&self) -> Option<usize> {
+        if (self.entry.flags & SEG_FLAG_HAS_QUERY_POS) != 0 {
+            Some(self.entry.query_pos as usize)
+        } else {
+            None
+        }
+    }
+
+    /// Returns the uppercase ASCII base (`A`/`C`/`G`/`T`/`N`/`=`/...) at this position, or `None`
+    /// if this segment is a deletion, ref-skip, or has empty (`*`) sequence.
+    #[inline]
+    pub fn base(&self) -> Option<u8> {
+        if (self.entry.flags & SEG_FLAG_HAS_BASE) != 0 {
+            Some(self.entry.base)
+        } else {
+            None
+        }
+    }
+
+    /// Returns the Phred base quality (`0..=93`) at this position, or `None` if deletion, ref-skip,
+    /// missing quality (`0xFF`), or empty (`*`) sequence.
+    #[inline]
+    pub fn qual(&self) -> Option<u8> {
+        if (self.entry.flags & SEG_FLAG_HAS_QUAL) != 0 {
+            Some(self.entry.qual)
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` if the read has a deletion (`D`) at this column.
+    #[inline]
+    pub fn is_del(&self) -> bool {
+        (self.entry.flags & SEG_FLAG_DEL) != 0
+    }
+
+    /// Returns `true` if the read has a reference skip (`N`) at this column.
+    #[inline]
+    pub fn is_refskip(&self) -> bool {
+        (self.entry.flags & SEG_FLAG_REFSKIP) != 0
+    }
+
+    /// Returns `true` if this column is the first reference base of this read alignment.
+    #[inline]
+    pub fn is_head(&self) -> bool {
+        (self.entry.flags & SEG_FLAG_HEAD) != 0
+    }
+
+    /// Returns `true` if this column is the last reference base of this read alignment.
+    #[inline]
+    pub fn is_tail(&self) -> bool {
+        (self.entry.flags & SEG_FLAG_TAIL) != 0
+    }
+
+    /// Returns any insertion or deletion immediately following this column (matches `htslib`/`pysam`).
+    #[inline]
+    pub fn indel(&self) -> Indel {
+        self.entry.indel
+    }
+
+    /// Returns the 0-based read coordinate slice for inserted bases when [`Self::indel`] is
+    /// [`Indel::Insertion`].
+    #[inline]
+    pub fn insertion_query_range(&self) -> Option<Range<usize>> {
+        match self.entry.indel {
+            Indel::Insertion(len) => {
+                let start = self.entry.ins_qstart as usize;
+                let end = start.saturating_add(len);
+                let l_seq = self.active[self.entry.active_idx].l_seq;
+                if end <= l_seq { Some(start..end) } else { None }
+            }
+            _ => None,
+        }
+    }
+
+    /// Appends decoded uppercase ASCII inserted bases into `out`, returning `true` if an insertion
+    /// with valid sequence bases was written.
+    #[inline]
+    pub fn write_inserted_bases(&self, out: &mut Vec<u8>) -> bool {
+        let Some(range) = self.insertion_query_range() else {
+            return false;
+        };
+        let ar = &self.active[self.entry.active_idx];
+        let raw_bytes = ar.raw.as_bytes();
+        let seq_raw = &raw_bytes[ar.seq_start..ar.qual_start];
+        out.reserve(range.len());
+        for idx in range {
+            out.push(decode_bam_base(seq_raw, idx));
+        }
+        true
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SegmentEntry {
+    active_idx: usize,
+    query_pos: u32,
+    base: u8,
+    qual: u8,
+    flags: u8,
+    indel: Indel,
+    ins_qstart: u32,
+}
+
+struct ActiveRead {
+    raw: RawRecord,
+    align_start: usize,
+    align_end: usize,
+    cigar_start: usize,
+    n_cigar_op: usize,
+    seq_start: usize,
+    qual_start: usize,
+    l_seq: usize,
+    next_op_idx: usize,
+    op_ref_start: usize,
+    op_ref_end: usize,
+    op_query_start: usize,
+    op_code: u8,
+    next_indel: Indel,
+    next_ins_qstart: usize,
+    next_ref_pos: usize,
+    next_query_pos: usize,
+}
+
+impl ActiveRead {
+    fn from_raw(
+        raw: RawRecord,
+        align_start: usize,
+        align_end: usize,
+        target_pos: usize,
+    ) -> io::Result<Option<Self>> {
+        let bytes = raw.as_bytes();
+        let l_read_name = usize::from(bytes[8]);
+        let n_cigar_op = usize::from(u16::from_le_bytes([bytes[12], bytes[13]]));
+        let l_seq = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
+        let cigar_start = 32 + l_read_name;
+        let seq_start = cigar_start + n_cigar_op * 4;
+        let qual_start = seq_start + l_seq.div_ceil(2);
+
+        if n_cigar_op == 0 {
+            return Ok(None);
+        }
+
+        let mut ar = Self {
+            raw,
+            align_start,
+            align_end,
+            cigar_start,
+            n_cigar_op,
+            seq_start,
+            qual_start,
+            l_seq,
+            next_op_idx: 0,
+            op_ref_start: 0,
+            op_ref_end: 0,
+            op_query_start: 0,
+            op_code: 0,
+            next_indel: Indel::None,
+            next_ins_qstart: 0,
+            next_ref_pos: align_start,
+            next_query_pos: 0,
+        };
+
+        if !ar.advance_to_pos(target_pos)? {
+            return Ok(None);
+        }
+        Ok(Some(ar))
+    }
+
+    #[inline(always)]
+    fn cigar_op_at(&self, op_idx: usize) -> (u8, usize) {
+        let off = self.cigar_start + op_idx * 4;
+        let b = self.raw.as_bytes();
+        let word = u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]);
+        ((word & 0x0F) as u8, (word >> 4) as usize)
+    }
+
+    fn advance_to_pos(&mut self, target_pos: usize) -> io::Result<bool> {
+        let mut op_idx = self.next_op_idx;
+        let mut ref_pos = self.next_ref_pos;
+        let mut q_pos = self.next_query_pos;
+
+        while op_idx < self.n_cigar_op {
+            let (code, len) = self.cigar_op_at(op_idx);
+            if code > 8 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid BAM CIGAR op code {code}"),
+                ));
+            }
+            op_idx += 1;
+
+            match code {
+                // Reference- and query-consuming (`M`, `=`, `X`).
+                0 | 7 | 8 => {
+                    if len == 0 {
+                        continue;
+                    }
+                    let op_end = ref_pos.saturating_add(len - 1);
+                    let q_end = q_pos.saturating_add(len);
+                    let r_next = ref_pos.saturating_add(len);
+                    if target_pos <= op_end {
+                        self.op_ref_start = ref_pos;
+                        self.op_ref_end = op_end;
+                        self.op_query_start = q_pos;
+                        self.op_code = code;
+                        self.next_op_idx = op_idx;
+                        self.next_ref_pos = r_next;
+                        self.next_query_pos = q_end;
+                        self.next_indel = self.peek_next_indel(op_idx)?;
+                        self.next_ins_qstart = q_end;
+                        return Ok(true);
+                    }
+                    ref_pos = r_next;
+                    q_pos = q_end;
+                }
+                // Reference-consuming only (`D`, `N`).
+                2 | 3 => {
+                    if len == 0 {
+                        continue;
+                    }
+                    let op_end = ref_pos.saturating_add(len - 1);
+                    let r_next = ref_pos.saturating_add(len);
+                    if target_pos <= op_end {
+                        self.op_ref_start = ref_pos;
+                        self.op_ref_end = op_end;
+                        self.op_query_start = q_pos;
+                        self.op_code = code;
+                        self.next_op_idx = op_idx;
+                        self.next_ref_pos = r_next;
+                        self.next_query_pos = q_pos;
+                        self.next_indel = if code == 2 {
+                            self.peek_next_indel(op_idx)?
+                        } else {
+                            Indel::None
+                        };
+                        self.next_ins_qstart = q_pos;
+                        return Ok(true);
+                    }
+                    ref_pos = r_next;
+                }
+                // Query-consuming only (`I`, `S`).
+                1 | 4 => {
+                    q_pos = q_pos.saturating_add(len);
+                }
+                // Consumes neither (`H`, `P`).
+                _ => {}
+            }
+        }
+
+        self.next_op_idx = op_idx;
+        self.next_ref_pos = ref_pos;
+        self.next_query_pos = q_pos;
+        Ok(false)
+    }
+
+    fn peek_next_indel(&self, mut op_idx: usize) -> io::Result<Indel> {
+        while op_idx < self.n_cigar_op {
+            let (code, len) = self.cigar_op_at(op_idx);
+            if code > 8 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid BAM CIGAR op code {code}"),
+                ));
+            }
+            op_idx += 1;
+            if len == 0 || code == 6 {
+                // Skip zero-length and Padding (`P`) ops.
+                continue;
+            }
+            return Ok(match code {
+                1 => Indel::Insertion(len),
+                2 => Indel::Deletion(len),
+                _ => Indel::None,
+            });
+        }
+        Ok(Indel::None)
+    }
+
+    #[inline(always)]
+    fn segment_at(
+        &mut self,
+        active_idx: usize,
+        pos: usize,
+        min_base_quality: u8,
+    ) -> io::Result<Option<SegmentEntry>> {
+        if pos > self.op_ref_end && !self.advance_to_pos(pos)? {
+            return Ok(None);
+        }
+        debug_assert!(pos >= self.op_ref_start && pos <= self.op_ref_end);
+
+        let mut flags = 0u8;
+        if pos == self.align_start {
+            flags |= SEG_FLAG_HEAD;
+        }
+        if pos == self.align_end {
+            flags |= SEG_FLAG_TAIL;
+        }
+
+        let indel = if pos == self.op_ref_end {
+            self.next_indel
+        } else {
+            Indel::None
+        };
+
+        if self.op_code == 2 || self.op_code == 3 {
+            flags |= if self.op_code == 2 {
+                SEG_FLAG_DEL
+            } else {
+                SEG_FLAG_REFSKIP
+            };
+            return Ok(Some(SegmentEntry {
+                active_idx,
+                query_pos: 0,
+                base: 0,
+                qual: 0,
+                flags,
+                indel,
+                ins_qstart: self.next_ins_qstart as u32,
+            }));
+        }
+
+        let qpos = self.op_query_start + (pos - self.op_ref_start);
+        flags |= SEG_FLAG_HAS_QUERY_POS;
+
+        let raw_bytes = self.raw.as_bytes();
+        let (base, qual) = if qpos < self.l_seq {
+            let seq_raw = &raw_bytes[self.seq_start..self.qual_start];
+            let base = decode_bam_base(seq_raw, qpos);
+            flags |= SEG_FLAG_HAS_BASE;
+
+            let q_raw = raw_bytes[self.qual_start + qpos];
+            if q_raw != 0xFF {
+                flags |= SEG_FLAG_HAS_QUAL;
+                (base, q_raw)
+            } else {
+                (base, 0)
+            }
+        } else {
+            (0, 0)
+        };
+
+        if min_base_quality > 0 {
+            let q = if (flags & SEG_FLAG_HAS_QUAL) != 0 {
+                qual
+            } else {
+                0
+            };
+            if q < min_base_quality {
+                return Ok(None);
+            }
+        }
+
+        Ok(Some(SegmentEntry {
+            active_idx,
+            query_pos: qpos as u32,
+            base,
+            qual,
+            flags,
+            indel,
+            ins_qstart: self.next_ins_qstart as u32,
+        }))
+    }
+}
+
+pub(crate) struct PileupEngine {
+    active: Vec<ActiveRead>,
+    free_pool: Vec<RawRecord>,
+    entries: Vec<SegmentEntry>,
+}
+
+impl PileupEngine {
+    pub(crate) fn new() -> Self {
+        Self {
+            active: Vec::new(),
+            free_pool: Vec::new(),
+            entries: Vec::new(),
+        }
+    }
+
+    pub(crate) fn run_window<F>(
+        &mut self,
+        task: &WindowTask,
+        stream: &mut WindowRecordStream<'_>,
+        config: PileupConfig,
+        mut on_column: F,
+    ) -> io::Result<()>
+    where
+        F: FnMut(PileupColumn<'_>) -> io::Result<()>,
+    {
+        self.clear_active(config.max_depth);
+
+        let (start, end) = task.emit_range();
+        let ref_id = task.reference_sequence_id;
+        let mut cur_pos = start;
+
+        stream.for_each_raw_record(|raw, rec| {
+            let Some(align_start_pos) = rec.alignment_start().transpose()? else {
+                return Ok(());
+            };
+            let align_start = align_start_pos.get();
+
+            let flush_target = align_start.min(end.saturating_add(1));
+            if cur_pos < flush_target {
+                self.flush_until(ref_id, &mut cur_pos, flush_target, config, &mut on_column)?;
+            }
+
+            if align_start > end {
+                return Ok(());
+            }
+
+            let Some(align_end_pos) = rec.alignment_end_fast().transpose()? else {
+                return Ok(());
+            };
+            let align_end = align_end_pos.get();
+            if align_end < cur_pos {
+                return Ok(());
+            }
+            if rec.alignment_span_fast()?.is_none() {
+                return Ok(());
+            }
+            if self.active.len() >= config.max_depth {
+                return Ok(());
+            }
+
+            let mut owned = self.free_pool.pop().unwrap_or_default();
+            owned.copy_from_validated_slice(raw);
+            if let Some(ar) =
+                ActiveRead::from_raw(owned, align_start, align_end, cur_pos.max(align_start))?
+            {
+                self.active.push(ar);
+            }
+
+            Ok(())
+        })?;
+
+        let end_plus_one = end.saturating_add(1);
+        if cur_pos < end_plus_one {
+            self.flush_until(ref_id, &mut cur_pos, end_plus_one, config, &mut on_column)?;
+        }
+
+        self.clear_active(config.max_depth);
+        Ok(())
+    }
+
+    fn clear_active(&mut self, max_depth: usize) {
+        let cap = max_depth.min(16_384);
+        for ar in self.active.drain(..) {
+            if self.free_pool.len() < cap {
+                self.free_pool.push(ar.raw);
+            }
+        }
+        self.entries.clear();
+    }
+
+    fn flush_until<F>(
+        &mut self,
+        ref_id: usize,
+        cur_pos: &mut usize,
+        target_pos: usize,
+        config: PileupConfig,
+        on_column: &mut F,
+    ) -> io::Result<()>
+    where
+        F: FnMut(PileupColumn<'_>) -> io::Result<()>,
+    {
+        let pool_cap = config.max_depth.min(16_384);
+
+        while *cur_pos < target_pos {
+            // Compact expired reads in place, preserving coordinate/file order.
+            let pos = *cur_pos;
+            let mut write_idx = 0usize;
+            for read_idx in 0..self.active.len() {
+                if pos <= self.active[read_idx].align_end {
+                    if write_idx != read_idx {
+                        self.active.swap(write_idx, read_idx);
+                    }
+                    write_idx += 1;
+                }
+            }
+            for ar in self.active.drain(write_idx..) {
+                if self.free_pool.len() < pool_cap {
+                    self.free_pool.push(ar.raw);
+                }
+            }
+
+            if self.active.is_empty() {
+                if config.skip_empty {
+                    *cur_pos = target_pos;
+                    break;
+                }
+                self.entries.clear();
+                let position = Position::new(pos).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid pileup position 0")
+                })?;
+                on_column(PileupColumn {
+                    reference_sequence_id: ref_id,
+                    position,
+                    active: &self.active,
+                    entries: &self.entries,
+                })?;
+                *cur_pos += 1;
+                continue;
+            }
+
+            self.entries.clear();
+            for active_idx in 0..self.active.len() {
+                if let Some(entry) =
+                    self.active[active_idx].segment_at(active_idx, pos, config.min_base_quality)?
+                {
+                    self.entries.push(entry);
+                }
+            }
+
+            if !self.entries.is_empty() || !config.skip_empty {
+                let position = Position::new(pos).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid pileup position 0")
+                })?;
+                on_column(PileupColumn {
+                    reference_sequence_id: ref_id,
+                    position,
+                    active: &self.active,
+                    entries: &self.entries,
+                })?;
+            }
+
+            *cur_pos += 1;
+        }
+
+        Ok(())
+    }
+}

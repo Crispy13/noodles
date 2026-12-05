@@ -39,8 +39,8 @@ use noodles_sam::{
 };
 
 use crate::{
-    AuxValueRef, BlockStream, CancelToken, IoMode, MultiBamReader, ParallelReader, PlanConfig,
-    Progress, RawRecord, RecordFilter, RecordRefExt,
+    AuxValueRef, BlockStream, CancelToken, Indel, IoMode, MultiBamReader, ParallelReader,
+    PileupConfig, PlanConfig, Progress, RawRecord, RecordFilter, RecordRefExt,
 };
 
 static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -1965,6 +1965,520 @@ fn test_window_task_range_helpers() -> io::Result<()> {
         assert_eq!(fe, mw.fetch_interval.end().unwrap().get());
         assert!(fs <= es && fe >= ee);
     }
+
+    Ok(())
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct OracleSegment {
+    name: String,
+    qpos: Option<usize>,
+    base: Option<u8>,
+    qual: Option<u8>,
+    is_del: bool,
+    is_refskip: bool,
+    is_head: bool,
+    is_tail: bool,
+    indel: Indel,
+    inserted: Vec<u8>,
+}
+
+fn build_oracle_columns(
+    records: &[RecordBuf],
+    start: usize,
+    end: usize,
+) -> std::collections::BTreeMap<usize, Vec<OracleSegment>> {
+    let mut cols: std::collections::BTreeMap<usize, Vec<OracleSegment>> =
+        std::collections::BTreeMap::new();
+
+    for rec in records {
+        let Some(align_start) = rec.alignment_start().map(usize::from) else {
+            continue;
+        };
+        let seq_bytes = rec.sequence().as_ref();
+        let qual_bytes = rec.quality_scores().as_ref();
+        let ops: Vec<Op> = rec.cigar().as_ref().to_vec();
+
+        // Compute alignment end matching `alignment_end_fast`.
+        let mut rp = align_start;
+        let mut qp = 0usize;
+        let mut per_pos: Vec<(usize, OracleSegment)> = Vec::new();
+        let name = rec.name().map(|n| n.to_string()).unwrap_or_default();
+
+        for (op_idx, &op) in ops.iter().enumerate() {
+            let len = op.len();
+            if len == 0 {
+                continue;
+            }
+            match op.kind() {
+                Kind::Match | Kind::SequenceMatch | Kind::SequenceMismatch => {
+                    for k in 0..len {
+                        let p = rp + k;
+                        let q = qp + k;
+                        let base = seq_bytes.get(q).copied();
+                        let qual = if !qual_bytes.is_empty() && q < seq_bytes.len() {
+                            qual_bytes.get(q).copied().filter(|&b| b != 0xFF)
+                        } else {
+                            None
+                        };
+                        let mut indel = Indel::None;
+                        let mut inserted = Vec::new();
+                        if k + 1 == len {
+                            for next_op in &ops[op_idx + 1..] {
+                                if next_op.is_empty() || next_op.kind() == Kind::Pad {
+                                    continue;
+                                }
+                                match next_op.kind() {
+                                    Kind::Insertion => {
+                                        indel = Indel::Insertion(next_op.len());
+                                        let iq_start = qp + len;
+                                        let iq_end = iq_start + next_op.len();
+                                        if iq_end <= seq_bytes.len() {
+                                            inserted
+                                                .extend_from_slice(&seq_bytes[iq_start..iq_end]);
+                                        }
+                                    }
+                                    Kind::Deletion => indel = Indel::Deletion(next_op.len()),
+                                    _ => {}
+                                }
+                                break;
+                            }
+                        }
+                        per_pos.push((
+                            p,
+                            OracleSegment {
+                                name: name.clone(),
+                                qpos: Some(q),
+                                base,
+                                qual,
+                                is_del: false,
+                                is_refskip: false,
+                                is_head: false,
+                                is_tail: false,
+                                indel,
+                                inserted,
+                            },
+                        ));
+                    }
+                    rp += len;
+                    qp += len;
+                }
+                Kind::Deletion | Kind::Skip => {
+                    let is_del = op.kind() == Kind::Deletion;
+                    for k in 0..len {
+                        let p = rp + k;
+                        let mut indel = Indel::None;
+                        let mut inserted = Vec::new();
+                        if is_del && k + 1 == len {
+                            for next_op in &ops[op_idx + 1..] {
+                                if next_op.is_empty() || next_op.kind() == Kind::Pad {
+                                    continue;
+                                }
+                                match next_op.kind() {
+                                    Kind::Insertion => {
+                                        indel = Indel::Insertion(next_op.len());
+                                        let iq_end = qp + next_op.len();
+                                        if iq_end <= seq_bytes.len() {
+                                            inserted.extend_from_slice(&seq_bytes[qp..iq_end]);
+                                        }
+                                    }
+                                    Kind::Deletion => indel = Indel::Deletion(next_op.len()),
+                                    _ => {}
+                                }
+                                break;
+                            }
+                        }
+                        per_pos.push((
+                            p,
+                            OracleSegment {
+                                name: name.clone(),
+                                qpos: None,
+                                base: None,
+                                qual: None,
+                                is_del,
+                                is_refskip: !is_del,
+                                is_head: false,
+                                is_tail: false,
+                                indel,
+                                inserted,
+                            },
+                        ));
+                    }
+                    rp += len;
+                }
+                Kind::Insertion | Kind::SoftClip => {
+                    qp += len;
+                }
+                Kind::HardClip | Kind::Pad => {}
+            }
+        }
+
+        if let Some(first) = per_pos.first_mut() {
+            first.1.is_head = true;
+        }
+        if let Some(last) = per_pos.last_mut() {
+            last.1.is_tail = true;
+        }
+
+        for (p, seg) in per_pos {
+            if p >= start && p <= end {
+                cols.entry(p).or_default().push(seg);
+            }
+        }
+    }
+
+    cols
+}
+
+#[test]
+fn test_par_pileup_cigar_bases_quals_indels_and_flags_parity() -> io::Result<()> {
+    let header = make_coord_sorted_header();
+
+    // 1) Complex read with H, S, M, I, D, =, N, X, P, I, M, S
+    // Query length = 4(S) + 5(M) + 2(I) + 4(=) + 3(X) + 2(I) + 2(M) + 1(S) = 23 bases
+    // Ref span = 5 + 3(D) + 4 + 6(N) + 3 + 2 = 23 ref bases: 100..=122
+    let seq_complex = b"TTTTACGTATTCCGGAAAAACCT".to_vec();
+    let qual_complex: Vec<u8> = (10..33).collect();
+    let r_complex = RecordBuf::builder()
+        .set_name("complex")
+        .set_flags(Flags::empty())
+        .set_reference_sequence_id(0)
+        .set_alignment_start(Position::try_from(100).unwrap())
+        .set_mapping_quality(MappingQuality::new(60).unwrap())
+        .set_cigar(
+            [
+                Op::new(Kind::HardClip, 3),
+                Op::new(Kind::SoftClip, 4),
+                Op::new(Kind::Match, 5),
+                Op::new(Kind::Insertion, 2),
+                Op::new(Kind::Deletion, 3),
+                Op::new(Kind::SequenceMatch, 4),
+                Op::new(Kind::Skip, 6),
+                Op::new(Kind::SequenceMismatch, 3),
+                Op::new(Kind::Pad, 2),
+                Op::new(Kind::Insertion, 2),
+                Op::new(Kind::Match, 2),
+                Op::new(Kind::SoftClip, 1),
+            ]
+            .into_iter()
+            .collect(),
+        )
+        .set_sequence(Sequence::from(seq_complex))
+        .set_quality_scores(QualityScores::from(qual_complex))
+        .build();
+
+    // 2) Missing base qualities (`QualityScores::default()` writes BAM 0xFF bytes) + deletion preceded by Match
+    let r_missing_qual = RecordBuf::builder()
+        .set_name("missing_q")
+        .set_flags(Flags::empty())
+        .set_reference_sequence_id(0)
+        .set_alignment_start(Position::try_from(102).unwrap())
+        .set_mapping_quality(MappingQuality::new(50).unwrap())
+        .set_cigar(
+            [
+                Op::new(Kind::Match, 4),
+                Op::new(Kind::Deletion, 2),
+                Op::new(Kind::Match, 4),
+            ]
+            .into_iter()
+            .collect(),
+        )
+        .set_sequence(Sequence::from(b"GATTACAG".to_vec()))
+        .build();
+
+    // 3) Leading read straddling a window boundary
+    let r_straddle = RecordBuf::builder()
+        .set_name("straddle")
+        .set_flags(Flags::empty())
+        .set_reference_sequence_id(0)
+        .set_alignment_start(Position::try_from(117).unwrap())
+        .set_mapping_quality(MappingQuality::new(60).unwrap())
+        .set_cigar(
+            [
+                Op::new(Kind::Match, 6),
+                Op::new(Kind::Insertion, 3),
+                Op::new(Kind::Match, 10),
+            ]
+            .into_iter()
+            .collect(),
+        )
+        .set_sequence(Sequence::from(b"ACGTACTTTGGGGAAACCC".to_vec()))
+        .set_quality_scores(QualityScores::from(vec![35u8; 19]))
+        .build();
+
+    let records = vec![r_complex, r_missing_qual, r_straddle];
+    let fix = TempBamFixture::create(&header, &records, true)?;
+
+    let par = ParallelReader::builder(&fix.bam_path)
+        .threads(4)
+        .plan_config(
+            PlanConfig::default()
+                .with_target_chunk_bytes(256)
+                .with_max_window_bp(15),
+        )
+        .build()?;
+
+    let region: Region = "chr1:98-140".parse().unwrap();
+    let expected = build_oracle_columns(&records, 98, 140);
+
+    let per_win = par.par_pileup_windows(
+        Some(std::slice::from_ref(&region)),
+        PileupConfig::default(),
+        Vec::new,
+        |acc, _task, col| {
+            let mut segs = Vec::with_capacity(col.depth());
+            let mut ins_buf = Vec::new();
+            for seg in col.segments() {
+                ins_buf.clear();
+                let _ = seg.write_inserted_bases(&mut ins_buf);
+                segs.push(OracleSegment {
+                    name: seg.record().name().unwrap().to_string(),
+                    qpos: seg.query_pos(),
+                    base: seg.base(),
+                    qual: seg.qual(),
+                    is_del: seg.is_del(),
+                    is_refskip: seg.is_refskip(),
+                    is_head: seg.is_head(),
+                    is_tail: seg.is_tail(),
+                    indel: seg.indel(),
+                    inserted: ins_buf.clone(),
+                });
+            }
+            acc.push((col.pos(), segs));
+            Ok(())
+        },
+    )?;
+
+    let actual: std::collections::BTreeMap<usize, Vec<OracleSegment>> =
+        per_win.into_iter().flatten().collect();
+    assert_eq!(actual, expected);
+
+    // Also verify high-level `par_pileup` visits exact same column count and positions.
+    let col_count = AtomicUsize::new(0);
+    par.par_pileup(&region, |col| {
+        assert!(!col.is_empty());
+        assert_eq!(col.segments().len(), col.depth());
+        col_count.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    })?;
+    assert_eq!(col_count.load(Ordering::Relaxed), expected.len());
+
+    Ok(())
+}
+
+#[test]
+fn test_par_pileup_min_base_quality_and_max_depth_and_skip_empty() -> io::Result<()> {
+    let header = make_coord_sorted_header();
+    let mut records = Vec::new();
+
+    // At pos 100..109: 1 high-Q read, 1 low-Q read, 1 read with deletion at pos 102..103, plus 5 more high-Q reads.
+    records.push(
+        RecordBuf::builder()
+            .set_name("hi_q")
+            .set_flags(Flags::empty())
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::try_from(100).unwrap())
+            .set_mapping_quality(MappingQuality::new(60).unwrap())
+            .set_cigar([Op::new(Kind::Match, 10)].into_iter().collect())
+            .set_sequence(Sequence::from(b"ACGTACGTAC".to_vec()))
+            .set_quality_scores(QualityScores::from(vec![30u8; 10]))
+            .build(),
+    );
+    records.push(
+        RecordBuf::builder()
+            .set_name("lo_q")
+            .set_flags(Flags::empty())
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::try_from(100).unwrap())
+            .set_mapping_quality(MappingQuality::new(60).unwrap())
+            .set_cigar([Op::new(Kind::Match, 10)].into_iter().collect())
+            .set_sequence(Sequence::from(b"TTTTTTTTTT".to_vec()))
+            .set_quality_scores(QualityScores::from(vec![10u8; 10]))
+            .build(),
+    );
+    records.push(
+        RecordBuf::builder()
+            .set_name("with_del")
+            .set_flags(Flags::empty())
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::try_from(100).unwrap())
+            .set_mapping_quality(MappingQuality::new(60).unwrap())
+            .set_cigar(
+                [
+                    Op::new(Kind::Match, 2),
+                    Op::new(Kind::Deletion, 2),
+                    Op::new(Kind::Match, 6),
+                ]
+                .into_iter()
+                .collect(),
+            )
+            .set_sequence(Sequence::from(b"GGGGGGGG".to_vec()))
+            .set_quality_scores(QualityScores::from(vec![30u8; 8]))
+            .build(),
+    );
+    for i in 0..5usize {
+        records.push(
+            RecordBuf::builder()
+                .set_name(format!("extra_{i}"))
+                .set_flags(Flags::empty())
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::try_from(100).unwrap())
+                .set_mapping_quality(MappingQuality::new(60).unwrap())
+                .set_cigar([Op::new(Kind::Match, 10)].into_iter().collect())
+                .set_sequence(Sequence::from(b"CCCCCCCCCC".to_vec()))
+                .set_quality_scores(QualityScores::from(vec![35u8; 10]))
+                .build(),
+        );
+    }
+
+    let fix = TempBamFixture::create(&header, &records, true)?;
+    let par = ParallelReader::builder(&fix.bam_path)
+        .threads(2)
+        .plan_config(PlanConfig::default().with_max_window_bp(20))
+        .build()?;
+
+    let region: Region = "chr1:98-115".parse().unwrap();
+
+    // 1) `min_base_quality = 20`: `lo_q` dropped, `with_del`'s deletion at 102..103 preserved.
+    let q20 = par.par_pileup_windows(
+        Some(std::slice::from_ref(&region)),
+        PileupConfig::default().with_min_base_quality(20),
+        Vec::new,
+        |acc, _, col| {
+            let names: Vec<String> = col
+                .segments()
+                .map(|s| s.record().name().unwrap().to_string())
+                .collect();
+            acc.push((col.pos(), col.depth(), col.aligned_depth(), names));
+            Ok(())
+        },
+    )?;
+    let cols_q20: Vec<_> = q20.into_iter().flatten().collect();
+    assert_eq!(cols_q20.len(), 10);
+    // At pos 102 (`with_del` has D): depth = 7 (lo_q dropped), aligned_depth = 6.
+    let c102 = cols_q20.iter().find(|c| c.0 == 102).unwrap();
+    assert_eq!((c102.1, c102.2), (7, 6));
+    assert!(!c102.3.iter().any(|n| n == "lo_q"));
+    assert!(c102.3.iter().any(|n| n == "with_del"));
+
+    // 2) `max_depth = 3`: depth at every covered column is capped at 3.
+    par.par_pileup_with(&region, PileupConfig::default().with_max_depth(3), |col| {
+        assert!(col.depth() <= 3);
+        assert_eq!(col.depth(), 3);
+        Ok(())
+    })?;
+
+    // 3) `skip_empty = false`: emits all 18 positions (`98..=115`), including 0-depth gaps!
+    let all_cols = par.par_pileup_windows(
+        Some(std::slice::from_ref(&region)),
+        PileupConfig::default().with_skip_empty(false),
+        Vec::new,
+        |acc, _, col| {
+            acc.push((col.pos(), col.depth()));
+            Ok(())
+        },
+    )?;
+    let flat_all: Vec<(usize, usize)> = all_cols.into_iter().flatten().collect();
+    let expected_positions: Vec<usize> = (98..=115).collect();
+    let actual_positions: Vec<usize> = flat_all.iter().map(|&(p, _)| p).collect();
+    assert_eq!(actual_positions, expected_positions);
+    assert_eq!(flat_all[0], (98, 0));
+    assert_eq!(flat_all[17], (115, 0));
+
+    // Completely empty region with `skip_empty = false` still emits 0-depth columns.
+    let empty_region: Region = "chr1:50000-50050".parse().unwrap();
+    let empty_cols = par.par_pileup_windows(
+        Some(std::slice::from_ref(&empty_region)),
+        PileupConfig::default().with_skip_empty(false),
+        Vec::new,
+        |acc, _, col| {
+            acc.push((col.pos(), col.depth()));
+            Ok(())
+        },
+    )?;
+    let flat_empty: Vec<(usize, usize)> = empty_cols.into_iter().flatten().collect();
+    assert_eq!(flat_empty.len(), 51);
+    assert!(flat_empty.iter().all(|&(_, d)| d == 0));
+
+    Ok(())
+}
+
+#[test]
+fn test_par_pileup_windows_deterministic_order_and_boundary_continuity() -> io::Result<()> {
+    let header = make_coord_sorted_header();
+    let records = make_synthetic_records(true);
+    let fix = TempBamFixture::create(&header, &records, true)?;
+
+    let par = ParallelReader::builder(&fix.bam_path)
+        .threads(4)
+        .filter(RecordFilter::mapped_primary())
+        .plan_config(
+            PlanConfig::default()
+                .with_target_chunk_bytes(1024)
+                .with_max_window_bp(2000),
+        )
+        .build()?;
+
+    let r1: Region = "chr1:1-150000".parse().unwrap();
+    let r2: Region = "chr2:1-150000".parse().unwrap();
+    let per_win = par.par_pileup_windows(
+        Some(&[r1, r2]),
+        PileupConfig::default(),
+        Vec::new,
+        |acc, _task, col| {
+            acc.push((col.reference_sequence_id(), col.pos(), col.depth()));
+            Ok(())
+        },
+    )?;
+
+    let flat: Vec<(usize, usize, usize)> = per_win.into_iter().flatten().collect();
+    assert!(!flat.is_empty());
+    for pair in flat.windows(2) {
+        assert!(
+            (pair[0].0, pair[0].1) < (pair[1].0, pair[1].1),
+            "non-strictly-ascending column pair: {:?} >= {:?}",
+            pair[0],
+            pair[1]
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn test_par_pileup_matches_par_depth_aligned_depth() -> io::Result<()> {
+    let header = make_coord_sorted_header();
+    let records = make_synthetic_records(false);
+    let fix = TempBamFixture::create(&header, &records, true)?;
+
+    let par = ParallelReader::builder(&fix.bam_path)
+        .threads(4)
+        .filter(RecordFilter::mapped_primary())
+        .plan_config(
+            PlanConfig::default()
+                .with_target_chunk_bytes(1024)
+                .with_max_window_bp(1500),
+        )
+        .build()?;
+
+    let region: Region = "chr1:1-50000".parse().unwrap();
+    let depths = par.par_depth(&region)?;
+    let mut from_pileup = vec![0u32; depths.len()];
+
+    let win_cols = par.par_pileup_windows(
+        Some(std::slice::from_ref(&region)),
+        PileupConfig::default().with_max_depth(usize::MAX),
+        Vec::new,
+        |acc, _, col| {
+            acc.push((col.pos(), col.aligned_depth() as u32));
+            Ok(())
+        },
+    )?;
+    for (pos, ad) in win_cols.into_iter().flatten() {
+        from_pileup[pos - 1] = ad;
+    }
+
+    assert_eq!(from_pileup, depths);
 
     Ok(())
 }

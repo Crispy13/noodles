@@ -19,9 +19,10 @@ use crate::{
     ext::RecordRefExt,
     filter::RecordFilter,
     ordered::run_ordered_bounded,
+    pileup::{PileupColumn, PileupConfig, PileupEngine},
     planner::{
         ByteChunk, PlanConfig, RegionTask, WindowTask, find_unmapped_start_vpos, plan_regions,
-        plan_whole_file_with_tail_sync, plan_windows,
+        plan_whole_file_with_tail_sync, plan_windows, plan_windows_all,
     },
     progress::{CancelToken, Progress},
     sync::plan_unindexed_range,
@@ -551,6 +552,88 @@ impl ParallelReader {
             out[offset..offset + slice.len()].copy_from_slice(&slice);
         }
         Ok(out)
+    }
+
+    /// Visits per-base `pysam`-style [`PileupColumn`]s over a single `region` in parallel across
+    /// byte-weighted windows using default [`PileupConfig`] settings.
+    ///
+    /// Honors the reader's configured [`RecordFilter`] (to match `samtools` / `pysam` defaults,
+    /// exclude `UNMAPPED | SECONDARY | QC_FAIL | DUPLICATE`).
+    pub fn par_pileup<F>(&self, region: &Region, f: F) -> io::Result<()>
+    where
+        F: Fn(PileupColumn<'_>) -> io::Result<()> + Sync,
+    {
+        self.par_pileup_with(region, PileupConfig::default(), f)
+    }
+
+    /// Like [`Self::par_pileup`], with custom [`PileupConfig`] (`max_depth`, `min_base_quality`,
+    /// `skip_empty`).
+    pub fn par_pileup_with<F>(&self, region: &Region, config: PileupConfig, f: F) -> io::Result<()>
+    where
+        F: Fn(PileupColumn<'_>) -> io::Result<()> + Sync,
+    {
+        let _ = self.par_pileup_windows(
+            Some(std::slice::from_ref(region)),
+            config,
+            || (),
+            |_, _task, col| f(col),
+        )?;
+        Ok(())
+    }
+
+    /// Streams per-base [`PileupColumn`]s across byte-balanced windows in parallel, reusing one
+    /// per-thread pileup buffer pool and returning per-window accumulators in deterministic genomic order.
+    pub fn par_pileup_windows<T, Init, F>(
+        &self,
+        regions: Option<&[Region]>,
+        config: PileupConfig,
+        init: Init,
+        f: F,
+    ) -> io::Result<Vec<T>>
+    where
+        T: Send,
+        Init: Fn() -> T + Sync,
+        F: Fn(&mut T, &WindowTask, PileupColumn<'_>) -> io::Result<()> + Sync,
+    {
+        let index = self.require_index()?;
+        self.source.advise_sequential();
+        let windows = plan_windows_all(
+            &self.header,
+            index,
+            regions,
+            self.plan_config,
+            !config.skip_empty,
+        )?;
+        let call_cancel = CancelToken::new();
+        let mut results = self.install(|| {
+            windows
+                .par_iter()
+                .map_init(
+                    || {
+                        self.make_worker_stream(Some(&call_cancel))
+                            .map(|stream| (PileupEngine::new(), stream))
+                    },
+                    |ws_res, task| {
+                        let (engine, stream) = match ws_res {
+                            Ok(pair) => pair,
+                            Err(e) => return Err(io::Error::new(e.kind(), e.to_string())),
+                        };
+                        let mut ws = WindowRecordStream { stream, task };
+                        let mut acc = init();
+                        let res =
+                            engine.run_window(task, &mut ws, config, |col| f(&mut acc, task, col));
+                        if res.is_err() {
+                            call_cancel.cancel();
+                        }
+                        res?;
+                        Ok((task.window_index, acc))
+                    },
+                )
+                .collect::<io::Result<Vec<(usize, T)>>>()
+        })?;
+
+        results.sort_unstable_by_key(|(idx, _)| *idx);
+        Ok(results.into_iter().map(|(_, v)| v).collect())
     }
 
     /// Streams whole-file chunks in parallel and delivers outputs to `consumer(chunk_idx, item)`

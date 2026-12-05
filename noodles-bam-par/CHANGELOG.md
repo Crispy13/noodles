@@ -31,6 +31,11 @@
     covering flags, MAPQ, read length bounds, absolute template length, and
     reference sequence ID.
 
+  * bam-par/pileup, reader: Add streaming `pysam`-style per-base column
+    pileup engine (`PileupConfig`, `PileupColumn`, `PileupSegment`, `Indel`,
+    `ParallelReader::{par_pileup, par_pileup_with, par_pileup_windows}`) with
+    reusable `RawRecord` pools and `max_depth`/`min_base_quality`/`skip_empty`.
+
   * bam-par/reader, planner, multi: Add high-level `ParallelReader` helpers
     (`open`, `par_for_each_record`, `par_fold_records`, `par_query`,
     `par_query_fold`, `par_depth`, `par_depth_windows`) and
