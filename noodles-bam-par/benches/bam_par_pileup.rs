@@ -226,6 +226,101 @@ fn run_stock_region_pileup(
     Ok((t0.elapsed().as_secs_f64() * 1000.0, summary))
 }
 
+fn equal_bp_tiles(start: usize, end: usize, n_tiles: usize) -> Vec<(usize, usize)> {
+    let total = end - start + 1;
+    let n = n_tiles.max(1).min(total);
+    let step = total.div_ceil(n);
+    let mut out = Vec::with_capacity(n);
+    let mut cur = start;
+    while cur <= end {
+        let hi = cur.saturating_add(step - 1).min(end);
+        out.push((cur, hi));
+        cur = hi + 1;
+    }
+    out
+}
+
+fn accumulate_stock_tiles(
+    bam_path: &str,
+    index: &bam::Index,
+    chrom: &str,
+    tiles: &[(usize, usize)],
+) -> io::Result<PileupSummary> {
+    let part_sums = tiles
+        .par_iter()
+        .map_init(
+            || {
+                let mut reader = File::open(bam_path)
+                    .map(bam::io::Reader::new)
+                    .expect("open BAM");
+                let header = reader.read_header().expect("read header");
+                (
+                    reader,
+                    header,
+                    bam::Record::default(),
+                    Vec::<PileupCol>::new(),
+                )
+            },
+            |(reader, header, rec, scratch), &(es, ee)| {
+                let p1 = Position::try_from(es).expect("tile start");
+                let p2 = Position::try_from(ee).expect("tile end");
+                let tile_reg = Region::new(chrom, p1..=p2);
+                scratch.clear();
+                scratch.resize(ee - es + 1, PileupCol::default());
+                let mut q = reader.query(header, index, &tile_reg)?;
+                while q.read_record(rec)? != 0 {
+                    let seq = rec.sequence();
+                    accumulate_cigar_pileup_raw(
+                        rec.alignment_start(),
+                        rec.flags(),
+                        seq.as_bytes(),
+                        seq.len(),
+                        rec.cigar().as_bytes(),
+                        es,
+                        ee,
+                        scratch,
+                    )?;
+                }
+                Ok(summarize_cols(scratch))
+            },
+        )
+        .collect::<io::Result<Vec<_>>>()?;
+
+    let mut tot = PileupSummary::default();
+    for s in part_sums {
+        tot.covered_bases += s.covered_bases;
+        tot.total_depth += s.total_depth;
+        tot.total_del += s.total_del;
+        tot.total_ins += s.total_ins;
+    }
+    Ok(tot)
+}
+
+fn run_stock_region_pileup_parallel(
+    bam_path: &str,
+    index: &bam::Index,
+    region: &Region,
+    n_threads: usize,
+    n_tiles: usize,
+) -> io::Result<(f64, PileupSummary)> {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(n_threads)
+        .build()
+        .map_err(io::Error::other)?;
+    let t0 = Instant::now();
+    let mut reader = File::open(bam_path).map(bam::io::Reader::new)?;
+    let header = reader.read_header()?;
+    let (rs, re) = region_bounds(&header, region)?;
+    let chrom = std::str::from_utf8(region.name())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
+        .to_string();
+    let tiles = equal_bp_tiles(rs, re, n_tiles);
+    drop(reader);
+
+    let tot = pool.install(|| accumulate_stock_tiles(bam_path, index, &chrom, &tiles))?;
+    Ok((t0.elapsed().as_secs_f64() * 1000.0, tot))
+}
+
 fn sample_bed_regions_from_bai(
     header: &noodles_sam::Header,
     index: &bam::bai::Index,
@@ -447,72 +542,69 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Ok((elapsed_ms, wins, t_tot, n_tot))
             };
 
-            let run_stock_1t = || -> io::Result<(f64, PileupSummary, PileupSummary)> {
-                let t0 = Instant::now();
-                let (_, ts) = run_stock_region_pileup(&bam_path, &t_index, &region, None)?;
-                let (_, ns) = run_stock_region_pileup(&norm_bam, &n_index, &region, None)?;
-                Ok((t0.elapsed().as_secs_f64() * 1000.0, ts, ns))
-            };
+            let run_stock_paired_nt =
+                |n_tiles: usize| -> io::Result<(f64, PileupSummary, PileupSummary)> {
+                    let pool = rayon::ThreadPoolBuilder::new()
+                        .num_threads(n_threads)
+                        .build()
+                        .map_err(io::Error::other)?;
+                    let t0 = Instant::now();
+                    let mut r = File::open(&bam_path).map(bam::io::Reader::new)?;
+                    let h = r.read_header()?;
+                    let (rs, re) = region_bounds(&h, &region)?;
+                    let chrom = std::str::from_utf8(region.name())
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
+                        .to_string();
+                    let tiles = equal_bp_tiles(rs, re, n_tiles);
+                    drop(r);
 
-            let run_stock_2t = || -> io::Result<(f64, PileupSummary, PileupSummary)> {
-                let t0 = Instant::now();
-                let (ts_res, ns_res) = std::thread::scope(|s| {
-                    let h_t =
-                        s.spawn(|| run_stock_region_pileup(&bam_path, &t_index, &region, None));
-                    let h_n =
-                        s.spawn(|| run_stock_region_pileup(&norm_bam, &n_index, &region, None));
-                    (h_t.join().unwrap(), h_n.join().unwrap())
-                });
-                let (_, ts) = ts_res?;
-                let (_, ns) = ns_res?;
-                Ok((t0.elapsed().as_secs_f64() * 1000.0, ts, ns))
-            };
+                    let (ts, ns) = pool.install(|| {
+                        rayon::join(
+                            || accumulate_stock_tiles(&bam_path, &t_index, &chrom, &tiles),
+                            || accumulate_stock_tiles(&norm_bam, &n_index, &chrom, &tiles),
+                        )
+                    });
+                    Ok((t0.elapsed().as_secs_f64() * 1000.0, ts?, ns?))
+                };
 
+            let (_, probe_wins, probe_t, probe_n) = run_paired_par()?;
+            let n_tiles = probe_wins.max(n_threads);
             if warmup {
-                let _ = run_stock_2t()?;
+                let _ = run_stock_paired_nt(n_tiles)?;
                 let _ = run_paired_par()?;
             }
 
-            let mut stock_1t_times = Vec::with_capacity(iters);
-            let mut stock_2t_times = Vec::with_capacity(iters);
+            let mut stock_nt_times = Vec::with_capacity(iters);
             let mut par_times = Vec::with_capacity(iters);
-            let mut last_wins = 0usize;
-            let mut last_t = PileupSummary::default();
-            let mut last_n = PileupSummary::default();
+            let mut last_wins = probe_wins;
+            let mut last_t = probe_t;
+            let mut last_n = probe_n;
 
             for _ in 0..iters {
-                let (s1_ms, s1_t, s1_n) = run_stock_1t()?;
-                let (s2_ms, s2_t, s2_n) = run_stock_2t()?;
+                let (s_ms, s_t, s_n) = run_stock_paired_nt(n_tiles)?;
                 let (p_ms, wins, p_t, p_n) = run_paired_par()?;
 
                 assert_eq!(
                     (p_t, p_n),
-                    (s1_t, s1_n),
-                    "PAIRED PARITY MISMATCH vs Stock 1T!"
-                );
-                assert_eq!(
-                    (p_t, p_n),
-                    (s2_t, s2_n),
-                    "PAIRED PARITY MISMATCH vs Stock 2T!"
+                    (s_t, s_n),
+                    "PAIRED PARITY MISMATCH vs Stock {n_threads}T!"
                 );
 
-                stock_1t_times.push(s1_ms);
-                stock_2t_times.push(s2_ms);
+                stock_nt_times.push(s_ms);
                 par_times.push(p_ms);
                 last_wins = wins;
                 last_t = p_t;
                 last_n = p_n;
             }
 
-            let s1_med = median(stock_1t_times);
-            let s2_med = median(stock_2t_times);
+            let s_med = median(stock_nt_times);
             let p_med = median(par_times);
             let rss_str = peak_rss_mb()
                 .map(|m| format!("{m:.1} MB"))
                 .unwrap_or_else(|| "n/a".to_string());
 
             println!(
-                "[stock paired {reg_str} | iters={iters} warmup={warmup}] 1T_seq_median={s1_med:.1} ms | 2T_concurrent_median={s2_med:.1} ms | tumor_depth={} (del={}, ins={}) | normal_depth={} (del={}, ins={})",
+                "[stock {n_threads}T Rayon paired {reg_str} | {n_tiles} tiles iters={iters} warmup={warmup}] median={s_med:.1} ms | tumor_depth={} (del={}, ins={}) | normal_depth={} (del={}, ins={})",
                 last_t.total_depth,
                 last_t.total_del,
                 last_t.total_ins,
@@ -521,9 +613,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 last_n.total_ins
             );
             println!(
-                "[paired MultiBamReader {reg_str} | {n_threads}T mode={io_mode:?} ({last_wins} joint wins) iters={iters}] median={p_med:.1} ms ({:.2}x vs Stock 1T, {:.2}x vs Stock 2T) | peak_rss={rss_str} | EXACT MATCH!",
-                s1_med / p_med,
-                s2_med / p_med
+                "[paired MultiBamReader {reg_str} | {n_threads}T mode={io_mode:?} ({last_wins} joint wins) iters={iters}] median={p_med:.1} ms ({:.2}x vs Stock {n_threads}T) | peak_rss={rss_str} | EXACT MATCH!",
+                s_med / p_med
             );
         }
 
@@ -597,16 +688,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map(u64::from)
                 .sum();
 
+            let (_, _w1, c1, ta1, td1, na1, nd1) = run_mpileup(1)?;
             if warmup {
-                let _ = run_mpileup(1)?;
                 let _ = run_mpileup(n_threads)?;
             }
-            let mut m1_times = Vec::with_capacity(iters);
             let mut mn_times = Vec::with_capacity(iters);
             let mut last_wins = 0usize;
             let mut last_stats = (0u64, 0u64, 0u64, 0u64, 0u64);
             for _ in 0..iters {
-                let (ms1, _w1, c1, ta1, td1, na1, nd1) = run_mpileup(1)?;
                 let (msn, wn, cn, tan, tdn, nan, ndn) = run_mpileup(n_threads)?;
                 assert_eq!(
                     (c1, ta1, td1, na1, nd1),
@@ -615,22 +704,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
                 assert_eq!(tan, exp_t_aligned, "mpileup tumor aligned != par_depth!");
                 assert_eq!(nan, exp_n_aligned, "mpileup normal aligned != par_depth!");
-                m1_times.push(ms1);
                 mn_times.push(msn);
                 last_wins = wn;
                 last_stats = (cn, tan, tdn, nan, ndn);
             }
-            let m1_med = median(m1_times);
             let mn_med = median(mn_times);
             let rss_str = peak_rss_mb()
                 .map(|m| format!("{m:.1} MB"))
                 .unwrap_or_else(|| "n/a".to_string());
             println!(
-                "[MultiBamReader::par_pileup {mreg_str} | {last_wins} joint wins iters={iters}] 1T={m1_med:.1} ms vs {n_threads}T={mn_med:.1} ms ({:.2}x) | peak_rss={rss_str} | cols={} tumor_aligned={} normal_aligned={} | EXACT par_depth + 1T/{n_threads}T parity!",
-                m1_med / mn_med,
-                last_stats.0,
-                last_stats.1,
-                last_stats.3
+                "[MultiBamReader::par_pileup {mreg_str} | {n_threads}T ({last_wins} joint wins) iters={iters} warmup={warmup}] median={mn_med:.1} ms | peak_rss={rss_str} | cols={} tumor_aligned={} normal_aligned={} | EXACT par_depth + 1T/{n_threads}T parity!",
+                last_stats.0, last_stats.1, last_stats.3
             );
         }
         return Ok(());
@@ -752,8 +836,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok((elapsed_ms, wins, tot))
         };
 
+        let (_, probe_wins, probe_sum) = run_par_inplace()?;
+        assert_eq!(probe_sum, stock_sum_check);
+        let n_tiles = probe_wins.max(n_threads);
         if warmup {
-            let _ = run_stock_region_pileup(&bam_path, &index, &region, None)?;
+            let _ =
+                run_stock_region_pileup_parallel(&bam_path, &index, &region, n_threads, n_tiles)?;
             let _ = run_par_inplace()?;
         }
 
@@ -761,7 +849,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut par_times = Vec::with_capacity(iters);
         let mut last_wins = 0usize;
         for _ in 0..iters {
-            let (s_ms, s_sum) = run_stock_region_pileup(&bam_path, &index, &region, None)?;
+            let (s_ms, s_sum) =
+                run_stock_region_pileup_parallel(&bam_path, &index, &region, n_threads, n_tiles)?;
             let (p_ms, wins, p_sum) = run_par_inplace()?;
             assert_eq!(s_sum, stock_sum_check);
             assert_eq!(p_sum, stock_sum_check);
@@ -773,14 +862,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let s_med = median(stock_times);
         let p_med = median(par_times);
         println!(
-            "[stock 1T query.read_record {reg_str} iters={iters} warmup={warmup}] median={s_med:.1} ms | covered={} depth={} del={} ins={}",
+            "[stock {n_threads}T Rayon query.read_record {reg_str} ({n_tiles} tiles) iters={iters} warmup={warmup}] median={s_med:.1} ms | covered={} depth={} del={} ins={}",
             stock_sum_check.covered_bases,
             stock_sum_check.total_depth,
             stock_sum_check.total_del,
             stock_sum_check.total_ins
         );
         println!(
-            "[parallel {n_threads}T mode={io_mode:?} par_windows_with ({last_wins} wins) iters={iters}] median={p_med:.1} ms ({:.2}x) | EXACT 0-mismatch column parity!",
+            "[parallel {n_threads}T mode={io_mode:?} par_windows_with ({last_wins} wins) iters={iters}] median={p_med:.1} ms ({:.2}x vs Stock {n_threads}T) | EXACT 0-mismatch column parity!",
             s_med / p_med
         );
     }
@@ -883,17 +972,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(u64::from)
             .sum();
 
+        let (_ms1, _w1, tot1) = run_col_pileup(1)?;
         if warmup {
-            let _ = run_col_pileup(1)?;
             let _ = run_col_pileup(n_threads)?;
         }
 
-        let mut t1_times = Vec::with_capacity(iters);
         let mut tn_times = Vec::with_capacity(iters);
         let mut last_wins = 0usize;
         let mut ref_totals = ColTotals::default();
         for iter in 0..iters {
-            let (ms1, _w1, tot1) = run_col_pileup(1)?;
             let (msn, wn, totn) = run_col_pileup(n_threads)?;
             assert_eq!(tot1, totn, "par_pileup 1T vs {n_threads}T mismatch!");
             assert_eq!(
@@ -903,19 +990,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if iter == 0 {
                 ref_totals = totn;
             }
-            t1_times.push(ms1);
             tn_times.push(msn);
             last_wins = wn;
         }
 
-        let t1_med = median(t1_times);
         let tn_med = median(tn_times);
         let rss_str = peak_rss_mb()
             .map(|m| format!("{m:.1} MB"))
             .unwrap_or_else(|| "n/a".to_string());
         println!(
-            "[par_pileup {reg_str} | {last_wins} wins mode={io_mode:?} iters={iters} warmup={warmup}] 1T={t1_med:.1} ms vs {n_threads}T={tn_med:.1} ms ({:.2}x) | peak_rss={rss_str} | cols={} aligned={} dels={} refskips={} ins_ev={} del_ev={} | EXACT par_depth + 1T/{n_threads}T parity!",
-            t1_med / tn_med,
+            "[par_pileup {reg_str} | {n_threads}T ({last_wins} wins) mode={io_mode:?} iters={iters} warmup={warmup}] median={tn_med:.1} ms | peak_rss={rss_str} | cols={} aligned={} dels={} refskips={} ins_ev={} del_ev={} | EXACT par_depth + 1T/{n_threads}T parity!",
             ref_totals.columns,
             ref_totals.aligned_bases,
             ref_totals.dels,
