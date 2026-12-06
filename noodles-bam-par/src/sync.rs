@@ -48,7 +48,7 @@ pub(crate) fn plan_unindexed_range(
     start_vpos: VirtualPosition,
     end_vpos: VirtualPosition,
     source: &BlockSource,
-    verify_crc: bool,
+    _verify_crc: bool,
     cfg: PlanConfig,
     cancel: Option<&CancelToken>,
 ) -> io::Result<Vec<ByteChunk>> {
@@ -112,7 +112,7 @@ pub(crate) fn plan_unindexed_range(
                     file_len,
                     guess_c,
                     search_end,
-                    verify_crc,
+                    true,
                     decomp,
                     comp_scratch,
                     uncomp_scratch,
@@ -129,7 +129,7 @@ pub(crate) fn plan_unindexed_range(
                     blk_len,
                     end_vpos,
                     &contig_lens,
-                    verify_crc,
+                    true,
                     cancel,
                     decomp,
                     comp_scratch,
@@ -284,10 +284,16 @@ fn sync_bam_record_at(
     lookahead: &mut Vec<u8>,
 ) -> io::Result<Option<VirtualPosition>> {
     lookahead.clear();
-    lookahead.extend_from_slice(&uncomp_scratch[..blk0_len]);
+    let blk0_scan_len = if blk0_coffset == end_vpos.compressed() && end_vpos.uncompressed() > 0 {
+        blk0_len.min(usize::from(end_vpos.uncompressed()))
+    } else {
+        blk0_len
+    };
+    lookahead.extend_from_slice(&uncomp_scratch[..blk0_scan_len]);
 
     let mut cur_c = blk0_coffset + blk0_total as u64;
     let mut reached_end = cur_c >= file_len
+        || (blk0_coffset == end_vpos.compressed() && end_vpos.uncompressed() > 0)
         || VirtualPosition::new(cur_c, 0).unwrap_or(VirtualPosition::MAX) >= end_vpos;
 
     if comp_scratch.len() < 2 * MAX_BGZF_BLOCK_SIZE {
@@ -304,11 +310,11 @@ fn sync_bam_record_at(
             break;
         }
 
-        let (bt, isize) = match source {
+        let inflated = match source {
             #[cfg(unix)]
             BlockSource::Mmap { mapped, .. } => {
                 let slice = mapped.as_slice().get(cur_c as usize..).unwrap_or(&[]);
-                inflate_bgzf_slice(slice, cur_c, decomp, uncomp_scratch, verify_crc)?
+                inflate_bgzf_slice(slice, cur_c, decomp, uncomp_scratch, verify_crc)
             }
             BlockSource::File { .. } => {
                 let win_end = comp_win_start.saturating_add(comp_win_valid as u64);
@@ -327,26 +333,36 @@ fn sync_bam_record_at(
                     decomp,
                     uncomp_scratch,
                     verify_crc,
-                )?
+                )
             }
         };
+        let Ok((bt, isize)) = inflated else {
+            return Ok(None);
+        };
 
-        if isize > 0 {
-            lookahead.extend_from_slice(&uncomp_scratch[..isize]);
+        let at_mid_end = cur_c == end_vpos.compressed() && end_vpos.uncompressed() > 0;
+        let append_len = if at_mid_end {
+            isize.min(usize::from(end_vpos.uncompressed()))
+        } else {
+            isize
+        };
+        if append_len > 0 {
+            lookahead.extend_from_slice(&uncomp_scratch[..append_len]);
         }
         cur_c += bt as u64;
-        if cur_c >= file_len
+        if at_mid_end
+            || cur_c >= file_len
             || VirtualPosition::new(cur_c, 0).unwrap_or(VirtualPosition::MAX) >= end_vpos
         {
             reached_end = true;
         }
     }
 
-    if blk0_len == 0 || lookahead.len() < 36 {
+    if blk0_scan_len == 0 || lookahead.len() < 36 {
         return Ok(None);
     }
 
-    for u in 0..blk0_len {
+    for u in 0..blk0_scan_len {
         if validate_record_chain(lookahead, u, contig_lens, reached_end) {
             let Ok(u16_off) = u16::try_from(u) else {
                 break;

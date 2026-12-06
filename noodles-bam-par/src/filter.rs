@@ -314,7 +314,11 @@ impl RecordFilter {
     /// Evaluates every predicate directly against a [`RecordRef`].
     #[inline]
     pub fn matches_record_ref(self, rec: &RecordRef<'_>) -> bool {
-        let ref_id = rec.reference_sequence_id().and_then(Result::ok);
+        let ref_id = match rec.reference_sequence_id() {
+            Some(Ok(id)) => Some(id),
+            Some(Err(_)) => return false,
+            None => None,
+        };
         self.matches_decoded(
             rec.flags(),
             rec.mapping_quality(),

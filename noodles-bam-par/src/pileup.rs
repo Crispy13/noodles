@@ -14,8 +14,8 @@ const SEG_FLAG_REFSKIP: u8 = 1 << 1;
 const SEG_FLAG_HEAD: u8 = 1 << 2;
 const SEG_FLAG_TAIL: u8 = 1 << 3;
 const SEG_FLAG_HAS_QUERY_POS: u8 = 1 << 4;
-const SEG_FLAG_QUAL_CHECKED: u8 = 1 << 5;
-const SEG_FLAG_HAS_QUAL: u8 = 1 << 6;
+const SEG_INDEL_SHIFT: u8 = 6;
+const SEG_INDEL_MASK: u8 = 0b11 << SEG_INDEL_SHIFT;
 
 const INDEL_NONE: u8 = 0;
 const INDEL_INS: u8 = 1;
@@ -236,44 +236,16 @@ impl<'a> PileupSegment<'a> {
 
     /// Returns the uppercase ASCII base (`A`/`C`/`G`/`T`/`N`/`=`/...) at this position, or `None`
     /// if this segment is a deletion, ref-skip, or has empty (`*`) sequence.
-    #[inline]
+    #[inline(always)]
     pub fn base(&self) -> Option<u8> {
-        if (self.entry.flags & SEG_FLAG_HAS_QUERY_POS) == 0 {
-            return None;
-        }
-        let ar = &self.active[self.entry.active_idx as usize];
-        let qpos = self.entry.query_pos as usize;
-        if qpos < ar.l_seq {
-            let raw_bytes = ar.raw.as_bytes();
-            Some(decode_bam_base(
-                &raw_bytes[ar.seq_start..ar.qual_start],
-                qpos,
-            ))
-        } else {
-            None
-        }
+        (self.entry.base != 0).then_some(self.entry.base)
     }
 
     /// Returns the Phred base quality (`0..=93`) at this position, or `None` if deletion, ref-skip,
     /// missing quality (`0xFF`), or empty (`*`) sequence.
-    #[inline]
+    #[inline(always)]
     pub fn qual(&self) -> Option<u8> {
-        if (self.entry.flags & SEG_FLAG_HAS_QUAL) != 0 {
-            return Some(self.entry.cached_qual);
-        }
-        if (self.entry.flags & SEG_FLAG_QUAL_CHECKED) != 0
-            || (self.entry.flags & SEG_FLAG_HAS_QUERY_POS) == 0
-        {
-            return None;
-        }
-        let ar = &self.active[self.entry.active_idx as usize];
-        let qpos = self.entry.query_pos as usize;
-        if qpos < ar.l_seq {
-            let q = ar.raw.as_bytes()[ar.qual_start + qpos];
-            (q != 0xFF).then_some(q)
-        } else {
-            None
-        }
+        (self.entry.qual != 0xFF).then_some(self.entry.qual)
     }
 
     /// Returns `true` if the read has a deletion (`D`) at this column.
@@ -303,7 +275,7 @@ impl<'a> PileupSegment<'a> {
     /// Returns any insertion or deletion immediately following this column (matches `htslib`/`pysam`).
     #[inline]
     pub fn indel(&self) -> Indel {
-        match self.entry.indel_kind {
+        match (self.entry.flags & SEG_INDEL_MASK) >> SEG_INDEL_SHIFT {
             INDEL_INS => Indel::Insertion(self.entry.indel_len as usize),
             INDEL_DEL => Indel::Deletion(self.entry.indel_len as usize),
             _ => Indel::None,
@@ -314,7 +286,7 @@ impl<'a> PileupSegment<'a> {
     /// [`Indel::Insertion`].
     #[inline]
     pub fn insertion_query_range(&self) -> Option<Range<usize>> {
-        if self.entry.indel_kind != INDEL_INS {
+        if ((self.entry.flags & SEG_INDEL_MASK) >> SEG_INDEL_SHIFT) != INDEL_INS {
             return None;
         }
         let start = if (self.entry.flags & SEG_FLAG_HAS_QUERY_POS) != 0 {
@@ -323,7 +295,7 @@ impl<'a> PileupSegment<'a> {
             self.entry.query_pos as usize
         };
         let end = start.saturating_add(self.entry.indel_len as usize);
-        let l_seq = self.active[self.entry.active_idx as usize].l_seq;
+        let l_seq = self.active[self.entry.active_idx as usize].l_seq as usize;
         (end <= l_seq).then_some(start..end)
     }
 
@@ -336,7 +308,7 @@ impl<'a> PileupSegment<'a> {
         };
         let ar = &self.active[self.entry.active_idx as usize];
         let raw_bytes = ar.raw.as_bytes();
-        let seq_raw = &raw_bytes[ar.seq_start..ar.qual_start];
+        let seq_raw = &raw_bytes[ar.seq_start as usize..ar.qual_start as usize];
         out.reserve(range.len());
         for idx in range {
             out.push(decode_bam_base(seq_raw, idx));
@@ -350,9 +322,9 @@ pub(crate) struct SegmentEntry {
     active_idx: u32,
     query_pos: u32,
     indel_len: u32,
-    flags: u8,
-    indel_kind: u8,
-    cached_qual: u8,
+    flags: u8, // bits 0..4: DEL, REFSKIP, HEAD, TAIL, HAS_QUERY_POS; bits 6..7: indel_kind
+    base: u8,  // 0 = None, else uppercase ASCII base
+    qual: u8,  // 0xFF = None, else Phred 0..=93
     _pad: u8,
 }
 
@@ -362,21 +334,21 @@ pub(crate) struct ActiveRead {
     raw: RawRecord,
     align_start: usize,
     align_end: usize,
-    cigar_start: usize,
-    n_cigar_op: usize,
-    seq_start: usize,
-    qual_start: usize,
-    l_seq: usize,
-    next_op_idx: usize,
+    cigar_start: u32,
+    n_cigar_op: u32,
+    seq_start: u32,
+    qual_start: u32,
+    l_seq: u32,
+    next_op_idx: u32,
     op_ref_start: usize,
     op_ref_end: usize,
-    op_query_start: usize,
+    op_query_start: u32,
     op_code: u8,
     next_indel_kind: u8,
     next_indel_len: u32,
-    next_ins_qstart: usize,
+    next_ins_qstart: u32,
     next_ref_pos: usize,
-    next_query_pos: usize,
+    next_query_pos: u32,
 }
 
 impl ActiveRead {
@@ -385,7 +357,7 @@ impl ActiveRead {
         align_start: usize,
         align_end: usize,
         target_pos: usize,
-    ) -> io::Result<Option<Self>> {
+    ) -> io::Result<Result<Self, RawRecord>> {
         let bytes = raw.as_bytes();
         let l_read_name = usize::from(bytes[8]);
         let n_cigar_op = usize::from(u16::from_le_bytes([bytes[12], bytes[13]]));
@@ -395,18 +367,18 @@ impl ActiveRead {
         let qual_start = seq_start + l_seq.div_ceil(2);
 
         if n_cigar_op == 0 {
-            return Ok(None);
+            return Ok(Err(raw));
         }
 
         let mut ar = Self {
             raw,
             align_start,
             align_end,
-            cigar_start,
-            n_cigar_op,
-            seq_start,
-            qual_start,
-            l_seq,
+            cigar_start: cigar_start as u32,
+            n_cigar_op: n_cigar_op as u32,
+            seq_start: seq_start as u32,
+            qual_start: qual_start as u32,
+            l_seq: l_seq as u32,
             next_op_idx: 0,
             op_ref_start: 0,
             op_ref_end: 0,
@@ -420,25 +392,26 @@ impl ActiveRead {
         };
 
         if !ar.advance_to_pos(target_pos)? {
-            return Ok(None);
+            return Ok(Err(ar.raw));
         }
-        Ok(Some(ar))
+        Ok(Ok(ar))
     }
 
     #[inline(always)]
     fn cigar_op_at(&self, op_idx: usize) -> (u8, usize) {
-        let off = self.cigar_start + op_idx * 4;
+        let off = self.cigar_start as usize + op_idx * 4;
         let b = self.raw.as_bytes();
         let word = u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]);
         ((word & 0x0F) as u8, (word >> 4) as usize)
     }
 
     fn advance_to_pos(&mut self, target_pos: usize) -> io::Result<bool> {
-        let mut op_idx = self.next_op_idx;
+        let mut op_idx = self.next_op_idx as usize;
         let mut ref_pos = self.next_ref_pos;
-        let mut q_pos = self.next_query_pos;
+        let mut q_pos = self.next_query_pos as usize;
+        let n_cigar_op = self.n_cigar_op as usize;
 
-        while op_idx < self.n_cigar_op {
+        while op_idx < n_cigar_op {
             let (code, len) = self.cigar_op_at(op_idx);
             if code > 8 {
                 return Err(io::Error::new(
@@ -460,15 +433,15 @@ impl ActiveRead {
                     if target_pos <= op_end {
                         self.op_ref_start = ref_pos;
                         self.op_ref_end = op_end;
-                        self.op_query_start = q_pos;
+                        self.op_query_start = q_pos as u32;
                         self.op_code = code;
-                        self.next_op_idx = op_idx;
+                        self.next_op_idx = op_idx as u32;
                         self.next_ref_pos = r_next;
-                        self.next_query_pos = q_end;
+                        self.next_query_pos = q_end as u32;
                         let (ik, il) = self.peek_next_indel(op_idx)?;
                         self.next_indel_kind = ik;
                         self.next_indel_len = il;
-                        self.next_ins_qstart = q_end;
+                        self.next_ins_qstart = q_end as u32;
                         return Ok(true);
                     }
                     ref_pos = r_next;
@@ -484,11 +457,11 @@ impl ActiveRead {
                     if target_pos <= op_end {
                         self.op_ref_start = ref_pos;
                         self.op_ref_end = op_end;
-                        self.op_query_start = q_pos;
+                        self.op_query_start = q_pos as u32;
                         self.op_code = code;
-                        self.next_op_idx = op_idx;
+                        self.next_op_idx = op_idx as u32;
                         self.next_ref_pos = r_next;
-                        self.next_query_pos = q_pos;
+                        self.next_query_pos = q_pos as u32;
                         let (ik, il) = if code == 2 {
                             self.peek_next_indel(op_idx)?
                         } else {
@@ -496,7 +469,7 @@ impl ActiveRead {
                         };
                         self.next_indel_kind = ik;
                         self.next_indel_len = il;
-                        self.next_ins_qstart = q_pos;
+                        self.next_ins_qstart = q_pos as u32;
                         return Ok(true);
                     }
                     ref_pos = r_next;
@@ -510,14 +483,15 @@ impl ActiveRead {
             }
         }
 
-        self.next_op_idx = op_idx;
+        self.next_op_idx = op_idx as u32;
         self.next_ref_pos = ref_pos;
-        self.next_query_pos = q_pos;
+        self.next_query_pos = q_pos as u32;
         Ok(false)
     }
 
     fn peek_next_indel(&self, mut op_idx: usize) -> io::Result<(u8, u32)> {
-        while op_idx < self.n_cigar_op {
+        let n_cigar_op = self.n_cigar_op as usize;
+        while op_idx < n_cigar_op {
             let (code, len) = self.cigar_op_at(op_idx);
             if code > 8 {
                 return Err(io::Error::new(
@@ -549,7 +523,9 @@ impl ActiveRead {
         if pos > self.op_ref_end && !self.advance_to_pos(pos)? {
             return Ok(None);
         }
-        debug_assert!(pos >= self.op_ref_start && pos <= self.op_ref_end);
+        if pos < self.op_ref_start || pos > self.op_ref_end {
+            return Ok(None);
+        }
 
         let mut flags = 0u8;
         if pos == self.align_start {
@@ -564,6 +540,7 @@ impl ActiveRead {
         } else {
             (INDEL_NONE, 0)
         };
+        flags |= (indel_kind & 0b11) << SEG_INDEL_SHIFT;
 
         if self.op_code == 2 || self.op_code == 3 {
             flags |= if self.op_code == 2 {
@@ -573,40 +550,44 @@ impl ActiveRead {
             };
             return Ok(Some(SegmentEntry {
                 active_idx,
-                query_pos: self.next_ins_qstart as u32,
+                query_pos: self.next_ins_qstart,
                 indel_len,
                 flags,
-                indel_kind,
-                cached_qual: 0,
+                base: 0,
+                qual: 0xFF,
                 _pad: 0,
             }));
         }
 
-        let qpos = self.op_query_start + (pos - self.op_ref_start);
+        let qpos = self.op_query_start as usize + (pos - self.op_ref_start);
         flags |= SEG_FLAG_HAS_QUERY_POS;
 
-        let mut cached_qual = 0u8;
-        if min_base_quality > 0 {
-            flags |= SEG_FLAG_QUAL_CHECKED;
-            let q = if qpos < self.l_seq {
-                self.raw.as_bytes()[self.qual_start + qpos]
-            } else {
-                0xFF
-            };
-            if q == 0xFF || q < min_base_quality {
-                return Ok(None);
-            }
-            flags |= SEG_FLAG_HAS_QUAL;
-            cached_qual = q;
+        let l_seq = self.l_seq as usize;
+        let raw_bytes = self.raw.as_bytes();
+        let qual = if qpos < l_seq {
+            raw_bytes[self.qual_start as usize + qpos]
+        } else {
+            0xFF
+        };
+        if min_base_quality > 0 && (qual == 0xFF || qual < min_base_quality) {
+            return Ok(None);
         }
+        let base = if qpos < l_seq {
+            decode_bam_base(
+                &raw_bytes[self.seq_start as usize..self.qual_start as usize],
+                qpos,
+            )
+        } else {
+            0
+        };
 
         Ok(Some(SegmentEntry {
             active_idx,
             query_pos: qpos as u32,
             indel_len,
             flags,
-            indel_kind,
-            cached_qual,
+            base,
+            qual,
             _pad: 0,
         }))
     }
@@ -646,6 +627,27 @@ impl PileupEngine {
     }
 
     #[inline]
+    pub(crate) fn prune_expired(&mut self, cur_pos: usize, max_depth: usize) {
+        let mut write_idx = 0usize;
+        for read_idx in 0..self.active.len() {
+            if cur_pos <= self.active[read_idx].align_end {
+                if write_idx != read_idx {
+                    self.active.swap(write_idx, read_idx);
+                }
+                write_idx += 1;
+            }
+        }
+        if write_idx < self.active.len() {
+            let cap = max_depth.min(16_384);
+            for ar in self.active.drain(write_idx..) {
+                if self.free_pool.len() < cap {
+                    self.free_pool.push(ar.raw);
+                }
+            }
+        }
+    }
+
+    #[inline]
     pub(crate) fn push_owned_read(
         &mut self,
         owned: RawRecord,
@@ -655,11 +657,15 @@ impl PileupEngine {
         max_depth: usize,
     ) -> io::Result<()> {
         if self.active.len() >= max_depth {
-            self.recycle_raw(owned, max_depth);
-            return Ok(());
+            self.prune_expired(target_pos, max_depth);
+            if self.active.len() >= max_depth {
+                self.recycle_raw(owned, max_depth);
+                return Ok(());
+            }
         }
-        if let Some(ar) = ActiveRead::from_raw(owned, align_start, align_end, target_pos)? {
-            self.active.push(ar);
+        match ActiveRead::from_raw(owned, align_start, align_end, target_pos)? {
+            Ok(ar) => self.active.push(ar),
+            Err(raw) => self.recycle_raw(raw, max_depth),
         }
         Ok(())
     }
@@ -763,7 +769,10 @@ impl PileupEngine {
                 return Ok(());
             }
             if self.active.len() >= config.max_depth {
-                return Ok(());
+                self.prune_expired(cur_pos, config.max_depth);
+                if self.active.len() >= config.max_depth {
+                    return Ok(());
+                }
             }
 
             let mut owned = self.pop_raw();

@@ -358,170 +358,174 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             )
         })?);
 
-        struct TnScratch {
-            t_cols: Vec<PileupCol>,
-            n_cols: Vec<PileupCol>,
-        }
-
-        let run_paired_par = || -> io::Result<(f64, usize, PileupSummary, PileupSummary)> {
-            let t0 = Instant::now();
-            let tumor = ParallelReader::builder(&bam_path)
-                .index(t_index.clone())
-                .threads(n_threads)
-                .io_mode(io_mode)
-                .filter(pileup_filter)
-                .plan_config(PlanConfig::default().with_target_chunk_bytes(2 * 1024 * 1024))
-                .build()?;
-            let normal = ParallelReader::builder(&norm_bam)
-                .index(n_index.clone())
-                .threads(n_threads)
-                .io_mode(io_mode)
-                .filter(pileup_filter)
-                .plan_config(PlanConfig::default().with_target_chunk_bytes(2 * 1024 * 1024))
-                .build()?;
-            let multi = MultiBamReader::new(vec![tumor, normal])?;
-
-            let per_win = multi.par_windows_with(
-                Some(std::slice::from_ref(&region)),
-                || TnScratch {
-                    t_cols: Vec::new(),
-                    n_cols: Vec::new(),
-                },
-                |scratch, task, streams| {
-                    let es = task.emit_interval.start().unwrap().get();
-                    let ee = task.emit_interval.end().unwrap().get();
-                    let len = ee - es + 1;
-                    scratch.t_cols.clear();
-                    scratch.t_cols.resize(len, PileupCol::default());
-                    scratch.n_cols.clear();
-                    scratch.n_cols.resize(len, PileupCol::default());
-
-                    streams.for_each_record(0, |rec| {
-                        let seq = rec.sequence();
-                        accumulate_cigar_pileup_raw(
-                            rec.alignment_start(),
-                            rec.flags(),
-                            seq.as_bytes(),
-                            seq.len(),
-                            rec.cigar().as_bytes(),
-                            es,
-                            ee,
-                            &mut scratch.t_cols,
-                        )
-                    })?;
-                    streams.for_each_record(1, |rec| {
-                        let seq = rec.sequence();
-                        accumulate_cigar_pileup_raw(
-                            rec.alignment_start(),
-                            rec.flags(),
-                            seq.as_bytes(),
-                            seq.len(),
-                            rec.cigar().as_bytes(),
-                            es,
-                            ee,
-                            &mut scratch.n_cols,
-                        )
-                    })?;
-
-                    Ok((
-                        summarize_cols(&scratch.t_cols),
-                        summarize_cols(&scratch.n_cols),
-                    ))
-                },
-            )?;
-            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            let wins = per_win.len();
-            let mut t_tot = PileupSummary::default();
-            let mut n_tot = PileupSummary::default();
-            for (ts, ns) in per_win {
-                t_tot.covered_bases += ts.covered_bases;
-                t_tot.total_depth += ts.total_depth;
-                t_tot.total_del += ts.total_del;
-                t_tot.total_ins += ts.total_ins;
-                n_tot.covered_bases += ns.covered_bases;
-                n_tot.total_depth += ns.total_depth;
-                n_tot.total_del += ns.total_del;
-                n_tot.total_ins += ns.total_ins;
+        if verify_region.is_some() || verify_mpileup.is_none() {
+            struct TnScratch {
+                t_cols: Vec<PileupCol>,
+                n_cols: Vec<PileupCol>,
             }
-            Ok((elapsed_ms, wins, t_tot, n_tot))
-        };
 
-        let run_stock_1t = || -> io::Result<(f64, PileupSummary, PileupSummary)> {
-            let t0 = Instant::now();
-            let (_, ts) = run_stock_region_pileup(&bam_path, &t_index, &region, None)?;
-            let (_, ns) = run_stock_region_pileup(&norm_bam, &n_index, &region, None)?;
-            Ok((t0.elapsed().as_secs_f64() * 1000.0, ts, ns))
-        };
+            let run_paired_par = || -> io::Result<(f64, usize, PileupSummary, PileupSummary)> {
+                let t0 = Instant::now();
+                let tumor = ParallelReader::builder(&bam_path)
+                    .index(t_index.clone())
+                    .threads(n_threads)
+                    .io_mode(io_mode)
+                    .filter(pileup_filter)
+                    .plan_config(PlanConfig::default().with_target_chunk_bytes(2 * 1024 * 1024))
+                    .build()?;
+                let normal = ParallelReader::builder(&norm_bam)
+                    .index(n_index.clone())
+                    .threads(n_threads)
+                    .io_mode(io_mode)
+                    .filter(pileup_filter)
+                    .plan_config(PlanConfig::default().with_target_chunk_bytes(2 * 1024 * 1024))
+                    .build()?;
+                let multi = MultiBamReader::new(vec![tumor, normal])?;
 
-        let run_stock_2t = || -> io::Result<(f64, PileupSummary, PileupSummary)> {
-            let t0 = Instant::now();
-            let (ts_res, ns_res) = std::thread::scope(|s| {
-                let h_t = s.spawn(|| run_stock_region_pileup(&bam_path, &t_index, &region, None));
-                let h_n = s.spawn(|| run_stock_region_pileup(&norm_bam, &n_index, &region, None));
-                (h_t.join().unwrap(), h_n.join().unwrap())
-            });
-            let (_, ts) = ts_res?;
-            let (_, ns) = ns_res?;
-            Ok((t0.elapsed().as_secs_f64() * 1000.0, ts, ns))
-        };
+                let per_win = multi.par_windows_with(
+                    Some(std::slice::from_ref(&region)),
+                    || TnScratch {
+                        t_cols: Vec::new(),
+                        n_cols: Vec::new(),
+                    },
+                    |scratch, task, streams| {
+                        let es = task.emit_interval.start().unwrap().get();
+                        let ee = task.emit_interval.end().unwrap().get();
+                        let len = ee - es + 1;
+                        scratch.t_cols.clear();
+                        scratch.t_cols.resize(len, PileupCol::default());
+                        scratch.n_cols.clear();
+                        scratch.n_cols.resize(len, PileupCol::default());
 
-        if warmup {
-            let _ = run_stock_2t()?;
-            let _ = run_paired_par()?;
-        }
+                        streams.for_each_record(0, |rec| {
+                            let seq = rec.sequence();
+                            accumulate_cigar_pileup_raw(
+                                rec.alignment_start(),
+                                rec.flags(),
+                                seq.as_bytes(),
+                                seq.len(),
+                                rec.cigar().as_bytes(),
+                                es,
+                                ee,
+                                &mut scratch.t_cols,
+                            )
+                        })?;
+                        streams.for_each_record(1, |rec| {
+                            let seq = rec.sequence();
+                            accumulate_cigar_pileup_raw(
+                                rec.alignment_start(),
+                                rec.flags(),
+                                seq.as_bytes(),
+                                seq.len(),
+                                rec.cigar().as_bytes(),
+                                es,
+                                ee,
+                                &mut scratch.n_cols,
+                            )
+                        })?;
 
-        let mut stock_1t_times = Vec::with_capacity(iters);
-        let mut stock_2t_times = Vec::with_capacity(iters);
-        let mut par_times = Vec::with_capacity(iters);
-        let mut last_wins = 0usize;
-        let mut last_t = PileupSummary::default();
-        let mut last_n = PileupSummary::default();
+                        Ok((
+                            summarize_cols(&scratch.t_cols),
+                            summarize_cols(&scratch.n_cols),
+                        ))
+                    },
+                )?;
+                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let wins = per_win.len();
+                let mut t_tot = PileupSummary::default();
+                let mut n_tot = PileupSummary::default();
+                for (ts, ns) in per_win {
+                    t_tot.covered_bases += ts.covered_bases;
+                    t_tot.total_depth += ts.total_depth;
+                    t_tot.total_del += ts.total_del;
+                    t_tot.total_ins += ts.total_ins;
+                    n_tot.covered_bases += ns.covered_bases;
+                    n_tot.total_depth += ns.total_depth;
+                    n_tot.total_del += ns.total_del;
+                    n_tot.total_ins += ns.total_ins;
+                }
+                Ok((elapsed_ms, wins, t_tot, n_tot))
+            };
 
-        for _ in 0..iters {
-            let (s1_ms, s1_t, s1_n) = run_stock_1t()?;
-            let (s2_ms, s2_t, s2_n) = run_stock_2t()?;
-            let (p_ms, wins, p_t, p_n) = run_paired_par()?;
+            let run_stock_1t = || -> io::Result<(f64, PileupSummary, PileupSummary)> {
+                let t0 = Instant::now();
+                let (_, ts) = run_stock_region_pileup(&bam_path, &t_index, &region, None)?;
+                let (_, ns) = run_stock_region_pileup(&norm_bam, &n_index, &region, None)?;
+                Ok((t0.elapsed().as_secs_f64() * 1000.0, ts, ns))
+            };
 
-            assert_eq!(
-                (p_t, p_n),
-                (s1_t, s1_n),
-                "PAIRED PARITY MISMATCH vs Stock 1T!"
+            let run_stock_2t = || -> io::Result<(f64, PileupSummary, PileupSummary)> {
+                let t0 = Instant::now();
+                let (ts_res, ns_res) = std::thread::scope(|s| {
+                    let h_t =
+                        s.spawn(|| run_stock_region_pileup(&bam_path, &t_index, &region, None));
+                    let h_n =
+                        s.spawn(|| run_stock_region_pileup(&norm_bam, &n_index, &region, None));
+                    (h_t.join().unwrap(), h_n.join().unwrap())
+                });
+                let (_, ts) = ts_res?;
+                let (_, ns) = ns_res?;
+                Ok((t0.elapsed().as_secs_f64() * 1000.0, ts, ns))
+            };
+
+            if warmup {
+                let _ = run_stock_2t()?;
+                let _ = run_paired_par()?;
+            }
+
+            let mut stock_1t_times = Vec::with_capacity(iters);
+            let mut stock_2t_times = Vec::with_capacity(iters);
+            let mut par_times = Vec::with_capacity(iters);
+            let mut last_wins = 0usize;
+            let mut last_t = PileupSummary::default();
+            let mut last_n = PileupSummary::default();
+
+            for _ in 0..iters {
+                let (s1_ms, s1_t, s1_n) = run_stock_1t()?;
+                let (s2_ms, s2_t, s2_n) = run_stock_2t()?;
+                let (p_ms, wins, p_t, p_n) = run_paired_par()?;
+
+                assert_eq!(
+                    (p_t, p_n),
+                    (s1_t, s1_n),
+                    "PAIRED PARITY MISMATCH vs Stock 1T!"
+                );
+                assert_eq!(
+                    (p_t, p_n),
+                    (s2_t, s2_n),
+                    "PAIRED PARITY MISMATCH vs Stock 2T!"
+                );
+
+                stock_1t_times.push(s1_ms);
+                stock_2t_times.push(s2_ms);
+                par_times.push(p_ms);
+                last_wins = wins;
+                last_t = p_t;
+                last_n = p_n;
+            }
+
+            let s1_med = median(stock_1t_times);
+            let s2_med = median(stock_2t_times);
+            let p_med = median(par_times);
+            let rss_str = peak_rss_mb()
+                .map(|m| format!("{m:.1} MB"))
+                .unwrap_or_else(|| "n/a".to_string());
+
+            println!(
+                "[stock paired {reg_str} | iters={iters} warmup={warmup}] 1T_seq_median={s1_med:.1} ms | 2T_concurrent_median={s2_med:.1} ms | tumor_depth={} (del={}, ins={}) | normal_depth={} (del={}, ins={})",
+                last_t.total_depth,
+                last_t.total_del,
+                last_t.total_ins,
+                last_n.total_depth,
+                last_n.total_del,
+                last_n.total_ins
             );
-            assert_eq!(
-                (p_t, p_n),
-                (s2_t, s2_n),
-                "PAIRED PARITY MISMATCH vs Stock 2T!"
+            println!(
+                "[paired MultiBamReader {reg_str} | {n_threads}T mode={io_mode:?} ({last_wins} joint wins) iters={iters}] median={p_med:.1} ms ({:.2}x vs Stock 1T, {:.2}x vs Stock 2T) | peak_rss={rss_str} | EXACT MATCH!",
+                s1_med / p_med,
+                s2_med / p_med
             );
-
-            stock_1t_times.push(s1_ms);
-            stock_2t_times.push(s2_ms);
-            par_times.push(p_ms);
-            last_wins = wins;
-            last_t = p_t;
-            last_n = p_n;
         }
-
-        let s1_med = median(stock_1t_times);
-        let s2_med = median(stock_2t_times);
-        let p_med = median(par_times);
-        let rss_str = peak_rss_mb()
-            .map(|m| format!("{m:.1} MB"))
-            .unwrap_or_else(|| "n/a".to_string());
-
-        println!(
-            "[stock paired {reg_str} | iters={iters} warmup={warmup}] 1T_seq_median={s1_med:.1} ms | 2T_concurrent_median={s2_med:.1} ms | tumor_depth={} (del={}, ins={}) | normal_depth={} (del={}, ins={})",
-            last_t.total_depth,
-            last_t.total_del,
-            last_t.total_ins,
-            last_n.total_depth,
-            last_n.total_del,
-            last_n.total_ins
-        );
-        println!(
-            "[paired MultiBamReader {reg_str} | {n_threads}T mode={io_mode:?} ({last_wins} joint wins) iters={iters}] median={p_med:.1} ms ({:.2}x vs Stock 1T, {:.2}x vs Stock 2T) | peak_rss={rss_str} | EXACT MATCH!",
-            s1_med / p_med,
-            s2_med / p_med
-        );
 
         if let Some(ref mreg_str) = verify_mpileup {
             let mreg: Region = mreg_str.parse()?;
@@ -618,8 +622,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let m1_med = median(m1_times);
             let mn_med = median(mn_times);
+            let rss_str = peak_rss_mb()
+                .map(|m| format!("{m:.1} MB"))
+                .unwrap_or_else(|| "n/a".to_string());
             println!(
-                "[MultiBamReader::par_pileup {mreg_str} | {last_wins} joint wins iters={iters}] 1T={m1_med:.1} ms vs {n_threads}T={mn_med:.1} ms ({:.2}x) | cols={} tumor_aligned={} normal_aligned={} | EXACT par_depth + 1T/{n_threads}T parity!",
+                "[MultiBamReader::par_pileup {mreg_str} | {last_wins} joint wins iters={iters}] 1T={m1_med:.1} ms vs {n_threads}T={mn_med:.1} ms ({:.2}x) | peak_rss={rss_str} | cols={} tumor_aligned={} normal_aligned={} | EXACT par_depth + 1T/{n_threads}T parity!",
                 m1_med / mn_med,
                 last_stats.0,
                 last_stats.1,

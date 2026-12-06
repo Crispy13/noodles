@@ -622,21 +622,75 @@ impl ParallelReader {
     /// Honors the reader's configured [`RecordFilter`] (to match `noodles_util::alignment::iter::Depth`
     /// / `samtools depth`, exclude `UNMAPPED | SECONDARY | QC_FAIL | DUPLICATE`).
     pub fn par_depth(&self, region: &Region) -> io::Result<Vec<u32>> {
-        let _ = self.require_index()?;
+        let index = self.require_index()?;
+        if self.cancel_token.is_cancelled() {
+            return Ok(Vec::new());
+        }
         let (_ref_id, start, end) = crate::planner::resolve_closed_region(&self.header, region)?;
         let region_start = start.get();
         let total_len = end.get() - region_start + 1;
-
-        let window_slices = self
-            .par_depth_windows(Some(std::slice::from_ref(region)), |task, depths| {
-                Ok((task.emit_range().0, depths.to_vec()))
-            })?;
-
         let mut out = vec![0u32; total_len];
-        for (win_start, slice) in window_slices {
-            let offset = win_start - region_start;
-            out[offset..offset + slice.len()].copy_from_slice(&slice);
+
+        self.source.advise_sequential();
+        let mut windows = plan_windows(
+            &self.header,
+            index,
+            Some(std::slice::from_ref(region)),
+            self.plan_config,
+        )?;
+        if windows.is_empty() {
+            return Ok(out);
         }
+        windows.sort_unstable_by_key(|w| w.window_index);
+
+        let mut work: Vec<(WindowTask, &mut [u32])> = Vec::with_capacity(windows.len());
+        let mut rest = out.as_mut_slice();
+        let mut cursor = region_start;
+        for task in windows {
+            let (win_start, win_end) = task.emit_range();
+            let gap = win_start.saturating_sub(cursor);
+            if gap > 0 {
+                let (_, after_gap) = rest.split_at_mut(gap);
+                rest = after_gap;
+                cursor += gap;
+            }
+            let len = win_end - win_start + 1;
+            let (slice, after) = rest.split_at_mut(len);
+            rest = after;
+            cursor += len;
+            work.push((task, slice));
+        }
+
+        work.sort_by(|a, b| {
+            b.0.estimated_comp_bytes
+                .cmp(&a.0.estimated_comp_bytes)
+                .then_with(|| a.0.window_index.cmp(&b.0.window_index))
+        });
+
+        let call_cancel = CancelToken::new();
+        self.install(|| {
+            work.par_iter_mut()
+                .map_init(
+                    || self.make_worker_stream(Some(&call_cancel)),
+                    |stream_res, (task, slice)| {
+                        let stream = match stream_res {
+                            Ok(s) => s,
+                            Err(e) => return Err(io::Error::new(e.kind(), e.to_string())),
+                        };
+                        let (win_start, win_end) = task.emit_range();
+                        let mut ws = WindowRecordStream { stream, task };
+                        let res = ws.for_each_record(|rec| {
+                            accumulate_record_depth(rec, win_start, win_end, slice)
+                        });
+                        if res.is_err() {
+                            call_cancel.cancel();
+                        }
+                        res
+                    },
+                )
+                .collect::<io::Result<()>>()
+        })?;
+
         Ok(out)
     }
 
@@ -732,6 +786,9 @@ impl ParallelReader {
         F: Fn(&mut T, &WindowTask, PileupColumn<'_>) -> io::Result<()> + Sync,
     {
         let index = self.require_index()?;
+        if self.cancel_token.is_cancelled() {
+            return Ok(Vec::new());
+        }
         self.source.advise_sequential();
         let windows = plan_windows_all(
             &self.header,
@@ -897,6 +954,9 @@ impl ParallelReader {
         F: Fn(&mut S, &WindowTask, &mut WindowRecordStream<'_>) -> io::Result<T> + Sync,
     {
         let index = self.require_index()?;
+        if self.cancel_token.is_cancelled() {
+            return Ok(Vec::new());
+        }
         self.source.advise_sequential();
         let windows = plan_windows(&self.header, index, regions, self.plan_config)?;
         let call_cancel = CancelToken::new();
@@ -948,6 +1008,9 @@ impl ParallelReader {
         Cons: FnMut(usize, T) -> io::Result<()> + Send,
     {
         let index = self.require_index()?;
+        if self.cancel_token.is_cancelled() {
+            return Ok(());
+        }
         self.source.advise_sequential();
         let mut windows = plan_windows(&self.header, index, regions, self.plan_config)?;
         windows.sort_unstable_by_key(|w| w.window_index);

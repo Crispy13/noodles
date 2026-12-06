@@ -15,8 +15,8 @@
 
   * bam-par/sync: Add O(1) BGZF member framing and deterministic 4-record
     structural synchronization for unindexed and unsorted BAMs
-    (`plan_unindexed_file`), bounded at `MAX_UNINDEXED_CHUNKS` (`512`) so huge
-    BAMs maintain bounded planning overhead.
+    (`plan_unindexed_file`), bounded at `MAX_UNINDEXED_CHUNKS` (`512`) with
+    forced CRC32 verification and mid-block `end_vpos` clamping during probing.
 
   * bam-par/planner: Support unified `.bai` and `.csi` indices, compressed
     byte-weighted whole-file partitioning, parallel coalesced BED scheduling
@@ -37,7 +37,8 @@
 
   * bam-par/pileup, reader: Add streaming `pysam`-style per-base column
     pileup engine (`PileupConfig`, `PileupColumn`, `PileupSegment`, `Indel`,
-    16-byte packed `SegmentEntry` with lazy `base()`/`qual()`, single-pass
+    16-byte packed `SegmentEntry` with inline `base`/`qual` + 2-bit
+    `indel_kind`, expired-read pruning before `max_depth` enforcement, single-pass
     `step_pos`/`flush_until`, fluent `ParallelReader::{pileup, pileup_regions}` /
     `PileupQuery`, `ParallelReaderBuilder::pileup_config`,
     `ParallelReader::{par_pileup, par_pileup_with, par_pileup_map,
@@ -47,9 +48,10 @@
   * bam-par/reader, planner, multi: Add high-level `ParallelReader` helpers
     (`open`, `par_for_each_record`, `par_fold_records`,
     `par_filter_map_records`, `par_reduce_records`, `par_query`,
-    `par_query_fold`, `par_query_filter_map`, `par_query_reduce`, `par_depth`,
-    `par_depth_windows`) and `WindowTask`/`MultiWindowTask` interval helpers
-    (`emit_range`, `emit_len`, `fetch_range`).
+    `par_query_fold`, `par_query_filter_map`, `par_query_reduce`, zero-copy
+    disjoint-slice `par_depth`, `par_depth_windows`) and
+    `WindowTask`/`MultiWindowTask` interval helpers (`emit_range`, `emit_len`,
+    `fetch_range`).
 
   * bam-par/ext, aux: Add `RecordRefExt` with zero-allocation single-pass CIGAR
     span/end (`alignment_span_fast`, `alignment_end_fast`) and zero-copy raw

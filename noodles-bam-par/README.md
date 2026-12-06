@@ -100,10 +100,10 @@ multi.par_pileup(&region, PileupConfig::default().with_min_base_quality(20), |co
 ```
 
 **Choosing the right pileup API** (on `WES_IL_N_1 chr20:1-20M`, `12T`):
-- **`pileup(...)` / `par_pileup*`** (`199.1 ms`, `8.46×` vs 1T): fluent `pysam`-style per-base columns (`base`, `qual`, `indel`, `RecordRef`) with 16-byte packed active segments and lazy base/qual decoding; **`2.49×`** faster than prior 12T Rayon-sharded `rust-htslib` baseline (`495.2 ms`) and **`15.5×`** faster than `rust-htslib set_threads(12)` (`3,085.5 ms`).
-- **`par_depth` / `par_depth_windows`** (`1 line`): `samtools depth` coverage without per-column active-read buffering.
+- **`pileup(...)` / `par_pileup*`** (**`153.4 ms`**, `7.95×` vs 1T `1,219.5 ms`, **`94.3 MB` RSS**): fluent `pysam`-style per-base columns (`base`, `qual`, `indel`, `RecordRef`) with 16-byte packed `SegmentEntry` (inline `base`/`qual`/2-bit `indel_kind`); **`3.23×`** faster than prior 12T Rayon-sharded `rust-htslib` baseline (`495.2 ms`) and **`20.1×`** faster than `rust-htslib set_threads(12)` (`3,085.5 ms`).
+- **`par_depth` / `par_depth_windows`** (`1 line`): zero-copy `samtools depth` coverage without per-column active-read buffering.
 - **`par_windows_with`** (`90.5 ms`, `9.63×` vs stock 1T `871.4 ms`): zero-copy custom read-centric loops (`5.47×` faster than prior 12T `rust-htslib` `pileup()` baseline).
-- **`MultiBamReader::par_pileup`** (`316.5 ms`, `8.09×` vs 1T `2,561.1 ms`): lockstep multi-sample `mpileup` over joint byte-balanced windows.
+- **`MultiBamReader::par_pileup`** (**`301.0 ms`**, `7.33×` vs 1T `2,205.0 ms`, **`299.4 MB` RSS**): lockstep multi-sample `mpileup` over joint byte-balanced windows.
 
 ## Fair Release Benchmarks (12T AMD Ryzen 7 5800X, CRC32 ON, Exact Parity Verified)
 
@@ -115,10 +115,10 @@ Both stock `noodles` and `noodles-bam-par` execute the **identical** counting lo
 | `NA12878.chrom20` — `--tlen 90-150` header pushdown (4,710 kept) | — | **`104.1 ms`** (`min 100.5 ms`) | **`2.86–2.97 GB/s`** comp |
 | `NA12878.mapped` (16.2 GB WGS, 172.7M reads, `--unindexed`) | — | **`9,164.3 ms` med** (`min 9,101.6 ms`) | `open: 1.1 ms` · **`9.2 MB` RSS** |
 | `WES_IL_N_1` (`chr20:1-20M`, depth=100.5M, `par_windows_with`) | `871.4 ms` (1T `query.read_record`) | **`90.5 ms`** (12T, 69 wins) | **`9.63×`** · exact 0-mismatch |
-| `WES_IL_N_1` (`chr20:1-20M`, `par_pileup` base+qual+indel) | `1,684.3 ms` (1T) / `495.2 ms` (prior 12T `rust-htslib` sharded) / `3,085.5 ms` (prior `htslib` `set_threads(12)`) | **`199.1 ms`** (12T, 69 wins) | **`8.46×`** vs 1T · **`1798.0 MB` RSS** · exact `par_depth` + 1T/12T parity (`5.41M` cols) |
+| `WES_IL_N_1` (`chr20:1-20M`, `par_pileup` base+qual+indel) | `1,219.5 ms` (1T) / `495.2 ms` (prior 12T `rust-htslib` sharded) / `3,085.5 ms` (prior `htslib` `set_threads(12)`) | **`153.4 ms`** (12T, 69 wins) | **`7.95×`** vs 1T · **`94.3 MB` RSS** · exact `par_depth` + 1T/12T parity (`5.41M` cols) |
 | `WES_IL_N_1` (10,000 BEDs, depth=11.66M) | `780.6 ms` (12T naive Rayon) | **`277.7 ms`** (7,886 coalesced tasks) | **`2.81×`** · exact parity |
 | Paired Tumor/Normal (`WES_IL_T_1` + `WES_IL_N_1`, 26.6 GB, `chr20:1-20M`) | `1,824.3 ms` (1T) / `1,183.9 ms` (2T) | **`207.4 ms`** (`MultiBamReader`, 61 wins) | **`8.80×`** vs 1T · **`5.71×`** vs 2T · exact match |
-| Paired Tumor/Normal `mpileup` (`MultiBamReader::par_pileup`, `chr20:1-20M`) | `2,561.1 ms` (1T) | **`316.5 ms`** (12T, 61 joint wins) | **`8.09×`** · `9.17M` cols · exact `par_depth` + 1T/12T parity |
+| Paired Tumor/Normal `mpileup` (`MultiBamReader::par_pileup`, `chr20:1-20M`) | `2,205.0 ms` (1T) | **`301.0 ms`** (12T, 61 joint wins) | **`7.33×`** · **`299.4 MB` RSS** · `9.17M` cols · exact `par_depth` + 1T/12T parity |
 | `WES_IL_N_1` (`--unmapped`, 0.7 MiB tail, 14,244 reads) | `23.9 ms` (1T `query_unmapped`) | **`19.6 ms`** (`scan=5.8 ms`) | **`1.22×`** · exact parity |
 | VCF variant REF/ALT count (`chrom20`, 1k / 10k / 50k sites) | `114.2` / `1,080.3` / `5,277.9 ms` (12T) | **`10.2` / `107.7` / `109.2 ms`** | **`11.2×` / `10.0×` / `48.4×`** vs 12T |
 | VCF variant REF/ALT count (`WES_IL_N_1`, 50,000 sites) | `3,198.7 ms` (12T naive Rayon) | **`3,045.5 ms`** (`par_fetch_regions`, 12T) | **`1.05×`** · **`148.7 MB` RSS** · exact parity |

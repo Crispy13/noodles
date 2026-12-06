@@ -402,6 +402,9 @@ impl MultiBamReader {
         Init: Fn() -> S + Sync,
         F: Fn(&mut S, &MultiWindowTask, &mut MultiWindowStreams<'_>) -> io::Result<T> + Sync,
     {
+        if self.readers.iter().any(|r| r.cancel_token().is_cancelled()) {
+            return Ok(Vec::new());
+        }
         for r in &self.readers {
             r.source_ref().advise_sequential();
         }
@@ -439,7 +442,7 @@ impl MultiBamReader {
                 .collect::<io::Result<Vec<(usize, T)>>>()
         };
 
-        let mut results = match self.readers[0].pool_ref() {
+        let mut results = match self.readers.iter().find_map(ParallelReader::pool_ref) {
             Some(pool) => pool.install(run),
             None => run(),
         }?;
@@ -464,6 +467,9 @@ impl MultiBamReader {
         Prod: Fn(&mut S, &MultiWindowTask, &mut MultiWindowStreams<'_>) -> io::Result<T> + Sync,
         Cons: FnMut(usize, T) -> io::Result<()> + Send,
     {
+        if self.readers.iter().any(|r| r.cancel_token().is_cancelled()) {
+            return Ok(());
+        }
         for r in &self.readers {
             r.source_ref().advise_sequential();
         }
@@ -471,7 +477,7 @@ impl MultiBamReader {
         let batch_cancel = CancelToken::new();
 
         run_ordered_bounded(
-            self.readers[0].pool_ref(),
+            self.readers.iter().find_map(ParallelReader::pool_ref),
             &windows,
             max_in_flight,
             &batch_cancel,
@@ -520,6 +526,9 @@ impl MultiBamReader {
         Init: Fn() -> T + Sync,
         F: Fn(&mut T, &MultiWindowTask, MultiPileupColumn<'_>) -> io::Result<()> + Sync,
     {
+        if self.readers.iter().any(|r| r.cancel_token().is_cancelled()) {
+            return Ok(Vec::new());
+        }
         for r in &self.readers {
             r.source_ref().advise_sequential();
         }
@@ -592,8 +601,9 @@ impl MultiBamReader {
                                     let Some(span) = rec.alignment_span_fast()? else {
                                         return Ok(());
                                     };
-                                    let align_end =
-                                        align_start.checked_add(span - 1).ok_or_else(|| {
+                                    let align_end = align_start
+                                        .checked_add(span.saturating_sub(1))
+                                        .ok_or_else(|| {
                                             io::Error::new(
                                                 io::ErrorKind::InvalidData,
                                                 "alignment end position overflow",
@@ -687,7 +697,7 @@ impl MultiBamReader {
                 .collect::<io::Result<Vec<(usize, T)>>>()
         };
 
-        let mut results = match self.readers[0].pool_ref() {
+        let mut results = match self.readers.iter().find_map(ParallelReader::pool_ref) {
             Some(pool) => pool.install(run),
             None => run(),
         }?;
