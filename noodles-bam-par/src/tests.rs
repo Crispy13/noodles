@@ -3962,3 +3962,259 @@ fn test_filter_corrupt_ref_id_rejected_and_early_cancel() -> io::Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn test_oracle_par_pileup_sites_parity() -> io::Result<()> {
+    let mut rng = TestRng::new(0xCAFE_BABE_1234_5678);
+    let contig_len = 800usize;
+    let header = sam::Header::builder()
+        .add_reference_sequence(
+            "chr1",
+            Map::<ReferenceSequence>::new(NonZero::new(contig_len).unwrap()),
+        )
+        .build();
+
+    for trial in 0..20 {
+        let mut records = Vec::new();
+        for idx in 0..90 {
+            let pos = Position::try_from(rng.gen_range(contig_len - 70) + 1).unwrap();
+            records.push(build_random_read(
+                &mut rng,
+                &format!("sp_{trial}_{idx}"),
+                Some(0),
+                Some(pos),
+                None,
+                None,
+                contig_len,
+            )?);
+        }
+        records.sort_by_key(|r| r.alignment_start().map(usize::from).unwrap_or(usize::MAX));
+
+        let fix = TempBamFixture::create(&header, &records, true)?;
+        let min_bq = [0u8, 15, 30][trial % 3];
+        let skip_empty = trial % 2 == 0;
+        let filter = if trial % 3 == 0 {
+            RecordFilter::mapped_primary()
+        } else {
+            RecordFilter::all()
+        };
+
+        // Generate clustered 1-bp sites + overlapping/duplicate short intervals.
+        let mut site_regions = Vec::new();
+        let mut target_mask = vec![false; contig_len + 1];
+        for _ in 0..25 {
+            let a = rng.gen_range(contig_len - 20) + 1;
+            for off in [0usize, 2, 7] {
+                let p = (a + off).min(contig_len);
+                let pos = Position::try_from(p).unwrap();
+                site_regions.push(Region::new("chr1", pos..=pos));
+                target_mask[p] = true;
+            }
+            if trial % 4 == 0 {
+                let b = (a + 5).min(contig_len);
+                let p1 = Position::try_from(a).unwrap();
+                let p2 = Position::try_from(b).unwrap();
+                site_regions.push(Region::new("chr1", p1..=p2));
+                for flag in &mut target_mask[a..=b] {
+                    *flag = true;
+                }
+            }
+        }
+
+        let pcfg = PlanConfig::default()
+            .with_target_chunk_bytes([64, 128, 256][trial % 3])
+            .with_merge_gap_bytes([0, 64, 1024][trial % 3]);
+        let cfg = PileupConfig::default()
+            .with_max_depth(10_000)
+            .with_min_base_quality(min_bq)
+            .with_skip_empty(skip_empty);
+
+        let par = ParallelReader::builder(&fix.bam_path)
+            .threads(4)
+            .filter(filter)
+            .plan_config(pcfg)
+            .build()?;
+
+        let parts = par.par_pileup_sites(&site_regions, cfg, Vec::new, |acc, col| {
+            assert!(
+                target_mask[col.pos()],
+                "par_pileup_sites emitted non-target pos {}",
+                col.pos()
+            );
+            acc.push(OracleWindowCol {
+                pos: col.pos(),
+                segments: collect_col_segments(&col),
+            });
+            Ok(())
+        })?;
+        let got: Vec<OracleWindowCol> = parts.into_iter().flatten().collect();
+        for w in got.windows(2) {
+            assert!(
+                w[0].pos < w[1].pos,
+                "duplicate or unsorted site {}",
+                w[0].pos
+            );
+        }
+
+        let filtered_records: Vec<RecordBuf> = records
+            .iter()
+            .filter(|r| {
+                filter.matches_decoded(
+                    r.flags(),
+                    r.mapping_quality(),
+                    r.reference_sequence_id(),
+                    r.sequence().as_ref().len(),
+                    r.template_length(),
+                )
+            })
+            .cloned()
+            .collect();
+        let exp_all = oracle_pileup_window(&filtered_records, 1, contig_len, cfg);
+        let expected: Vec<OracleWindowCol> = (1..=contig_len)
+            .filter(|&p| target_mask[p])
+            .filter_map(|p| {
+                let segs = exp_all.get(&p).cloned().unwrap_or_default();
+                if !segs.is_empty() || !skip_empty {
+                    Some(OracleWindowCol {
+                        pos: p,
+                        segments: segs,
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(got, expected, "par_pileup_sites trial {trial} mismatch");
+
+        // Also exercise tight `max_depth` caps cleanly.
+        let capped_cfg = cfg.with_max_depth([1, 2, 3][trial % 3]);
+        let _ = par.par_pileup_sites(
+            &site_regions,
+            capped_cfg,
+            || (),
+            |_, col| {
+                assert!(col.depth() <= capped_cfg.max_depth);
+                Ok(())
+            },
+        )?;
+    }
+
+    Ok(())
+}
+
+#[test]
+fn test_block_stream_32k_seek_handles_large_bgzf_blocks() -> io::Result<()> {
+    let mut rng = TestRng::new(0x5544_3322_1100_9988);
+    let contig_len = 100_000usize;
+    let header = sam::Header::builder()
+        .add_reference_sequence(
+            "chr1",
+            Map::<ReferenceSequence>::new(NonZero::new(contig_len).unwrap()),
+        )
+        .build();
+
+    // High-entropy sequence + quality ensures BGZF blocks exceed 32 KiB compressed (~45 KiB).
+    let read_len = 500usize;
+    let mut records = Vec::new();
+    for i in 0..160usize {
+        let mut seq = Vec::with_capacity(read_len);
+        let mut qual = Vec::with_capacity(read_len);
+        for _ in 0..read_len {
+            seq.push(b"ACGT"[rng.gen_range(4)]);
+            qual.push((rng.gen_range(40) + 2) as u8);
+        }
+        records.push(
+            RecordBuf::builder()
+                .set_name(format!("r_{i}"))
+                .set_flags(Flags::empty())
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::try_from(i * 100 + 1).unwrap())
+                .set_mapping_quality(MappingQuality::new(60).unwrap())
+                .set_cigar([Op::new(Kind::Match, read_len)].into_iter().collect())
+                .set_sequence(Sequence::from(seq))
+                .set_quality_scores(QualityScores::from(qual))
+                .build(),
+        );
+    }
+
+    let fix = TempBamFixture::create(&header, &records, true)?;
+    let par = ParallelReader::builder(&fix.bam_path).threads(2).build()?;
+    let idx = par.index().unwrap();
+    let chunks = noodles_csi::BinningIndex::query(
+        idx,
+        0,
+        (Position::try_from(5000).unwrap()..=Position::try_from(5000).unwrap()).into(),
+    )?;
+    assert!(!chunks.is_empty());
+
+    let mut stream = par.make_worker_stream(None)?;
+    let mut seen = 0usize;
+    for c in &chunks {
+        // Force initial read-ahead <= 32 KiB even when the BGZF member exceeds 32 KiB compressed.
+        let tiny_hint = c.start().compressed().saturating_add(1024);
+        stream.stream_raw_while_with_hint(c.start(), c.end(), tiny_hint, |_, _| {
+            seen += 1;
+            Ok(true)
+        })?;
+    }
+    assert!(seen > 0);
+    Ok(())
+}
+
+#[test]
+fn test_pooled_streams_reuse_and_plan_regions_adds_no_bytes() -> io::Result<()> {
+    let header = make_coord_sorted_header();
+    let records = make_synthetic_records(false);
+    let fix = TempBamFixture::create(&header, &records, true)?;
+
+    // Cluster multiple 1-bp sites inside the same 16 kb bin with tiny `target_chunk_bytes = 64`:
+    // `adds_no_bytes` must coalesce sites sharing the same compressed span instead of splitting 1-per-site.
+    let sites: Vec<Region> = [100usize, 103, 115, 200, 250, 300]
+        .into_iter()
+        .map(|p| {
+            let pos = Position::try_from(p).unwrap();
+            Region::new("chr1", pos..=pos)
+        })
+        .collect();
+    let tasks = crate::plan_regions(
+        &header,
+        crate::discover_associated_index(&fix.bam_path)?
+            .as_ref()
+            .unwrap(),
+        &sites,
+        PlanConfig::default().with_target_chunk_bytes(64),
+    )?;
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].targets.len(), sites.len());
+
+    // Simulate an error in one pooled call, then verify subsequent calls on the same ParallelReader
+    // recover cleanly with identical results.
+    let par = ParallelReader::builder(&fix.bam_path)
+        .threads(4)
+        .filter(RecordFilter::mapped_primary())
+        .plan_config(PlanConfig::default().with_target_chunk_bytes(128))
+        .build()?;
+    let reg: Region = "chr1:1-50000".parse().unwrap();
+    let expected = par.par_depth(&reg)?;
+
+    let err = par.par_fetch_regions(&sites, |_, _| -> io::Result<()> {
+        Err(io::Error::other("simulated worker failure"))
+    });
+    assert!(err.is_err());
+
+    let after_err = par.par_depth(&reg)?;
+    assert_eq!(after_err, expected);
+
+    let site_depths: Vec<(usize, usize)> = par
+        .par_pileup_sites(&sites, PileupConfig::default(), Vec::new, |acc, col| {
+            acc.push((col.pos(), col.aligned_depth()));
+            Ok(())
+        })?
+        .into_iter()
+        .flatten()
+        .collect();
+    for (p, ad) in site_depths {
+        assert_eq!(ad as u32, expected[p - 1]);
+    }
+    Ok(())
+}

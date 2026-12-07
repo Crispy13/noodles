@@ -16,18 +16,20 @@
 //! | One large region (`pysam`-style column pileup) | [`ParallelReader::pileup`] / [`ParallelReader::par_pileup`] | Byte-balanced windows, 16B `SegmentEntry` |
 //! | One large region (coverage depth only) | [`ParallelReader::par_depth`] | Single dense `Vec<u32>`, no active-read buffering |
 //! | Many BED intervals or batched VCF sites (counting bases/REF/ALT, skipping gaps) | [`ParallelReader::par_fetch_regions`] | Byte-coalesced BGZF sweep, zero-copy `RecordRef`, skips gap bases |
+//! | Clustered VCF sites needing [`PileupColumn`] without manual batching | [`ParallelReader::par_pileup_sites`] | Auto-coalesces sites, skips non-hitting read copies, jumps gap bases |
 //! | Many batched regions needing full [`PileupColumn`] | [`ParallelReader::pileup_regions`] / [`ParallelReader::par_pileup_windows`] | One parallel pass over all batches (never loop `par_pileup`) |
 //! | Paired Tumor/Normal or cohort `mpileup` | [`MultiBamReader::par_pileup`] / [`MultiBamReader::par_pileup_windows`] | Joint compressed-byte window balance across BAMs |
 //!
 //! # Performance Checklist (Avoid Common Traps)
 //!
-//! 1. **Build [`ParallelReader`] once and reuse it** — `open`/`build` parses `.bai`/`.csi` from disk.
+//! 1. **Build [`ParallelReader`] once and reuse it** — `open`/`build` parses `.bai`/`.csi` from disk, and reusing the reader keeps worker [`BlockStream`] & `PileupEngine` pools warm across queries.
 //! 2. **Never call `par_pileup(&batch)` or `par_query(&batch)` inside a loop** — small `<16 kb`
-//!    batches get no intra-batch parallelism and re-allocate worker buffers every call. Pass the
-//!    entire `&[Region]` slice once to [`ParallelReader::par_fetch_regions`] or
-//!    [`ParallelReader::par_pileup_windows`].
-//! 3. **Pre-batch nearby VCF sites (`2–10 kb` windows)** on deep exons/hotspots, and prefer
-//!    [`ParallelReader::par_fetch_regions`] when skipping non-target gap coordinates (`101`, `102`).
+//!    batches get no intra-batch parallelism and waste scheduling overhead. Pass the entire
+//!    `&[Region]` slice once to [`ParallelReader::par_fetch_regions`],
+//!    [`ParallelReader::par_pileup_sites`], or [`ParallelReader::par_pileup_windows`].
+//! 3. **Prefer [`ParallelReader::par_pileup_sites`] or [`ParallelReader::par_fetch_regions`]** when
+//!    skipping non-target gap coordinates (`101`, `102`), and pre-batch clustered VCF sites
+//!    (`2–10 kb`) for peak zero-copy throughput on `par_fetch_regions`.
 //! 4. **Keep BGZF CRC32 enabled (`verify_crc(true)`, the default)** in production to preserve
 //!    end-to-end decompression integrity checks.
 //!
@@ -185,7 +187,7 @@
 //! All **9 optimizations**, ranked by measured runtime reduction:
 //!
 //! 1. **End-to-end per-core pipeline (`−84%`, `6.22×` whole-BAM 12T scalar)**: Eliminates the serial consumer thread and cross-thread queue churn; I/O, `libdeflate` inflate+CRC32, validation, filtering, and callbacks run per core (`chrom20` 12T: `1,214.7 ms -> 195.3 ms`; `16.2 GB` WGS unindexed: `9.1 s` / `9.2 MB` RSS).
-//! 2. **Compressed-byte-weighted windows + reusable `scratch` + 16B column pileup (`3.10×–3.33×` vs 12T `rust-htslib`, `3.43×–3.63×` paired `mpileup`)**: Splits pileup and [`MultiBamReader`] cohorts by compressed bytes instead of fixed bp, packs `base`/`qual`/2-bit `indel_kind` inline in 16-byte `SegmentEntry` (`WES chr20:1-20M`: `162.8 ms` vs `505.2–542.9 ms` 12T Rayon `rust-htslib`), and reuses per-thread buffers (`204 ms -> 101 ms`).
+//! 2. **Compressed-byte-weighted windows + pooled workers + 16B column pileup (`2.53×` dense vs pre-opened 12T `rust-htslib`, `3.94×` batched hotspot VCF)**: Splits pileup and [`MultiBamReader`] cohorts by compressed bytes instead of fixed bp, pools warm worker streams & engines, jumps gap bases in [`ParallelReader::par_pileup_sites`], and packs `base`/`qual`/2-bit `indel_kind` inline in 16-byte `SegmentEntry` (`WES chr20:1-20M`: `159.3 ms` vs `403.6 ms` pre-opened 12T `rust-htslib`).
 //! 3. **Parallel `.bai`/`.csi` planning, LPT scheduling & zero-gap BED coalescing (`−64%`, `2.81×` on 10k BEDs)**: Queries indices in parallel, schedules largest chunks first (LPT) to prevent tail stragglers, and merges nearby BED intervals into one BGZF sweep (`781 ms -> 277.7 ms`).
 //! 4. **Adaptive `64–256 KiB` L2-resident `pread` vs `mmap` (`−62%` vs `mmap` on 16.2 GB WGS)**: Fits hot worker buffers inside L2 cache (`~8–9 MB` RSS vs `13.15 GB` mapped RSS), avoids multi-GB minor page-fault/dTLB shootdowns, and clamps read-ahead to region spans (`--tlen 90-150`: `104.1 ms`, `min 100.5 ms` = `2.97 GB/s`).
 //! 5. **Zero-allocation raw CIGAR & O(1) raw `aux_*` scanning ([`RecordRefExt`], `−29%` on CIGAR-heavy loops)**: `alignment_end_fast()` reads packed 4-byte CIGAR words inline (1-op fast path + AVX2 8-op path; no `Box<dyn Cigar>` heap allocation; `1,216 ms -> 862 ms`) and `aux_*()` skips tags in O(1) pointer steps with SIMD NUL scan.

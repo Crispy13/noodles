@@ -1,10 +1,14 @@
 //! High-level Rayon-backed parallel BAM reader (`ParallelReader`).
 
 use std::{
+    fmt,
     fs::File,
     io,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use noodles_bam::{self as bam, Index as BamIndex, RecordRef, bai};
@@ -22,11 +26,13 @@ use crate::{
     pileup::{PileupColumn, PileupConfig, PileupEngine},
     planner::{
         ByteChunk, PlanConfig, RegionTask, WindowTask, find_unmapped_start_vpos, plan_regions,
-        plan_whole_file_with_tail_sync, plan_windows, plan_windows_all,
+        plan_regions_for_sites, plan_whole_file_with_tail_sync, plan_windows, plan_windows_all,
     },
     progress::{CancelToken, Progress},
     sync::plan_unindexed_range,
 };
+
+const MAX_POOLED_WORKERS: usize = 32;
 
 /// Builder for configuring a [`ParallelReader`].
 #[derive(Debug)]
@@ -209,7 +215,59 @@ impl ParallelReaderBuilder {
             cancel_token: self.cancel_token.unwrap_or_default(),
             progress: self.progress,
             pool,
+            stream_pool: Mutex::new(Vec::new()),
+            pileup_pool: Mutex::new(Vec::new()),
         })
+    }
+}
+
+struct PooledStream<'a> {
+    pool: &'a Mutex<Vec<BlockStream>>,
+    default_filter: RecordFilter,
+    stream: Option<BlockStream>,
+}
+
+impl PooledStream<'_> {
+    #[inline]
+    fn get_mut(&mut self) -> &mut BlockStream {
+        self.stream.as_mut().expect("pooled stream present")
+    }
+}
+
+impl Drop for PooledStream<'_> {
+    fn drop(&mut self) {
+        if let Some(mut stream) = self.stream.take() {
+            stream.set_call_cancel(None);
+            stream.set_filter(self.default_filter);
+            let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.len() < MAX_POOLED_WORKERS {
+                guard.push(stream);
+            }
+        }
+    }
+}
+
+struct PooledPileupEngine<'a> {
+    pool: &'a Mutex<Vec<PileupEngine>>,
+    engine: Option<PileupEngine>,
+}
+
+impl PooledPileupEngine<'_> {
+    #[inline]
+    fn get_mut(&mut self) -> &mut PileupEngine {
+        self.engine.as_mut().expect("pooled pileup engine present")
+    }
+}
+
+impl Drop for PooledPileupEngine<'_> {
+    fn drop(&mut self) {
+        if let Some(mut engine) = self.engine.take() {
+            engine.clear_active(8_192);
+            let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.len() < MAX_POOLED_WORKERS {
+                guard.push(engine);
+            }
+        }
     }
 }
 
@@ -254,7 +312,6 @@ impl ParallelReaderBuilder {
 /// # let _ = (total_reads, unmapped_batches);
 /// # Ok::<_, std::io::Error>(())
 /// ```
-#[derive(Debug)]
 pub struct ParallelReader {
     source: BlockSource,
     file_len: u64,
@@ -269,6 +326,21 @@ pub struct ParallelReader {
     cancel_token: CancelToken,
     progress: Option<Arc<Progress>>,
     pool: Option<rayon::ThreadPool>,
+    stream_pool: Mutex<Vec<BlockStream>>,
+    pileup_pool: Mutex<Vec<PileupEngine>>,
+}
+
+impl fmt::Debug for ParallelReader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ParallelReader")
+            .field("file_len", &self.file_len)
+            .field("io_mode", &self.io_mode)
+            .field("verify_crc", &self.verify_crc)
+            .field("filter", &self.filter)
+            .field("plan_config", &self.plan_config)
+            .field("pileup_config", &self.pileup_config)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ParallelReader {
@@ -388,6 +460,129 @@ impl ParallelReader {
         )
     }
 
+    fn checkout_stream(&self, call_cancel: Option<&CancelToken>) -> io::Result<PooledStream<'_>> {
+        let popped = self
+            .stream_pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop();
+        let stream = match popped {
+            Some(mut s) => {
+                s.set_call_cancel(call_cancel.cloned());
+                s.set_filter(self.filter);
+                s
+            }
+            None => self.make_worker_stream(call_cancel)?,
+        };
+        Ok(PooledStream {
+            pool: &self.stream_pool,
+            default_filter: self.filter,
+            stream: Some(stream),
+        })
+    }
+
+    fn checkout_pileup_engine(&self) -> PooledPileupEngine<'_> {
+        let popped = self
+            .pileup_pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop();
+        PooledPileupEngine {
+            pool: &self.pileup_pool,
+            engine: Some(popped.unwrap_or_else(PileupEngine::new)),
+        }
+    }
+
+    fn worker_count(&self, len: usize) -> usize {
+        if len == 0 {
+            return 0;
+        }
+        let max_t = self.pool.as_ref().map_or_else(
+            rayon::current_num_threads,
+            rayon::ThreadPool::current_num_threads,
+        );
+        max_t.min(len).max(1)
+    }
+
+    fn run_pooled_tasks<T, Init, Work, RunTask>(
+        &self,
+        len: usize,
+        init: &Init,
+        with_engine: bool,
+        call_cancel: &CancelToken,
+        run_task: RunTask,
+    ) -> io::Result<Vec<(usize, T)>>
+    where
+        T: Send,
+        Init: Fn() -> Work + Sync,
+        RunTask: Fn(
+                &mut Work,
+                Option<&mut PileupEngine>,
+                &mut BlockStream,
+                usize,
+            ) -> io::Result<(usize, T)>
+            + Sync,
+    {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let n_workers = self.worker_count(len);
+        let stride = if len > n_workers.saturating_mul(8) {
+            4
+        } else {
+            1
+        };
+        let next_idx = AtomicUsize::new(0);
+
+        let per_worker = self.install(|| {
+            (0..n_workers)
+                .into_par_iter()
+                .map(|_| -> io::Result<Vec<(usize, T)>> {
+                    let mut stream_guard = self.checkout_stream(Some(call_cancel))?;
+                    let mut engine_guard = with_engine.then(|| self.checkout_pileup_engine());
+                    let mut state = init();
+                    let mut local = Vec::new();
+                    loop {
+                        if self.cancel_token.is_cancelled() || call_cancel.is_cancelled() {
+                            break;
+                        }
+                        let start = next_idx.fetch_add(stride, Ordering::Relaxed);
+                        if start >= len {
+                            break;
+                        }
+                        let end = start.saturating_add(stride).min(len);
+                        for idx in start..end {
+                            if call_cancel.is_cancelled() {
+                                break;
+                            }
+                            let res = run_task(
+                                &mut state,
+                                engine_guard.as_mut().map(PooledPileupEngine::get_mut),
+                                stream_guard.get_mut(),
+                                idx,
+                            );
+                            match res {
+                                Ok(item) => local.push(item),
+                                Err(e) => {
+                                    call_cancel.cancel();
+                                    return Err(e);
+                                }
+                            }
+                        }
+                    }
+                    Ok(local)
+                })
+                .collect::<io::Result<Vec<_>>>()
+        })?;
+
+        let total: usize = per_worker.iter().map(Vec::len).sum();
+        let mut out = Vec::with_capacity(total);
+        for mut part in per_worker {
+            out.append(&mut part);
+        }
+        Ok(out)
+    }
+
     fn plan_whole_file_chunks(&self, cancel: &CancelToken) -> io::Result<Vec<ByteChunk>> {
         let eof_c = self.file_len.min((1u64 << 48) - 1);
         let eof_vpos = VirtualPosition::new(eof_c, 0).unwrap_or(VirtualPosition::MAX);
@@ -435,32 +630,18 @@ impl ParallelReader {
         self.source.advise_sequential();
         let chunks = self.plan_whole_file_chunks(&self.cancel_token)?;
         let call_cancel = CancelToken::new();
-        let mut results = self.install(|| {
-            chunks
-                .par_iter()
-                .map_init(
-                    || {
-                        self.make_worker_stream(Some(&call_cancel))
-                            .map(|stream| (init(), stream))
-                    },
-                    |ws_res, chunk| {
-                        let (state, stream) = match ws_res {
-                            Ok(pair) => pair,
-                            Err(e) => return Err(io::Error::new(e.kind(), e.to_string())),
-                        };
-                        let mut cs = ChunkStream {
-                            stream,
-                            chunk: *chunk,
-                        };
-                        let res = f(state, chunk.chunk_index, &mut cs);
-                        if res.is_err() {
-                            call_cancel.cancel();
-                        }
-                        Ok((chunk.chunk_index, res?))
-                    },
-                )
-                .collect::<io::Result<Vec<(usize, T)>>>()
-        })?;
+        let mut results = self.run_pooled_tasks(
+            chunks.len(),
+            &init,
+            false,
+            &call_cancel,
+            |state, _, stream, i| {
+                let chunk = chunks[i];
+                let mut cs = ChunkStream { stream, chunk };
+                let val = f(state, chunk.chunk_index, &mut cs)?;
+                Ok((chunk.chunk_index, val))
+            },
+        )?;
 
         results.sort_unstable_by_key(|(idx, _)| *idx);
         Ok(results.into_iter().map(|(_, v)| v).collect())
@@ -700,27 +881,35 @@ impl ParallelReader {
                 .then_with(|| a.0.window_index.cmp(&b.0.window_index))
         });
 
+        let n_workers = self.worker_count(work.len());
+        let mut buckets: Vec<Vec<(WindowTask, &mut [u32])>> =
+            (0..n_workers).map(|_| Vec::new()).collect();
+        for (i, item) in work.into_iter().enumerate() {
+            buckets[i % n_workers].push(item);
+        }
+
         let call_cancel = CancelToken::new();
         self.install(|| {
-            work.par_iter_mut()
-                .map_init(
-                    || self.make_worker_stream(Some(&call_cancel)),
-                    |stream_res, (task, slice)| {
-                        let stream = match stream_res {
-                            Ok(s) => s,
-                            Err(e) => return Err(io::Error::new(e.kind(), e.to_string())),
-                        };
+            buckets
+                .into_par_iter()
+                .map(|bucket| -> io::Result<()> {
+                    let mut stream_guard = self.checkout_stream(Some(&call_cancel))?;
+                    let stream = stream_guard.get_mut();
+                    for (task, slice) in bucket {
                         let (win_start, win_end) = task.emit_range();
-                        let mut ws = WindowRecordStream { stream, task };
-                        let res = ws.for_each_record(|rec| {
+                        let mut ws = WindowRecordStream {
+                            stream,
+                            task: &task,
+                        };
+                        if let Err(e) = ws.for_each_record(|rec| {
                             accumulate_record_depth(rec, win_start, win_end, slice)
-                        });
-                        if res.is_err() {
+                        }) {
                             call_cancel.cancel();
+                            return Err(e);
                         }
-                        res
-                    },
-                )
+                    }
+                    Ok(())
+                })
                 .collect::<io::Result<()>>()
         })?;
 
@@ -859,32 +1048,71 @@ impl ParallelReader {
             !config.skip_empty,
         )?;
         let call_cancel = CancelToken::new();
-        let mut results = self.install(|| {
-            windows
-                .par_iter()
-                .map_init(
-                    || {
-                        self.make_worker_stream(Some(&call_cancel))
-                            .map(|stream| (PileupEngine::new(), stream))
-                    },
-                    |ws_res, task| {
-                        let (engine, stream) = match ws_res {
-                            Ok(pair) => pair,
-                            Err(e) => return Err(io::Error::new(e.kind(), e.to_string())),
-                        };
-                        let mut ws = WindowRecordStream { stream, task };
-                        let mut acc = init();
-                        let res =
-                            engine.run_window(task, &mut ws, config, |col| f(&mut acc, task, col));
-                        if res.is_err() {
-                            call_cancel.cancel();
-                        }
-                        res?;
-                        Ok((task.window_index, acc))
-                    },
-                )
-                .collect::<io::Result<Vec<(usize, T)>>>()
-        })?;
+        let mut results = self.run_pooled_tasks(
+            windows.len(),
+            &init,
+            true,
+            &call_cancel,
+            |acc, engine_opt, stream, i| {
+                let task = &windows[i];
+                let engine = engine_opt.expect("pileup engine pooled");
+                let mut ws = WindowRecordStream { stream, task };
+                engine.run_window(task, &mut ws, config, |col| f(acc, task, col))?;
+                let val = std::mem::replace(acc, init());
+                Ok((task.window_index, val))
+            },
+        )?;
+
+        results.sort_unstable_by_key(|(idx, _)| *idx);
+        Ok(results.into_iter().map(|(_, v)| v).collect())
+    }
+
+    /// Streams per-base [`PileupColumn`]s only at the requested target `sites` in parallel,
+    /// coalescing nearby sites via [`plan_regions`] and jumping directly across gap coordinates.
+    ///
+    /// Overlapping or duplicate input intervals in `sites` are merged into strictly disjoint spans
+    /// so every covered coordinate is visited at most once, and results are returned in
+    /// deterministic genomic order.
+    ///
+    /// # Performance
+    ///
+    /// Unlike [`Self::par_pileup_windows`], callers can pass raw clustered VCF coordinates directly
+    /// without manual batching: nearby sites sharing BGZF blocks inflate once, non-overlapping reads
+    /// are skipped without copying [`crate::RawRecord`]s, and `PileupEngine` jumps straight from one
+    /// target position to the next without stepping intervening gap bases.
+    pub fn par_pileup_sites<T, Init, F>(
+        &self,
+        sites: &[Region],
+        config: PileupConfig,
+        init: Init,
+        f: F,
+    ) -> io::Result<Vec<T>>
+    where
+        T: Send,
+        Init: Fn() -> T + Sync,
+        F: Fn(&mut T, PileupColumn<'_>) -> io::Result<()> + Sync,
+    {
+        let index = self.require_index()?;
+        if self.cancel_token.is_cancelled() || sites.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.source.advise_random();
+        let tasks =
+            self.install(|| plan_regions_for_sites(&self.header, index, sites, self.plan_config))?;
+        let call_cancel = CancelToken::new();
+        let mut results = self.run_pooled_tasks(
+            tasks.len(),
+            &init,
+            true,
+            &call_cancel,
+            |acc, engine_opt, stream, i| {
+                let task = &tasks[i];
+                let engine = engine_opt.expect("pileup engine pooled");
+                engine.run_region_task_sites(task, stream, config, |col| f(acc, col))?;
+                let val = std::mem::replace(acc, init());
+                Ok((task.task_index, val))
+            },
+        )?;
 
         results.sort_unstable_by_key(|(idx, _)| *idx);
         Ok(results.into_iter().map(|(_, v)| v).collect())
@@ -969,29 +1197,18 @@ impl ParallelReader {
         let tasks =
             self.install(|| plan_regions(&self.header, index, regions, self.plan_config))?;
         let call_cancel = CancelToken::new();
-        let mut results = self.install(|| {
-            tasks
-                .par_iter()
-                .map_init(
-                    || {
-                        self.make_worker_stream(Some(&call_cancel))
-                            .map(|stream| (init(), stream))
-                    },
-                    |ws_res, task| {
-                        let (state, stream) = match ws_res {
-                            Ok(pair) => pair,
-                            Err(e) => return Err(io::Error::new(e.kind(), e.to_string())),
-                        };
-                        let mut rs = RegionRecordStream { stream, task };
-                        let res = f(state, task, &mut rs);
-                        if res.is_err() {
-                            call_cancel.cancel();
-                        }
-                        Ok((task.task_index, res?))
-                    },
-                )
-                .collect::<io::Result<Vec<(usize, T)>>>()
-        })?;
+        let mut results = self.run_pooled_tasks(
+            tasks.len(),
+            &init,
+            false,
+            &call_cancel,
+            |state, _, stream, i| {
+                let task = &tasks[i];
+                let mut rs = RegionRecordStream { stream, task };
+                let val = f(state, task, &mut rs)?;
+                Ok((task.task_index, val))
+            },
+        )?;
 
         results.sort_unstable_by_key(|(idx, _)| *idx);
         Ok(results.into_iter().map(|(_, v)| v).collect())
@@ -1031,29 +1248,18 @@ impl ParallelReader {
         self.source.advise_sequential();
         let windows = plan_windows(&self.header, index, regions, self.plan_config)?;
         let call_cancel = CancelToken::new();
-        let mut results = self.install(|| {
-            windows
-                .par_iter()
-                .map_init(
-                    || {
-                        self.make_worker_stream(Some(&call_cancel))
-                            .map(|stream| (init(), stream))
-                    },
-                    |ws_res, task| {
-                        let (state, stream) = match ws_res {
-                            Ok(pair) => pair,
-                            Err(e) => return Err(io::Error::new(e.kind(), e.to_string())),
-                        };
-                        let mut ws = WindowRecordStream { stream, task };
-                        let res = f(state, task, &mut ws);
-                        if res.is_err() {
-                            call_cancel.cancel();
-                        }
-                        Ok((task.window_index, res?))
-                    },
-                )
-                .collect::<io::Result<Vec<(usize, T)>>>()
-        })?;
+        let mut results = self.run_pooled_tasks(
+            windows.len(),
+            &init,
+            false,
+            &call_cancel,
+            |state, _, stream, i| {
+                let task = &windows[i];
+                let mut ws = WindowRecordStream { stream, task };
+                let val = f(state, task, &mut ws)?;
+                Ok((task.window_index, val))
+            },
+        )?;
 
         results.sort_unstable_by_key(|(idx, _)| *idx);
         Ok(results.into_iter().map(|(_, v)| v).collect())
@@ -1270,11 +1476,19 @@ impl RegionRecordStream<'_> {
         F: FnMut(usize, &[u8], &RecordRef<'_>) -> io::Result<()>,
     {
         let task = self.task;
-        let task_end_hint_c = task
+        let first_c = task
+            .bgzf_chunks
+            .first()
+            .map(|c| c.start().compressed())
+            .unwrap_or(0);
+        let last_c = task
             .bgzf_chunks
             .last()
             .map(|c| c.end().compressed())
             .unwrap_or(0);
+        let task_end_hint_c = first_c
+            .saturating_add(task.estimated_comp_bytes)
+            .min(last_c);
         let mut cursor_idx = 0usize;
 
         for bgzf_chunk in &task.bgzf_chunks {
@@ -1379,12 +1593,26 @@ impl WindowRecordStream<'_> {
         let task = self.task;
         let fetch_start = task.fetch_interval.start().unwrap_or(Position::MIN);
         let fetch_end = task.fetch_interval.end().unwrap_or(Position::MAX);
-        stream_interval_records(
+        let first_c = task
+            .bgzf_chunks
+            .first()
+            .map(|c| c.start().compressed())
+            .unwrap_or(0);
+        let last_c = task
+            .bgzf_chunks
+            .last()
+            .map(|c| c.end().compressed())
+            .unwrap_or(0);
+        let hint_c = first_c
+            .saturating_add(task.estimated_comp_bytes)
+            .min(last_c);
+        stream_interval_records_with_hint(
             self.stream,
             task.reference_sequence_id,
             fetch_start,
             fetch_end,
             &task.bgzf_chunks,
+            hint_c,
             f,
         )
     }
@@ -1423,24 +1651,17 @@ fn parse_raw_ref_and_pos(raw: &[u8]) -> io::Result<(Option<usize>, Option<usize>
     Ok((ref_id, align_start_bp))
 }
 
-pub(crate) fn stream_interval_records<F>(
+fn stream_task_raw_records_at_hint<F>(
     stream: &mut BlockStream,
     ref_id: usize,
-    fetch_start: Position,
-    fetch_end: Position,
+    max_end_bp: usize,
     bgzf_chunks: &[Chunk],
+    task_end_hint_c: u64,
     mut f: F,
 ) -> io::Result<()>
 where
-    F: FnMut(&[u8], RecordRef<'_>) -> io::Result<()>,
+    F: FnMut(&[u8], RecordRef<'_>, usize) -> io::Result<bool>,
 {
-    let fetch_start_bp = fetch_start.get();
-    let fetch_end_bp = fetch_end.get();
-    let task_end_hint_c = bgzf_chunks
-        .last()
-        .map(|c| c.end().compressed())
-        .unwrap_or(0);
-
     for bgzf_chunk in bgzf_chunks {
         let keep_going = stream.stream_raw_while_with_hint(
             bgzf_chunk.start(),
@@ -1461,25 +1682,11 @@ where
                 let Some(align_start_bp) = align_start_opt else {
                     return Ok(true);
                 };
-
-                if align_start_bp > fetch_end_bp {
+                if align_start_bp > max_end_bp {
                     return Ok(false);
                 }
 
-                if align_start_bp >= fetch_start_bp {
-                    f(raw, rec)?;
-                    return Ok(true);
-                }
-
-                let Some(align_end) = rec.alignment_end_fast().transpose()? else {
-                    return Ok(true);
-                };
-
-                if align_end.get() >= fetch_start_bp {
-                    f(raw, rec)?;
-                }
-
-                Ok(true)
+                f(raw, rec, align_start_bp)
             },
         )?;
 
@@ -1489,6 +1696,91 @@ where
     }
 
     Ok(())
+}
+
+pub(crate) fn stream_task_raw_records<F>(
+    stream: &mut BlockStream,
+    ref_id: usize,
+    max_end_bp: usize,
+    bgzf_chunks: &[Chunk],
+    estimated_comp_bytes: u64,
+    f: F,
+) -> io::Result<()>
+where
+    F: FnMut(&[u8], RecordRef<'_>, usize) -> io::Result<bool>,
+{
+    let first_c = bgzf_chunks
+        .first()
+        .map(|c| c.start().compressed())
+        .unwrap_or(0);
+    let last_c = bgzf_chunks
+        .last()
+        .map(|c| c.end().compressed())
+        .unwrap_or(0);
+    let task_end_hint_c = first_c.saturating_add(estimated_comp_bytes).min(last_c);
+    stream_task_raw_records_at_hint(stream, ref_id, max_end_bp, bgzf_chunks, task_end_hint_c, f)
+}
+
+pub(crate) fn stream_interval_records<F>(
+    stream: &mut BlockStream,
+    ref_id: usize,
+    fetch_start: Position,
+    fetch_end: Position,
+    bgzf_chunks: &[Chunk],
+    f: F,
+) -> io::Result<()>
+where
+    F: FnMut(&[u8], RecordRef<'_>) -> io::Result<()>,
+{
+    let last_c = bgzf_chunks
+        .last()
+        .map(|c| c.end().compressed())
+        .unwrap_or(0);
+    stream_interval_records_with_hint(
+        stream,
+        ref_id,
+        fetch_start,
+        fetch_end,
+        bgzf_chunks,
+        last_c,
+        f,
+    )
+}
+
+fn stream_interval_records_with_hint<F>(
+    stream: &mut BlockStream,
+    ref_id: usize,
+    fetch_start: Position,
+    fetch_end: Position,
+    bgzf_chunks: &[Chunk],
+    task_end_hint_c: u64,
+    mut f: F,
+) -> io::Result<()>
+where
+    F: FnMut(&[u8], RecordRef<'_>) -> io::Result<()>,
+{
+    let fetch_start_bp = fetch_start.get();
+    let fetch_end_bp = fetch_end.get();
+    stream_task_raw_records_at_hint(
+        stream,
+        ref_id,
+        fetch_end_bp,
+        bgzf_chunks,
+        task_end_hint_c,
+        |raw, rec, align_start_bp| {
+            if align_start_bp >= fetch_start_bp {
+                f(raw, rec)?;
+                return Ok(true);
+            }
+            let Some(align_end) = rec.alignment_end_fast().transpose()? else {
+                return Ok(true);
+            };
+            if align_end.get() >= fetch_start_bp {
+                f(raw, rec)?;
+            }
+            Ok(true)
+        },
+    )
 }
 
 /// Discovers and loads an associated `.bai` or `.csi` index (`<bam>.bai`, `.bai`, `<bam>.csi`, `.csi`).

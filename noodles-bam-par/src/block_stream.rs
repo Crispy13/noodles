@@ -12,6 +12,7 @@ use crate::{
 };
 
 pub(crate) const COMP_READAHEAD_BYTES: usize = 256 * 1024;
+pub(crate) const SMALL_SEEK_READAHEAD_BYTES: usize = 32 * 1024;
 pub(crate) const MAX_BGZF_BLOCK_SIZE: usize = 65_536;
 pub(crate) const MIN_BAM_RECORD_SIZE: usize = 32;
 pub(crate) const MAX_SANE_BAM_RECORD_SIZE: usize = 512 * 1024 * 1024;
@@ -437,6 +438,11 @@ impl BlockStream {
         self.cancel = cancel;
     }
 
+    #[inline]
+    pub(crate) fn set_call_cancel(&mut self, cancel: Option<CancelToken>) {
+        self.call_cancel = cancel;
+    }
+
     /// Attaches a shared [`Progress`] counter updated once per BGZF block.
     pub fn set_progress(&mut self, progress: Option<Arc<Progress>>) {
         self.progress = progress;
@@ -807,11 +813,13 @@ impl BlockStream {
 
     fn ensure_comp_window(&mut self, coffset: u64, end_hint_c: u64) -> io::Result<()> {
         let win_end = self.comp_file_pos + self.comp_valid as u64;
-        let desired = end_hint_c
-            .saturating_sub(coffset)
-            .saturating_add(MAX_BGZF_BLOCK_SIZE as u64)
-            .clamp(MAX_BGZF_BLOCK_SIZE as u64, self.comp_buf.len() as u64)
-            as usize;
+        let span = end_hint_c.saturating_sub(coffset);
+        let desired = if span <= SMALL_SEEK_READAHEAD_BYTES as u64 {
+            SMALL_SEEK_READAHEAD_BYTES.min(self.comp_buf.len())
+        } else {
+            span.saturating_add(MAX_BGZF_BLOCK_SIZE as u64)
+                .clamp(MAX_BGZF_BLOCK_SIZE as u64, self.comp_buf.len() as u64) as usize
+        };
 
         if self.comp_valid > 0 && coffset >= self.comp_file_pos && coffset < win_end {
             let buf_off = (coffset - self.comp_file_pos) as usize;
@@ -819,47 +827,91 @@ impl BlockStream {
             if avail >= MAX_BGZF_BLOCK_SIZE || win_end == self.file_len {
                 return Ok(());
             }
-            // Peek standard BGZF BSIZE: most BAM blocks are 16-22 KiB and already buffered.
-            if avail >= 18 {
-                let s = &self.comp_buf[buf_off..self.comp_valid];
-                if s[0] == 0x1f
-                    && s[1] == 0x8b
-                    && s[2] == 0x08
-                    && (s[3] & 0x04) != 0
-                    && s[10] == 6
-                    && s[11] == 0
-                    && s[12] == b'B'
-                    && s[13] == b'C'
-                    && s[14] == 2
-                    && s[15] == 0
-                {
-                    let block_total = usize::from(u16::from_le_bytes([s[16], s[17]])) + 1;
-                    if (26..=MAX_BGZF_BLOCK_SIZE).contains(&block_total) && avail >= block_total {
-                        return Ok(());
-                    }
-                }
+            let block_total = peek_bgzf_block_total(&self.comp_buf[buf_off..self.comp_valid]);
+            if let Some(bt) = block_total
+                && avail >= bt
+            {
+                return Ok(());
             }
             // Slide remaining tail forward and pread only `[win_end..]` to eliminate duplicate I/O.
             self.comp_buf.copy_within(buf_off..self.comp_valid, 0);
-            let to_read = desired.saturating_sub(avail);
+            let need = block_total
+                .unwrap_or(MAX_BGZF_BLOCK_SIZE)
+                .max(desired)
+                .min(self.comp_buf.len());
+            let to_read = need.saturating_sub(avail);
             let got = if to_read > 0 {
                 self.source
                     .read_window(win_end, &mut self.comp_buf[avail..avail + to_read])?
             } else {
                 0
             };
+            let mut filled = avail + got;
+            if filled < MAX_BGZF_BLOCK_SIZE && coffset + (filled as u64) < self.file_len {
+                let extra_need = peek_bgzf_block_total(&self.comp_buf[..filled])
+                    .unwrap_or(MAX_BGZF_BLOCK_SIZE)
+                    .min(self.comp_buf.len());
+                if extra_need > filled {
+                    filled += self.source.read_window(
+                        coffset + filled as u64,
+                        &mut self.comp_buf[filled..extra_need],
+                    )?;
+                }
+            }
             self.comp_file_pos = coffset;
-            self.comp_valid = avail + got;
+            self.comp_valid = filled;
             return Ok(());
         }
 
-        let filled = self
+        let mut filled = self
             .source
             .read_window(coffset, &mut self.comp_buf[..desired])?;
+        if filled > 0 && filled < MAX_BGZF_BLOCK_SIZE && coffset + (filled as u64) < self.file_len {
+            let need = peek_bgzf_block_total(&self.comp_buf[..filled])
+                .unwrap_or(MAX_BGZF_BLOCK_SIZE)
+                .min(self.comp_buf.len());
+            if need > filled {
+                filled += self
+                    .source
+                    .read_window(coffset + filled as u64, &mut self.comp_buf[filled..need])?;
+            }
+        }
         self.comp_file_pos = coffset;
         self.comp_valid = filled;
         Ok(())
     }
+}
+
+#[inline]
+fn peek_bgzf_block_total(s: &[u8]) -> Option<usize> {
+    if s.len() < 18 || s[0] != 0x1f || s[1] != 0x8b || s[2] != 0x08 || (s[3] & 0x04) == 0 {
+        return None;
+    }
+    let xlen = usize::from(u16::from_le_bytes([s[10], s[11]]));
+    let extra_start = 12usize;
+    let extra_end = extra_start + xlen;
+    if extra_end + 8 > s.len() {
+        return None;
+    }
+    if xlen == 6 && s[12] == b'B' && s[13] == b'C' && s[14] == 2 && s[15] == 0 {
+        let block_total = usize::from(u16::from_le_bytes([s[16], s[17]])) + 1;
+        return (26..=MAX_BGZF_BLOCK_SIZE)
+            .contains(&block_total)
+            .then_some(block_total);
+    }
+    let mut epos = extra_start;
+    while epos + 4 <= extra_end {
+        let si1 = s[epos];
+        let si2 = s[epos + 1];
+        let slen = usize::from(u16::from_le_bytes([s[epos + 2], s[epos + 3]]));
+        if si1 == b'B' && si2 == b'C' && slen == 2 && epos + 6 <= extra_end {
+            let block_total = usize::from(u16::from_le_bytes([s[epos + 4], s[epos + 5]])) + 1;
+            return (block_total >= extra_end + 8 && block_total <= MAX_BGZF_BLOCK_SIZE)
+                .then_some(block_total);
+        }
+        epos += 4 + slen;
+    }
+    None
 }
 
 #[inline(always)]

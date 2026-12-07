@@ -5,7 +5,13 @@ use std::{io, iter::FusedIterator, ops::Range};
 use noodles_bam::RecordRef;
 use noodles_core::Position;
 
-use crate::{RawRecord, ext::RecordRefExt, planner::WindowTask, reader::WindowRecordStream};
+use crate::{
+    RawRecord,
+    block_stream::BlockStream,
+    ext::RecordRefExt,
+    planner::{RegionTask, TargetRegion, WindowTask},
+    reader::{WindowRecordStream, stream_task_raw_records},
+};
 
 const BAM_BASE_LUT: [u8; 16] = *b"=ACMGRSVTWYHKDBN";
 
@@ -792,6 +798,139 @@ impl PileupEngine {
         }
 
         self.clear_active(config.max_depth);
+        Ok(())
+    }
+
+    pub(crate) fn run_region_task_sites<F>(
+        &mut self,
+        task: &RegionTask,
+        stream: &mut BlockStream,
+        config: PileupConfig,
+        mut on_column: F,
+    ) -> io::Result<()>
+    where
+        F: FnMut(PileupColumn<'_>) -> io::Result<()>,
+    {
+        if task.targets.is_empty() {
+            return Ok(());
+        }
+
+        self.clear_active(config.max_depth);
+        let ref_id = task.reference_sequence_id;
+        let targets = &task.targets;
+        let mut target_idx = 0usize;
+        let mut cur_pos = targets[0].start.get();
+        let max_end_bp = task.max_target_end.get();
+
+        stream_task_raw_records(
+            stream,
+            ref_id,
+            max_end_bp,
+            &task.bgzf_chunks,
+            task.estimated_comp_bytes,
+            |raw, rec, align_start| {
+                Self::flush_sites_until(
+                    self,
+                    ref_id,
+                    targets,
+                    &mut target_idx,
+                    &mut cur_pos,
+                    align_start,
+                    config,
+                    &mut on_column,
+                )?;
+                if target_idx >= targets.len() {
+                    return Ok(false);
+                }
+
+                let Some(span) = rec.alignment_span_fast()? else {
+                    return Ok(true);
+                };
+                let align_end =
+                    align_start
+                        .checked_add(span.saturating_sub(1))
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "alignment end position overflow",
+                            )
+                        })?;
+                if align_end < cur_pos {
+                    return Ok(true);
+                }
+
+                if self.active.len() >= config.max_depth {
+                    self.prune_expired(cur_pos, config.max_depth);
+                    if self.active.len() >= config.max_depth {
+                        return Ok(true);
+                    }
+                }
+
+                let mut owned = self.pop_raw();
+                owned.copy_from_validated_slice(raw);
+                self.push_owned_read(
+                    owned,
+                    align_start,
+                    align_end,
+                    cur_pos.max(align_start),
+                    config.max_depth,
+                )?;
+                Ok(true)
+            },
+        )?;
+
+        Self::flush_sites_until(
+            self,
+            ref_id,
+            targets,
+            &mut target_idx,
+            &mut cur_pos,
+            usize::MAX,
+            config,
+            &mut on_column,
+        )?;
+        self.clear_active(config.max_depth);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn flush_sites_until<F>(
+        engine: &mut Self,
+        ref_id: usize,
+        targets: &[TargetRegion],
+        target_idx: &mut usize,
+        cur_pos: &mut usize,
+        limit_pos: usize,
+        config: PileupConfig,
+        on_column: &mut F,
+    ) -> io::Result<()>
+    where
+        F: FnMut(PileupColumn<'_>) -> io::Result<()>,
+    {
+        while *target_idx < targets.len() {
+            if *cur_pos >= limit_pos {
+                break;
+            }
+            let t_end = targets[*target_idx].end.get();
+            let stop = limit_pos.min(t_end.saturating_add(1));
+            if *cur_pos < stop {
+                if !engine.has_active() && config.skip_empty {
+                    *cur_pos = stop;
+                } else {
+                    engine.flush_until(ref_id, cur_pos, stop, config, on_column)?;
+                }
+            }
+            if *cur_pos > t_end {
+                *target_idx += 1;
+                if *target_idx < targets.len() {
+                    let next_start = targets[*target_idx].start.get();
+                    *cur_pos = next_start;
+                    if engine.has_active() {
+                        engine.prune_expired(next_start, config.max_depth);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 

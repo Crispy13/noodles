@@ -380,6 +380,104 @@ struct RawTile {
     bgzf_chunks: Vec<Chunk>,
     min_c: u64,
     max_c: u64,
+    eff_end_c: u64,
+}
+
+#[inline]
+pub(crate) fn effective_compressed_end(
+    index: &BamIndex,
+    ref_id: usize,
+    end_pos: Position,
+    min_c: u64,
+    raw_max_c: u64,
+) -> u64 {
+    let raw_hi = raw_max_c.max(min_c);
+    let BamIndex::Bai(bai_idx) = index else {
+        return raw_hi;
+    };
+    let Some(rs) = bai_idx.reference_sequences().get(ref_id) else {
+        return raw_hi;
+    };
+    let linear = rs.index();
+    let next_bin = ((end_pos.get().saturating_sub(1)) >> BAI_LINEAR_SHIFT).saturating_add(1);
+    let scan_end = next_bin.saturating_add(16).min(linear.len());
+    for &vpos in linear.get(next_bin..scan_end).into_iter().flatten() {
+        if vpos > VirtualPosition::MIN {
+            let c = vpos.compressed();
+            if c >= min_c {
+                return c.min(raw_hi).max(min_c);
+            }
+        }
+    }
+    raw_hi
+}
+
+#[inline]
+fn schedule_tasks_hybrid<T>(
+    tasks: &mut [T],
+    target_bytes: u64,
+    est_bytes: impl Fn(&T) -> u64,
+    seq_idx: impl Fn(&T) -> usize,
+) {
+    if tasks.len() <= 256 {
+        tasks.sort_by(|a, b| {
+            est_bytes(b)
+                .cmp(&est_bytes(a))
+                .then_with(|| seq_idx(a).cmp(&seq_idx(b)))
+        });
+        return;
+    }
+    let heavy_thresh = (target_bytes / 2).max(1);
+    tasks.sort_by(|a, b| {
+        let ah = est_bytes(a) >= heavy_thresh;
+        let bh = est_bytes(b) >= heavy_thresh;
+        match (ah, bh) {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            (true, true) => est_bytes(b)
+                .cmp(&est_bytes(a))
+                .then_with(|| seq_idx(a).cmp(&seq_idx(b))),
+            (false, false) => seq_idx(a).cmp(&seq_idx(b)),
+        }
+    });
+}
+
+fn push_interval_tile(
+    index: &BamIndex,
+    ref_id: usize,
+    sub_start: Position,
+    sub_end: Position,
+    original_index: usize,
+    dedup_start: Option<Position>,
+    out: &mut Vec<RawTile>,
+) -> io::Result<()> {
+    let bgzf_chunks = index.query(ref_id, Interval::from(sub_start..=sub_end))?;
+    if bgzf_chunks.is_empty() {
+        return Ok(());
+    }
+    let min_c = bgzf_chunks
+        .iter()
+        .map(|c| c.start().compressed())
+        .min()
+        .unwrap_or(0);
+    let max_c = bgzf_chunks
+        .iter()
+        .map(|c| c.end().compressed())
+        .max()
+        .unwrap_or(min_c);
+    let eff_end_c = effective_compressed_end(index, ref_id, sub_end, min_c, max_c);
+    out.push(RawTile {
+        ref_id,
+        start: sub_start,
+        end: sub_end,
+        original_index,
+        dedup_start,
+        bgzf_chunks,
+        min_c,
+        max_c,
+        eff_end_c,
+    });
+    Ok(())
 }
 
 fn build_tiles_for_region(
@@ -390,38 +488,143 @@ fn build_tiles_for_region(
     target_bytes: u64,
 ) -> io::Result<Vec<RawTile>> {
     let (ref_id, start, end) = resolve_closed_region(header, region)?;
+    let shift = index_shift(index);
+    if ((start.get().saturating_sub(1)) >> shift) == ((end.get().saturating_sub(1)) >> shift) {
+        let mut local = Vec::with_capacity(1);
+        push_interval_tile(index, ref_id, start, end, original_index, None, &mut local)?;
+        return Ok(local);
+    }
     let sub_intervals =
         split_interval_by_index_bytes(index, ref_id, start, end, target_bytes, None)?;
     let mut local = Vec::with_capacity(sub_intervals.len());
     for (sub_idx, (sub_start, sub_end)) in sub_intervals.into_iter().enumerate() {
-        let interval = Interval::from(sub_start..=sub_end);
-        let bgzf_chunks = index.query(ref_id, interval)?;
-        if bgzf_chunks.is_empty() {
-            continue;
-        }
-        let min_c = bgzf_chunks
-            .iter()
-            .map(|c| c.start().compressed())
-            .min()
-            .unwrap_or(0);
-        let max_c = bgzf_chunks
-            .iter()
-            .map(|c| c.end().compressed())
-            .max()
-            .unwrap_or(min_c);
-
-        local.push(RawTile {
+        push_interval_tile(
+            index,
             ref_id,
-            start: sub_start,
-            end: sub_end,
+            sub_start,
+            sub_end,
             original_index,
-            dedup_start: if sub_idx > 0 { Some(sub_start) } else { None },
-            bgzf_chunks,
-            min_c,
-            max_c,
-        });
+            if sub_idx > 0 { Some(sub_start) } else { None },
+            &mut local,
+        )?;
     }
     Ok(local)
+}
+
+fn coalesce_raw_tiles(
+    mut tiles: Vec<RawTile>,
+    cfg: PlanConfig,
+    target_bytes: u64,
+) -> Vec<RegionTask> {
+    tiles.sort_by(|a, b| {
+        a.ref_id
+            .cmp(&b.ref_id)
+            .then_with(|| a.start.cmp(&b.start))
+            .then_with(|| a.end.cmp(&b.end))
+            .then_with(|| a.original_index.cmp(&b.original_index))
+    });
+
+    let mut tasks = Vec::new();
+    let mut cur_tiles: Vec<TargetRegion> = Vec::new();
+    let mut cur_chunks: Vec<Chunk> = Vec::new();
+    let mut cur_ref: Option<usize> = None;
+    let mut cur_min_c = 0u64;
+    let mut cur_eff_end_c = 0u64;
+    let mut cur_max_end = Position::MIN;
+
+    let flush_task = |tasks: &mut Vec<RegionTask>,
+                      ref_id: usize,
+                      tiles_buf: &mut Vec<TargetRegion>,
+                      chunks_buf: &mut Vec<Chunk>,
+                      max_end: Position,
+                      min_c: u64,
+                      eff_end_c: u64| {
+        if tiles_buf.is_empty() {
+            return;
+        }
+        let mut sorted_targets = std::mem::take(tiles_buf);
+        sorted_targets.sort_by(|a, b| {
+            a.start
+                .cmp(&b.start)
+                .then_with(|| a.end.cmp(&b.end))
+                .then_with(|| a.original_index.cmp(&b.original_index))
+        });
+        let raw_chunks = std::mem::take(chunks_buf);
+        let merged = merge_bgzf_chunks(raw_chunks, 0);
+        let raw_sum = sum_chunk_comp_bytes(&merged);
+        let est_bytes = eff_end_c.saturating_sub(min_c).max(1).min(raw_sum);
+        tasks.push(RegionTask {
+            task_index: tasks.len(),
+            reference_sequence_id: ref_id,
+            targets: sorted_targets,
+            max_target_end: max_end,
+            bgzf_chunks: merged,
+            estimated_comp_bytes: est_bytes,
+        });
+    };
+
+    for tile in tiles {
+        let can_merge = match cur_ref {
+            Some(r) if r == tile.ref_id => {
+                let close_in_file = tile.min_c <= cur_eff_end_c.saturating_add(cfg.merge_gap_bytes);
+                let new_end_c = cur_eff_end_c.max(tile.eff_end_c);
+                let combined_span = new_end_c.saturating_sub(cur_min_c);
+                let adds_no_bytes = tile.min_c >= cur_min_c && tile.eff_end_c <= cur_eff_end_c;
+                close_in_file && (adds_no_bytes || combined_span <= target_bytes)
+            }
+            _ => false,
+        };
+
+        if !can_merge {
+            if let Some(r) = cur_ref {
+                flush_task(
+                    &mut tasks,
+                    r,
+                    &mut cur_tiles,
+                    &mut cur_chunks,
+                    cur_max_end,
+                    cur_min_c,
+                    cur_eff_end_c,
+                );
+            }
+            cur_ref = Some(tile.ref_id);
+            cur_min_c = tile.min_c;
+            cur_eff_end_c = tile.eff_end_c.max(tile.max_c.min(tile.eff_end_c));
+            cur_max_end = tile.end;
+        } else {
+            cur_min_c = cur_min_c.min(tile.min_c);
+            cur_eff_end_c = cur_eff_end_c.max(tile.eff_end_c);
+            cur_max_end = cur_max_end.max(tile.end);
+        }
+
+        cur_tiles.push(TargetRegion {
+            original_index: tile.original_index,
+            start: tile.start,
+            end: tile.end,
+            dedup_start: tile.dedup_start,
+        });
+        cur_chunks.extend(tile.bgzf_chunks);
+    }
+
+    if let Some(r) = cur_ref {
+        flush_task(
+            &mut tasks,
+            r,
+            &mut cur_tiles,
+            &mut cur_chunks,
+            cur_max_end,
+            cur_min_c,
+            cur_eff_end_c,
+        );
+    }
+
+    schedule_tasks_hybrid(
+        &mut tasks,
+        target_bytes,
+        |t| t.estimated_comp_bytes,
+        |t| t.task_index,
+    );
+    tasks
 }
 
 /// Resolves, hotspot-splits, and BGZF-coalesces arbitrary BED/genomic regions into [`RegionTask`]s.
@@ -439,7 +642,7 @@ pub fn plan_regions(
     }
 
     let target_bytes = cfg.target_chunk_bytes.max(1);
-    let mut tiles: Vec<RawTile> = if regions.len() >= 256 {
+    let tiles: Vec<RawTile> = if regions.len() >= 256 {
         let per_reg = regions
             .par_iter()
             .enumerate()
@@ -462,94 +665,86 @@ pub fn plan_regions(
         v
     };
 
-    tiles.sort_by(|a, b| {
-        a.ref_id
-            .cmp(&b.ref_id)
-            .then_with(|| a.start.cmp(&b.start))
-            .then_with(|| a.end.cmp(&b.end))
-            .then_with(|| a.original_index.cmp(&b.original_index))
-    });
+    Ok(coalesce_raw_tiles(tiles, cfg, target_bytes))
+}
 
-    let mut tasks = Vec::new();
-    let mut cur_tiles: Vec<TargetRegion> = Vec::new();
-    let mut cur_chunks: Vec<Chunk> = Vec::new();
-    let mut cur_ref: Option<usize> = None;
-    let mut cur_min_c = 0u64;
-    let mut cur_max_c = 0u64;
-    let mut cur_max_end = Position::MIN;
-
-    let flush_task = |tasks: &mut Vec<RegionTask>,
-                      ref_id: usize,
-                      tiles_buf: &mut Vec<TargetRegion>,
-                      chunks_buf: &mut Vec<Chunk>,
-                      max_end: Position| {
-        if tiles_buf.is_empty() {
-            return;
+/// Plans strictly disjoint site spans coalesced into byte-bounded [`RegionTask`]s for site-jumping pileup.
+pub(crate) fn plan_regions_for_sites(
+    header: &sam::Header,
+    index: &BamIndex,
+    sites: &[Region],
+    cfg: PlanConfig,
+) -> io::Result<Vec<RegionTask>> {
+    if sites.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut resolved: Vec<(usize, Position, Position)> = if sites.len() >= 256 {
+        sites
+            .par_iter()
+            .map(|reg| resolve_closed_region(header, reg))
+            .collect::<io::Result<Vec<_>>>()?
+    } else {
+        let mut v = Vec::with_capacity(sites.len());
+        for reg in sites {
+            v.push(resolve_closed_region(header, reg)?);
         }
-        let mut sorted_targets = std::mem::take(tiles_buf);
-        sorted_targets.sort_by(|a, b| {
-            a.start
-                .cmp(&b.start)
-                .then_with(|| a.end.cmp(&b.end))
-                .then_with(|| a.original_index.cmp(&b.original_index))
-        });
-        let raw_chunks = std::mem::take(chunks_buf);
-        let merged = merge_bgzf_chunks(raw_chunks, 0);
-        let est_bytes = sum_chunk_comp_bytes(&merged);
-        tasks.push(RegionTask {
-            task_index: tasks.len(),
-            reference_sequence_id: ref_id,
-            targets: sorted_targets,
-            max_target_end: max_end,
-            bgzf_chunks: merged,
-            estimated_comp_bytes: est_bytes,
-        });
+        v
     };
 
-    for tile in tiles {
-        let can_merge = match cur_ref {
-            Some(r) if r == tile.ref_id => {
-                let close_in_file = tile.min_c <= cur_max_c.saturating_add(cfg.merge_gap_bytes);
-                let combined_span = cur_max_c.max(tile.max_c).saturating_sub(cur_min_c);
-                close_in_file && combined_span <= target_bytes
-            }
-            _ => false,
-        };
-
-        if !can_merge {
-            if let Some(r) = cur_ref {
-                flush_task(&mut tasks, r, &mut cur_tiles, &mut cur_chunks, cur_max_end);
-            }
-            cur_ref = Some(tile.ref_id);
-            cur_min_c = tile.min_c;
-            cur_max_c = tile.max_c;
-            cur_max_end = tile.end;
-        } else {
-            cur_min_c = cur_min_c.min(tile.min_c);
-            cur_max_c = cur_max_c.max(tile.max_c);
-            cur_max_end = cur_max_end.max(tile.end);
-        }
-
-        cur_tiles.push(TargetRegion {
-            original_index: tile.original_index,
-            start: tile.start,
-            end: tile.end,
-            dedup_start: tile.dedup_start,
-        });
-        cur_chunks.extend(tile.bgzf_chunks);
-    }
-
-    if let Some(r) = cur_ref {
-        flush_task(&mut tasks, r, &mut cur_tiles, &mut cur_chunks, cur_max_end);
-    }
-
-    tasks.sort_by(|a, b| {
-        b.estimated_comp_bytes
-            .cmp(&a.estimated_comp_bytes)
-            .then_with(|| a.task_index.cmp(&b.task_index))
+    resolved.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
     });
+    let mut merged: Vec<(usize, Position, Position)> = Vec::with_capacity(resolved.len());
+    for (ref_id, start, end) in resolved {
+        if let Some(last) = merged.last_mut()
+            && last.0 == ref_id
+            && start.get() <= last.2.get().saturating_add(1)
+        {
+            if end > last.2 {
+                last.2 = end;
+            }
+            continue;
+        }
+        merged.push((ref_id, start, end));
+    }
 
-    Ok(tasks)
+    let target_bytes = cfg.target_chunk_bytes.max(1);
+    let shift = index_shift(index);
+    let build_span = |ref_id: usize, start: Position, end: Position| -> io::Result<Vec<RawTile>> {
+        if ((start.get().saturating_sub(1)) >> shift) == ((end.get().saturating_sub(1)) >> shift) {
+            let mut local = Vec::with_capacity(1);
+            push_interval_tile(index, ref_id, start, end, 0, None, &mut local)?;
+            return Ok(local);
+        }
+        let subs = split_interval_by_index_bytes(index, ref_id, start, end, target_bytes, None)?;
+        let mut local = Vec::with_capacity(subs.len());
+        for (s, e) in subs {
+            push_interval_tile(index, ref_id, s, e, 0, None, &mut local)?;
+        }
+        Ok(local)
+    };
+
+    let mut tiles: Vec<RawTile> = if merged.len() >= 64 {
+        let per_span = merged
+            .par_iter()
+            .map(|&(ref_id, start, end)| build_span(ref_id, start, end))
+            .collect::<io::Result<Vec<_>>>()?;
+        per_span.into_iter().flatten().collect()
+    } else {
+        let mut v = Vec::with_capacity(merged.len());
+        for (ref_id, start, end) in merged {
+            v.extend(build_span(ref_id, start, end)?);
+        }
+        v
+    };
+
+    for (idx, tile) in tiles.iter_mut().enumerate() {
+        tile.original_index = idx;
+    }
+
+    Ok(coalesce_raw_tiles(tiles, cfg, target_bytes))
 }
 
 /// Splits `regions` (or all contigs in `header` when `None`) into `.bai`/`.csi` byte-balanced
@@ -574,17 +769,26 @@ pub(crate) fn plan_windows_all(
 ) -> io::Result<Vec<WindowTask>> {
     let mut resolved: Vec<(usize, Position, Position, usize)> = match regions {
         Some(regs) => {
-            let mut v = Vec::with_capacity(regs.len());
-            for reg in regs {
+            let resolve_one = |reg: &Region| {
                 let (ref_id, start, end) = resolve_closed_region(header, reg)?;
                 let contig_len = header
                     .reference_sequences()
                     .get_index(ref_id)
                     .map(|(_, rs)| rs.length().get())
                     .unwrap_or(end.get());
-                v.push((ref_id, start, end, contig_len));
+                Ok((ref_id, start, end, contig_len))
+            };
+            if regs.len() >= 256 {
+                regs.par_iter()
+                    .map(resolve_one)
+                    .collect::<io::Result<Vec<_>>>()?
+            } else {
+                let mut v = Vec::with_capacity(regs.len());
+                for reg in regs {
+                    v.push(resolve_one(reg)?);
+                }
+                v
             }
-            v
         }
         None => {
             let mut v = Vec::with_capacity(header.reference_sequences().len());
@@ -622,9 +826,14 @@ pub(crate) fn plan_windows_all(
     }
 
     let target_bytes = cfg.target_chunk_bytes.max(1);
-    let mut windows = Vec::new();
-
-    for (ref_id, span_start, span_end, contig_len) in merged_spans {
+    let build_span_windows = |(ref_id, span_start, span_end, contig_len): (
+        usize,
+        Position,
+        Position,
+        usize,
+    )|
+     -> io::Result<Vec<WindowTask>> {
+        let mut local = Vec::new();
         for (emit_start, emit_end) in split_interval_by_index_bytes(
             index,
             ref_id,
@@ -646,10 +855,21 @@ pub(crate) fn plan_windows_all(
             if !include_empty && bgzf_chunks.is_empty() {
                 continue;
             }
-            let est_bytes = sum_chunk_comp_bytes(&bgzf_chunks);
+            let raw_sum = sum_chunk_comp_bytes(&bgzf_chunks);
+            let est_bytes = if let Some(first) = bgzf_chunks.first() {
+                let min_c = first.start().compressed();
+                let raw_max_c = bgzf_chunks
+                    .last()
+                    .map(|c| c.end().compressed())
+                    .unwrap_or(min_c);
+                let eff_end = effective_compressed_end(index, ref_id, fetch_end, min_c, raw_max_c);
+                eff_end.saturating_sub(min_c).max(1).min(raw_sum)
+            } else {
+                raw_sum
+            };
 
-            windows.push(WindowTask {
-                window_index: windows.len(),
+            local.push(WindowTask {
+                window_index: 0,
                 reference_sequence_id: ref_id,
                 emit_interval,
                 fetch_interval,
@@ -657,13 +877,34 @@ pub(crate) fn plan_windows_all(
                 estimated_comp_bytes: est_bytes,
             });
         }
+        Ok(local)
+    };
+
+    let mut windows: Vec<WindowTask> = if merged_spans.len() >= 64 {
+        let per_span = merged_spans
+            .par_iter()
+            .copied()
+            .map(build_span_windows)
+            .collect::<io::Result<Vec<_>>>()?;
+        per_span.into_iter().flatten().collect()
+    } else {
+        let mut out = Vec::with_capacity(merged_spans.len());
+        for span in merged_spans {
+            out.extend(build_span_windows(span)?);
+        }
+        out
+    };
+
+    for (idx, w) in windows.iter_mut().enumerate() {
+        w.window_index = idx;
     }
 
-    windows.sort_by(|a, b| {
-        b.estimated_comp_bytes
-            .cmp(&a.estimated_comp_bytes)
-            .then_with(|| a.window_index.cmp(&b.window_index))
-    });
+    schedule_tasks_hybrid(
+        &mut windows,
+        target_bytes,
+        |w| w.estimated_comp_bytes,
+        |w| w.window_index,
+    );
 
     Ok(windows)
 }

@@ -17,14 +17,15 @@
 | One large region (`pysam`-style column pileup) | `pileup` / `par_pileup` | Byte-balanced windows, 16B `SegmentEntry` |
 | One large region (coverage depth only) | `par_depth` | Single dense `Vec<u32>`, no active-read buffering |
 | Many BED intervals or batched VCF sites (counting bases/REF/ALT, skipping gaps) | `par_fetch_regions` | Byte-coalesced BGZF sweep, zero-copy `RecordRef`, skips gap bases |
+| Clustered VCF sites needing `PileupColumn` without manual batching | `par_pileup_sites` | Coalesces nearby sites, skips reads outside targets, jumps gap bases |
 | Many batched regions needing full `PileupColumn` | `pileup_regions` / `par_pileup_windows` | One parallel pass over all batches (never loop `par_pileup`) |
 | Paired Tumor/Normal or cohort `mpileup` | `MultiBamReader::par_pileup*` | Joint compressed-byte window balance across BAMs |
 
 > [!TIP]
 > **Avoid These 3 Common Slow Patterns:**
-> 1. **Don't rebuild `ParallelReader` per query** (`open`/`build` parses `.bai`/`.csi` from disk) → **Do** construct once and reuse it.
-> 2. **Don't loop `reader.par_pileup(&batch)` or `reader.par_query(&batch)`** (`<16 kb` batches re-allocate buffers and get 0 intra-batch parallelism) → **Do** pass the full `&[Region]` slice once to `par_fetch_regions` or `par_pileup_windows`.
-> 3. **Don't pass unbatched 1-bp sites on deep exons** → **Do** group nearby VCF sites into `2–10 kb` batches first, prefer `par_fetch_regions` when skipping non-target gap bases, and keep BGZF CRC32 ON (`verify_crc(true)` default).
+> 1. **Don't rebuild `ParallelReader` per query** (`open`/`build` parses `.bai`/`.csi` from disk) → **Do** construct once and reuse it (reusing pooled `BlockStream` & `PileupEngine` buffers).
+> 2. **Don't loop `reader.par_pileup(&batch)` or `reader.par_query(&batch)`** (`<16 kb` batches re-allocate buffers and get 0 intra-batch parallelism) → **Do** pass the full `&[Region]` slice once to `par_fetch_regions`, `par_pileup_sites`, or `par_pileup_windows`.
+> 3. **Prefer `par_pileup_sites` or `par_fetch_regions` when skipping gap bases (`101`, `102`)** → On batched/sparse VCF sites, pre-batch (`2–10 kb`) + `par_fetch_regions` avoids `RawRecord` copies, while `par_pileup_sites` auto-coalesces unbatched sites and jumps gap bases (keep BGZF CRC32 ON: `verify_crc(true)` default).
 
 ## Usage
 
@@ -116,11 +117,12 @@ multi.par_pileup(&region, PileupConfig::default().with_min_base_quality(20), |co
 })?;
 ```
 
-**Choosing the right pileup API** (on `WES_IL_N_1 chr20:1-20M`, **12T vs 12T**):
-- **`pileup(...)` / `par_pileup*`** (**`162.8 ms`** head-to-head; `153.4 ms` / `94.3 MB` RSS standalone): fluent `pysam`-style per-base columns (`base`, `qual`, `indel`, `RecordRef`) with 16-byte packed `SegmentEntry` (inline `base`/`qual`/2-bit `indel_kind`); **`3.10×`–`3.33×`** faster than **12T Rayon-sharded `rust-htslib`** (`505.2 ms` byte-win / `542.9 ms` equal-bp) and **`16.88×`** faster than **`rust-htslib set_threads(12)`** (`2,748.8 ms`).
+**Choosing the right pileup API** (on `WES_IL_N_1 chr20:1-20M`, **12T pre-opened vs 12T pre-opened**, CRC32 ON):
+- **`pileup(...)` / `par_pileup*`** (**`159.3 ms`**): fluent `pysam`-style per-base columns (`base`, `qual`, `indel`, `RecordRef`) with 16-byte packed `SegmentEntry`; **`2.53×`** faster than **12T pre-opened Rayon-sharded `rust-htslib`** (`403.6 ms`) and **`16.88×`** faster than **`rust-htslib set_threads(12)`** (`2,748.8 ms`).
+- **`par_pileup_sites`**: site-jumping `PileupColumn` over discrete/clustered sites (skips gap bases and non-hitting read copies; **`93.4 ms`** vs `106.0 ms` batched `rust-htslib` on 20k `38x` hotspot sites).
 - **`par_depth` / `par_depth_windows`** (`1 line`): zero-copy `samtools depth` coverage without per-column active-read buffering.
 - **`par_windows_with`** (**`95.0 ms`**): zero-copy custom read-centric loops (**`1.11×`–`1.23×`** faster than **12T Rayon-sharded stock `noodles-bam`**: `105.5 ms` equal-bp / `116.7 ms` byte-win).
-- **`MultiBamReader::par_pileup`** (**`367.6 ms`** head-to-head; `301.0 ms` / `299.4 MB` RSS standalone): lockstep multi-sample `mpileup` over joint byte-balanced windows (**`3.43×`–`3.63×`** faster than **12T Rayon-sharded paired `rust-htslib`**: `1,260.2 ms` byte-win / `1,333.2 ms` equal-bp).
+- **`MultiBamReader::par_pileup`** (**`367.6 ms`** head-to-head; `301.0 ms` / `299.4 MB` RSS standalone): lockstep multi-sample `mpileup` over joint byte-balanced windows (**`3.43×`–`3.63×`** faster than 12T Rayon `rust-htslib`; pre-opened paired ratio not yet re-baselined).
 
 ### 4. Batched VCF-Site Counting (`chr1:100`, `chr1:103`, ...)
 
@@ -164,14 +166,14 @@ Every head-to-head comparison below runs **both engines on 12 threads** with reu
 | `NA12878.chrom20` — `--tlen 90-150` header pushdown (4,710 kept) | — | **`104.1 ms`** (`min 100.5 ms`) | **`2.86–2.97 GB/s`** comp |
 | `NA12878.mapped` (16.2 GB WGS, 172.7M reads, `--unindexed`) | — | **`9,164.3 ms` med** (`min 9,101.6 ms`) | `open: 1.1 ms` · **`9.2 MB` RSS** |
 | `WES_IL_N_1` (`chr20:1-20M`, depth=100.5M, read-centric `par_windows_with`) | `105.5 ms` equal-bp / `116.7 ms` byte-win (Stock `noodles` 12T Rayon) | **`95.0 ms`** (69 wins) | **`1.11×`–`1.23×`** · exact 0-mismatch |
-| `WES_IL_N_1` (`chr20:1-20M`, `par_pileup` base+qual+indel) | `505.2 ms` byte-win / `542.9 ms` equal-bp (12T `rust-htslib` Rayon) · `2,748.8 ms` (`htslib set_threads(12)`) | **`162.8 ms`** (`153.4 ms` / `94.3 MB` RSS standalone) | **`3.10×`–`3.33×`** vs 12T Rayon `htslib` · **`16.88×`** vs `set_threads(12)` · exact parity (`5.41M` cols) |
+| `WES_IL_N_1` (`chr20:1-20M`, `par_pileup` base+qual+indel) | `403.6 ms` pre-opened 12T `rust-htslib` Rayon (`2,748.8 ms` `set_threads(12)`) | **`159.3 ms`** | **`2.53×`** vs pre-opened 12T `htslib` · **`16.88×`** vs `set_threads(12)` · exact parity (`5.41M` cols) |
 | `WES_IL_N_1` (10,000 BEDs, depth=11.66M) | `780.6 ms` (Stock `noodles` 12T naive Rayon) | **`277.7 ms`** (7,886 coalesced tasks) | **`2.81×`** · exact parity |
 | Paired Tumor/Normal (`WES_IL_T_1` + `WES_IL_N_1`, 26.6 GB, `chr20:1-20M`, `par_windows_with`) | `202.7 ms` (Stock `noodles` 12T paired Rayon, 61 tiles) | **`189.3 ms`** (`MultiBamReader`, 61 wins) | **`1.07×`** · `1,029.7 MB` RSS · exact match |
 | Paired Tumor/Normal `mpileup` (`MultiBamReader::par_pileup`, `chr20:1-20M`) | `1,260.2 ms` byte-win / `1,333.2 ms` equal-bp (12T `rust-htslib` Rayon) | **`367.6 ms`** (`301.0 ms` / `299.4 MB` RSS standalone) | **`3.43×`–`3.63×`** vs 12T `htslib` · `9.17M` cols · exact parity |
 | `WES_IL_N_1` (`--unmapped`, 0.7 MiB tail, 14,244 reads) | — *(upstream `query_unmapped` is 1T only: `23.9 ms`)* | **`19.6 ms`** (`scan=5.8 ms`) | exact parity |
 | VCF variant REF/ALT count (`chrom20`, 1k / 10k / 50k sites) | `114.2` / `1,080.3` / `5,277.9 ms` (Stock `noodles` 12T Rayon) | **`10.2` / `107.7` / `109.2 ms`** | **`11.2×` / `10.0×` / `48.4×`** vs 12T |
 | VCF variant REF/ALT count (`WES_IL_N_1`, 50,000 sites) | `3,198.7 ms` (Stock `noodles` 12T Rayon) | **`3,045.5 ms`** (`par_fetch_regions`, 12T) | **`1.05×`** · **`148.7 MB` RSS** · exact parity |
-| Batched VCF-site pileup (`WES_IL_N_1`, 20k hotspot exon sites, `38.0x`) | `964.3 ms` (best `N=10kb` `rust-htslib` 12T batched `fetch+pileup`) | **`39.2 ms`** (`par_fetch_regions`) / **`138.1 ms`** (`par_pileup_windows`) | **`24.6×`** / **`6.98×`** · CRC32 ON · exact parity |
+| Batched VCF-site pileup (`WES_IL_N_1`, 20k hotspot exons `38x` / 48.7k shallow `7.7x`, pre-opened 12T) | `106.0 ms` / `52.0 ms` (best `rust-htslib` pre-opened 12T batched `fetch+pileup`) | **`26.9 ms`** / **`38.8 ms`** (`par_fetch_regions`) · **`85.5 ms`** / **`51.0 ms`** (`par_pileup_windows`) · **`93.4 ms`** / `107.1 ms` (unbatched `par_pileup_sites`) | **`3.94×`** / **`1.34×`** (`par_fetch_regions`) · CRC32 ON · exact parity *(note: on tiny 9.7k `7x` sites, pre-opened `htslib` `13.7 ms` beats `bam-par` `17.9 ms`)* |
 
 ## Verify, Examples, & Benchmarks
 
@@ -204,7 +206,7 @@ noodles-bam-par:     [Worker 0..N: pread/mmap ─► inflate+CRC32 ─► 32B fi
 All **9 optimizations**, ranked by measured runtime reduction:
 
 1. **End-to-end per-core pipeline (`−84%`, `6.22×` whole-BAM 12T scalar)**: Eliminates the serial consumer thread and cross-thread queue churn; I/O, `libdeflate` inflate+CRC32, validation, filtering, and callbacks run per core (`chrom20` 12T: `1,214.7 ms -> 195.3 ms`; `16.2 GB` WGS unindexed: `9.1 s` / `9.2 MB` RSS).
-2. **Compressed-byte-weighted windows + reusable `scratch` + 16B column pileup (`3.10×–3.33×` vs 12T `rust-htslib`, `3.43×–3.63×` paired `mpileup`)**: Splits pileup and `MultiBamReader` cohorts by compressed bytes instead of fixed bp, packs `base`/`qual`/2-bit `indel_kind` inline in 16-byte `SegmentEntry` (`WES chr20:1-20M`: `162.8 ms` vs `505.2–542.9 ms` 12T Rayon `rust-htslib`), and reuses per-thread buffers (`204 ms -> 101 ms`).
+2. **Compressed-byte-weighted windows + pooled workers + 16B column pileup (`2.53×` dense vs pre-opened 12T `rust-htslib`, `3.94×` batched hotspot VCF)**: Splits pileup and `MultiBamReader` cohorts by compressed bytes, pools warm `BlockStream` & `PileupEngine` allocations across queries with 32 KiB sparse seek read-ahead, jumps gap bases in `par_pileup_sites`, and packs `base`/`qual`/2-bit `indel_kind` inline in 16-byte `SegmentEntry` (`WES chr20:1-20M`: `159.3 ms` vs `403.6 ms` pre-opened 12T `rust-htslib`).
 3. **Parallel `.bai`/`.csi` planning, LPT scheduling & zero-gap BED coalescing (`−64%`, `2.81×` on 10k BEDs)**: Queries indices in parallel, schedules largest chunks first (LPT) to prevent tail stragglers, and merges nearby BED intervals into one BGZF sweep (`781 ms -> 277.7 ms`).
 4. **Adaptive `64–256 KiB` L2-resident `pread` vs `mmap` (`−62%` vs `mmap` on 16.2 GB WGS)**: Fits hot worker buffers inside L2 cache (`~8–9 MB` RSS vs `13.15 GB` mapped RSS), avoids multi-GB minor page-fault/dTLB shootdowns, and clamps read-ahead to region spans (`--tlen 90-150`: `104.1 ms`, `min 100.5 ms` = `2.97 GB/s`).
 5. **Zero-allocation raw CIGAR & O(1) raw `aux_*` scanning (`RecordRefExt`, `−29%` on CIGAR-heavy loops)**: `alignment_end_fast()` reads packed 4-byte CIGAR words inline (1-op fast path + AVX2 8-op path; no `Box<dyn Cigar>` heap allocation; `1,216 ms -> 862 ms`) and `aux_*()` skips tags in O(1) pointer steps with SIMD NUL scan.
