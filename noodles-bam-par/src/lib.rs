@@ -8,6 +8,29 @@
 //! - **Zero-copy BAM extensions**: [`RecordRefExt`] adds allocation-free `alignment_end_fast`, 32B header [`RecordFilter`] pushdown, zero-copy `aux_*` lookups, and 1-copy [`RawRecord`].
 //! - **Coalesced BED, balanced pileup & multi-BAM**: `par_fetch_regions`, byte-weighted `par_windows_with`, [`MultiBamReader`], bounded ordered streaming, [`CancelToken`], and [`Progress`].
 //!
+//! # Which API Should I Use?
+//!
+//! | Workload | Recommended API | Why |
+//! |---|---|---|
+//! | Whole-BAM scan / stats (indexed or unindexed) | [`ParallelReader::par_fold_records`] / [`ParallelReader::par_chunks_ordered`] | End-to-end per-core inflate + filter (`~7–9 MB` RSS) |
+//! | One large region (`pysam`-style column pileup) | [`ParallelReader::pileup`] / [`ParallelReader::par_pileup`] | Byte-balanced windows, 16B `SegmentEntry` |
+//! | One large region (coverage depth only) | [`ParallelReader::par_depth`] | Single dense `Vec<u32>`, no active-read buffering |
+//! | Many BED intervals or batched VCF sites (counting bases/REF/ALT, skipping gaps) | [`ParallelReader::par_fetch_regions`] | Byte-coalesced BGZF sweep, zero-copy `RecordRef`, skips gap bases |
+//! | Many batched regions needing full [`PileupColumn`] | [`ParallelReader::pileup_regions`] / [`ParallelReader::par_pileup_windows`] | One parallel pass over all batches (never loop `par_pileup`) |
+//! | Paired Tumor/Normal or cohort `mpileup` | [`MultiBamReader::par_pileup`] / [`MultiBamReader::par_pileup_windows`] | Joint compressed-byte window balance across BAMs |
+//!
+//! # Performance Checklist (Avoid Common Traps)
+//!
+//! 1. **Build [`ParallelReader`] once and reuse it** — `open`/`build` parses `.bai`/`.csi` from disk.
+//! 2. **Never call `par_pileup(&batch)` or `par_query(&batch)` inside a loop** — small `<16 kb`
+//!    batches get no intra-batch parallelism and re-allocate worker buffers every call. Pass the
+//!    entire `&[Region]` slice once to [`ParallelReader::par_fetch_regions`] or
+//!    [`ParallelReader::par_pileup_windows`].
+//! 3. **Pre-batch nearby VCF sites (`2–10 kb` windows)** on deep exons/hotspots, and prefer
+//!    [`ParallelReader::par_fetch_regions`] when skipping non-target gap coordinates (`101`, `102`).
+//! 4. **Keep BGZF CRC32 enabled (`verify_crc(true)`, the default)** in production to preserve
+//!    end-to-end decompression integrity checks.
+//!
 //! # Examples
 //!
 //! ## 1. Read a whole BAM in parallel
@@ -90,7 +113,42 @@
 //! # Ok::<_, Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! ## 4. Synchronized Tumor / Normal streaming & `mpileup`
+//! ## 4. Batched VCF-site counting (`chr1:100`, `chr1:103`, ...)
+//!
+//! Group clustered variant coordinates into `2–10 kb` batch intervals once, then pass the whole
+//! slice to [`ParallelReader::par_fetch_regions`] so shared BGZF blocks inflate at most once and
+//! non-target gap coordinates (`101`, `102`) are never stepped:
+//!
+//! ```no_run
+//! use noodles_bam_par::{ParallelReader, PlanConfig, RecordFilter};
+//! use noodles_core::Region;
+//!
+//! // Greedy 2–10 kb batches covering clustered sites (e.g. chr1:100 and chr1:103 -> chr1:100-103)
+//! let batch_regions: Vec<Region> = vec!["chr1:100-103".parse()?, "chr1:5000-5120".parse()?];
+//! let batch_sites: Vec<Vec<usize>> = vec![vec![100, 103], vec![5000, 5042, 5120]];
+//!
+//! // Build once (verify_crc = true default) and pass all batches in ONE parallel call:
+//! let reader = ParallelReader::builder("sample.bam")
+//!     .filter(RecordFilter::mapped_primary())
+//!     .plan_config(PlanConfig::default().with_target_chunk_bytes(1024 * 1024))
+//!     .build()?;
+//!
+//! let per_task_depths = reader.par_fetch_regions(&batch_regions, |_task, stream| {
+//!     let mut local = Vec::new();
+//!     stream.for_each_record(|orig_batch_idx, rec| {
+//!         let _sites_in_batch = &batch_sites[orig_batch_idx];
+//!         if let Some(start) = rec.alignment_start().transpose()? {
+//!             local.push((orig_batch_idx, start.get()));
+//!         }
+//!         Ok(())
+//!     })?;
+//!     Ok(local)
+//! })?;
+//! # let _ = per_task_depths;
+//! # Ok::<_, Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! ## 5. Synchronized Tumor / Normal streaming & `mpileup`
 //!
 //! [`MultiBamReader`] balances windows by joint compressed bytes (`tumor + normal`), provides
 //! lockstep column pileup via [`MultiBamReader::par_pileup`] ([`MultiPileupColumn`]), and exposes

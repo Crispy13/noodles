@@ -104,6 +104,8 @@ impl ParallelReaderBuilder {
     }
 
     /// Enables or disables per-block BGZF CRC32 verification (default: `true`).
+    ///
+    /// Keep `true` in production to preserve end-to-end decompression integrity checks.
     pub fn verify_crc(mut self, verify: bool) -> Self {
         self.verify_crc = verify;
         self
@@ -273,11 +275,21 @@ impl ParallelReader {
     /// Opens an indexed BAM file at `path` (auto-loads `.bai` or `.csi`) with default settings.
     ///
     /// Alias for [`Self::from_path`].
+    ///
+    /// # Performance
+    ///
+    /// Parses the `.bai`/`.csi` index from disk on open. Construct once and reuse the
+    /// [`ParallelReader`] across all region or batch queries.
     pub fn open<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         Self::from_path(path)
     }
 
     /// Opens an indexed BAM file at `path` (auto-loads `.bai` or `.csi`) with default settings.
+    ///
+    /// # Performance
+    ///
+    /// Parses the `.bai`/`.csi` index from disk on open. Construct once and reuse the
+    /// [`ParallelReader`] across all region or batch queries.
     pub fn from_path<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         ParallelReaderBuilder::new(path.as_ref()).build()
     }
@@ -522,6 +534,12 @@ impl ParallelReader {
 
     /// Visits every matching record overlapping a single `region` in parallel (deduplicated across
     /// hotspot sub-tiles).
+    ///
+    /// # Performance
+    ///
+    /// Intended for a single large region. If you have many small regions or VCF batches, do **not**
+    /// call this in a loop — pass all regions once to [`Self::par_fetch_regions`] to amortize
+    /// worker setup and coalesce overlapping BGZF blocks.
     pub fn par_query<F>(&self, region: &Region, f: F) -> io::Result<()>
     where
         F: Fn(RecordRef<'_>) -> io::Result<()> + Sync,
@@ -539,6 +557,11 @@ impl ParallelReader {
 
     /// Folds matching records overlapping a single `region` in parallel, returning per-task
     /// accumulators in deterministic genomic order.
+    ///
+    /// # Performance
+    ///
+    /// Intended for a single large region. For many small regions or VCF batches, pass the full
+    /// `&[Region]` slice once to [`Self::par_fetch_regions`] instead of looping.
     pub fn par_query_fold<T, Init, F>(
         &self,
         region: &Region,
@@ -564,6 +587,11 @@ impl ParallelReader {
 
     /// Filters and maps matching records overlapping `region` in parallel, returning kept items
     /// in deterministic genomic order.
+    ///
+    /// # Performance
+    ///
+    /// Intended for a single large region. For many small regions or VCF batches, pass `&[Region]`
+    /// once to [`Self::par_fetch_regions`] instead of calling this in a loop.
     pub fn par_query_filter_map<T, F>(&self, region: &Region, f: F) -> io::Result<Vec<T>>
     where
         T: Send,
@@ -580,6 +608,11 @@ impl ParallelReader {
 
     /// Folds matching records overlapping `region` per task in parallel and reduces task
     /// accumulators in deterministic genomic order into a single `T` (returns `init()` if empty).
+    ///
+    /// # Performance
+    ///
+    /// Intended for a single large region. For many small regions or VCF batches, pass `&[Region]`
+    /// once to [`Self::par_fetch_regions`] instead of calling this in a loop.
     pub fn par_query_reduce<T, Init, Fold, Reduce>(
         &self,
         region: &Region,
@@ -695,12 +728,25 @@ impl ParallelReader {
     }
 
     /// Returns a fluent parallel pileup query over a single `region`, inheriting [`Self::pileup_config`].
+    ///
+    /// # Performance
+    ///
+    /// Intended for a single large region. For many small regions or batched VCF windows, do **not**
+    /// call this in a loop — pass `&[Region]` once to [`Self::pileup_regions`] /
+    /// [`Self::par_pileup_windows`], or use [`Self::par_fetch_regions`] if you skip non-target gap bases.
     #[inline]
     pub fn pileup<'a>(&'a self, region: &'a Region) -> PileupQuery<'a> {
         self.pileup_regions(std::slice::from_ref(region))
     }
 
     /// Returns a fluent parallel pileup query over arbitrary `regions`, inheriting [`Self::pileup_config`].
+    ///
+    /// # Performance
+    ///
+    /// Non-touching intervals are planned as separate windows. For clustered VCF sites (e.g.
+    /// `chr1:100`, `chr1:103`), group nearby sites into `2–10 kb` batch intervals first to avoid
+    /// re-inflating shared BGZF blocks. If you only need counts at target sites (skipping gap
+    /// coordinates), [`Self::par_fetch_regions`] is typically `3–4×` faster on deep exons.
     #[inline]
     pub fn pileup_regions<'a>(&'a self, regions: &'a [Region]) -> PileupQuery<'a> {
         PileupQuery {
@@ -715,6 +761,12 @@ impl ParallelReader {
     ///
     /// Honors the reader's configured [`RecordFilter`] (to match `samtools` / `pysam` defaults,
     /// exclude `UNMAPPED | SECONDARY | QC_FAIL | DUPLICATE`).
+    ///
+    /// # Performance
+    ///
+    /// Intended for a single large region. For many small regions or VCF batches, do **not** call
+    /// this in a loop — pass `&[Region]` once to [`Self::par_pileup_windows`], or use
+    /// [`Self::par_fetch_regions`] when skipping gap coordinates.
     pub fn par_pileup<F>(&self, region: &Region, f: F) -> io::Result<()>
     where
         F: Fn(PileupColumn<'_>) -> io::Result<()> + Sync,
@@ -723,7 +775,7 @@ impl ParallelReader {
     }
 
     /// Like [`Self::par_pileup`], with explicit [`PileupConfig`] (`max_depth`, `min_base_quality`,
-    /// `skip_empty`).
+    /// `skip_empty`). For multiple small regions/batches, prefer [`Self::par_pileup_windows`].
     pub fn par_pileup_with<F>(&self, region: &Region, config: PileupConfig, f: F) -> io::Result<()>
     where
         F: Fn(PileupColumn<'_>) -> io::Result<()> + Sync,
@@ -732,7 +784,8 @@ impl ParallelReader {
     }
 
     /// Maps every emitted [`PileupColumn`] in `region` to `T` in parallel using
-    /// [`Self::pileup_config`], returning results in strict genomic order.
+    /// [`Self::pileup_config`], returning results in strict genomic order. For multiple small
+    /// regions/batches, prefer [`Self::par_pileup_windows`].
     pub fn par_pileup_map<T, F>(&self, region: &Region, f: F) -> io::Result<Vec<T>>
     where
         T: Send,
@@ -743,7 +796,7 @@ impl ParallelReader {
 
     /// Filters and maps emitted [`PileupColumn`]s in `region` in parallel using
     /// [`Self::pileup_config`], keeping only `Some(T)` values in strict genomic order without
-    /// allocating for skipped columns.
+    /// allocating for skipped columns. For multiple small regions/batches, prefer [`Self::par_pileup_windows`].
     pub fn par_pileup_filter_map<T, F>(&self, region: &Region, f: F) -> io::Result<Vec<T>>
     where
         T: Send,
@@ -754,7 +807,7 @@ impl ParallelReader {
 
     /// Folds [`PileupColumn`]s per window in parallel using [`Self::pileup_config`] and reduces
     /// window accumulators deterministically in genomic order into a single `T` (returns `init()`
-    /// if no windows match).
+    /// if no windows match). For multiple small regions/batches, prefer [`Self::par_pileup_windows`].
     pub fn par_pileup_reduce<T, Init, Fold, Reduce>(
         &self,
         region: &Region,
@@ -773,6 +826,14 @@ impl ParallelReader {
 
     /// Streams per-base [`PileupColumn`]s across byte-balanced windows in parallel, reusing one
     /// per-thread pileup buffer pool and returning per-window accumulators in deterministic genomic order.
+    ///
+    /// # Performance
+    ///
+    /// Non-touching intervals in `regions` are planned as separate windows. For clustered VCF sites
+    /// (e.g. `chr1:100`, `chr1:103`), pre-batch nearby sites into `2–10 kb` intervals first to
+    /// avoid re-inflating shared BGZF blocks. If you only need counts at specific sites (skipping
+    /// gap bases), [`Self::par_fetch_regions`] avoids `RawRecord` copies and gap-base stepping
+    /// (`~3–4×` faster on deep exons).
     pub fn par_pileup_windows<T, Init, F>(
         &self,
         regions: Option<&[Region]>,
@@ -872,6 +933,14 @@ impl ParallelReader {
 
     /// Fetches arbitrary BED/genomic regions using coalesced, byte-balanced `.bai`/`.csi` scheduling
     /// and zero-allocation [`RecordRefExt::alignment_end_fast`].
+    ///
+    /// # Performance
+    ///
+    /// Preferred API for BED intervals and sparse/batched VCF-site genotyping. Coalesces nearby
+    /// intervals within [`PlanConfig::merge_gap_bytes`] into a single BGZF sweep with zero-copy
+    /// [`RecordRef`] callbacks. On high-depth hotspot exons, pre-batching clustered sites into
+    /// `2–10 kb` regions prevents per-site task splitting and lets one CIGAR walk score every site
+    /// in the batch.
     pub fn par_fetch_regions<T, F>(&self, regions: &[Region], f: F) -> io::Result<Vec<T>>
     where
         T: Send,
@@ -881,6 +950,8 @@ impl ParallelReader {
     }
 
     /// Like [`Self::par_fetch_regions`], keeping one reusable worker-local state `S` per Rayon thread.
+    ///
+    /// See [`Self::par_fetch_regions`] for pre-batching notes on clustered VCF sites in deep exons.
     pub fn par_fetch_regions_with<S, T, Init, F>(
         &self,
         regions: &[Region],

@@ -499,6 +499,11 @@ impl MultiBamReader {
 
     /// Visits synchronized per-base [`MultiPileupColumn`]s (`mpileup`) over a single `region` in
     /// parallel across joint byte-balanced windows.
+    ///
+    /// # Performance
+    ///
+    /// Intended for a single large region. For multiple batches, pass `Some(&batches)` once to
+    /// [`Self::par_pileup_windows`] instead of calling `par_pileup` in a loop.
     pub fn par_pileup<F>(&self, region: &Region, config: PileupConfig, f: F) -> io::Result<()>
     where
         F: Fn(MultiPileupColumn<'_>) -> io::Result<()> + Sync,
@@ -514,6 +519,11 @@ impl MultiBamReader {
 
     /// Streams synchronized per-base [`MultiPileupColumn`]s across joint byte-balanced windows in
     /// parallel, returning per-window accumulators in deterministic genomic order.
+    ///
+    /// # Performance
+    ///
+    /// Group nearby VCF sites into `2–10 kb` batch intervals before passing `regions` so adjacent
+    /// small windows do not re-inflate shared BGZF blocks.
     pub fn par_pileup_windows<T, Init, F>(
         &self,
         regions: Option<&[Region]>,

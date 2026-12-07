@@ -9,6 +9,23 @@
 - **Zero-copy BAM extensions**: `RecordRefExt` adds allocation-free `alignment_end_fast()` (no `Box<dyn Cigar>`), zero-copy `aux_*` lookups, 32B header `RecordFilter` pushdown, and 1-copy `RawRecord`.
 - **BED coalescing, column pileup & telemetry**: Deduplicates overlapping BGZF sweeps (`par_fetch_regions`), runs `pysam`-style per-base column pileups (`par_pileup`, `par_pileup_windows`), computes CIGAR depth (`par_depth`), balances exon/intron windows (`par_windows_with`, `MultiBamReader`), and supports bounded ordered streaming, `CancelToken`, and `Progress`.
 
+## Which API Should I Use?
+
+| Workload | Recommended API | Why |
+|---|---|---|
+| Whole-BAM scan / stats (indexed or unindexed) | `par_fold_records` / `par_chunks_ordered` | End-to-end per-core inflate + filter (`~7–9 MB` RSS) |
+| One large region (`pysam`-style column pileup) | `pileup` / `par_pileup` | Byte-balanced windows, 16B `SegmentEntry` |
+| One large region (coverage depth only) | `par_depth` | Single dense `Vec<u32>`, no active-read buffering |
+| Many BED intervals or batched VCF sites (counting bases/REF/ALT, skipping gaps) | `par_fetch_regions` | Byte-coalesced BGZF sweep, zero-copy `RecordRef`, skips gap bases |
+| Many batched regions needing full `PileupColumn` | `pileup_regions` / `par_pileup_windows` | One parallel pass over all batches (never loop `par_pileup`) |
+| Paired Tumor/Normal or cohort `mpileup` | `MultiBamReader::par_pileup*` | Joint compressed-byte window balance across BAMs |
+
+> [!TIP]
+> **Avoid These 3 Common Slow Patterns:**
+> 1. **Don't rebuild `ParallelReader` per query** (`open`/`build` parses `.bai`/`.csi` from disk) → **Do** construct once and reuse it.
+> 2. **Don't loop `reader.par_pileup(&batch)` or `reader.par_query(&batch)`** (`<16 kb` batches re-allocate buffers and get 0 intra-batch parallelism) → **Do** pass the full `&[Region]` slice once to `par_fetch_regions` or `par_pileup_windows`.
+> 3. **Don't pass unbatched 1-bp sites on deep exons** → **Do** group nearby VCF sites into `2–10 kb` batches first, prefer `par_fetch_regions` when skipping non-target gap bases, and keep BGZF CRC32 ON (`verify_crc(true)` default).
+
 ## Usage
 
 Add to `Cargo.toml`:
@@ -105,6 +122,38 @@ multi.par_pileup(&region, PileupConfig::default().with_min_base_quality(20), |co
 - **`par_windows_with`** (**`95.0 ms`**): zero-copy custom read-centric loops (**`1.11×`–`1.23×`** faster than **12T Rayon-sharded stock `noodles-bam`**: `105.5 ms` equal-bp / `116.7 ms` byte-win).
 - **`MultiBamReader::par_pileup`** (**`367.6 ms`** head-to-head; `301.0 ms` / `299.4 MB` RSS standalone): lockstep multi-sample `mpileup` over joint byte-balanced windows (**`3.43×`–`3.63×`** faster than **12T Rayon-sharded paired `rust-htslib`**: `1,260.2 ms` byte-win / `1,333.2 ms` equal-bp).
 
+### 4. Batched VCF-Site Counting (`chr1:100`, `chr1:103`, ...)
+
+Group clustered variant sites into `2–10 kb` batch intervals once, then pass `&batch_regions` in a single `par_fetch_regions` call so shared BGZF blocks inflate once, CRC32 verification stays ON, and non-target gap bases (`101`, `102`) are never stepped:
+
+```rust
+use noodles_bam_par::{ParallelReader, PlanConfig, RecordFilter};
+use noodles_core::Region;
+
+// Greedy 2–10 kb batches covering clustered sites (e.g. chr1:100 and chr1:103 -> chr1:100-103)
+let batch_regions: Vec<Region> = vec!["chr1:100-103".parse()?, "chr1:5000-5120".parse()?];
+let batch_sites: Vec<Vec<usize>> = vec![vec![100, 103], vec![5000, 5042, 5120]];
+
+// Build once (verify_crc = true default) and pass all batches in ONE parallel call:
+let reader = ParallelReader::builder("sample.bam")
+    .filter(RecordFilter::mapped_primary())
+    .plan_config(PlanConfig::default().with_target_chunk_bytes(1024 * 1024))
+    .build()?;
+
+let hits = reader.par_fetch_regions(&batch_regions, |_task, stream| {
+    let mut local = Vec::new();
+    stream.for_each_record(|orig_batch_idx, rec| {
+        let _sites_in_batch = &batch_sites[orig_batch_idx];
+        // Walk raw CIGAR once across `_sites_in_batch`
+        if let Some(start) = rec.alignment_start().transpose()? {
+            local.push((orig_batch_idx, start.get()));
+        }
+        Ok(())
+    })?;
+    Ok(local)
+})?;
+```
+
 ## Fair Release Benchmarks (12T vs 12T on AMD Ryzen 7 5800X, CRC32 ON, Exact Parity Verified)
 
 Every head-to-head comparison below runs **both engines on 12 threads** with reusable buffers (`bam::Record`, worker scratch), libdeflate BGZF decoding, and exact bit-for-bit parity verified:
@@ -122,6 +171,7 @@ Every head-to-head comparison below runs **both engines on 12 threads** with reu
 | `WES_IL_N_1` (`--unmapped`, 0.7 MiB tail, 14,244 reads) | — *(upstream `query_unmapped` is 1T only: `23.9 ms`)* | **`19.6 ms`** (`scan=5.8 ms`) | exact parity |
 | VCF variant REF/ALT count (`chrom20`, 1k / 10k / 50k sites) | `114.2` / `1,080.3` / `5,277.9 ms` (Stock `noodles` 12T Rayon) | **`10.2` / `107.7` / `109.2 ms`** | **`11.2×` / `10.0×` / `48.4×`** vs 12T |
 | VCF variant REF/ALT count (`WES_IL_N_1`, 50,000 sites) | `3,198.7 ms` (Stock `noodles` 12T Rayon) | **`3,045.5 ms`** (`par_fetch_regions`, 12T) | **`1.05×`** · **`148.7 MB` RSS** · exact parity |
+| Batched VCF-site pileup (`WES_IL_N_1`, 20k hotspot exon sites, `38.0x`) | `964.3 ms` (best `N=10kb` `rust-htslib` 12T batched `fetch+pileup`) | **`39.2 ms`** (`par_fetch_regions`) / **`138.1 ms`** (`par_pileup_windows`) | **`24.6×`** / **`6.98×`** · CRC32 ON · exact parity |
 
 ## Verify, Examples, & Benchmarks
 
