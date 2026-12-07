@@ -4218,3 +4218,516 @@ fn test_pooled_streams_reuse_and_plan_regions_adds_no_bytes() -> io::Result<()> 
     }
     Ok(())
 }
+
+#[test]
+fn test_query_index_fast_parity_bai_and_csi_with_placed_unmapped() -> io::Result<()> {
+    let header = make_coord_sorted_header();
+    let bases = *b"ACGT";
+    let seq100: Vec<u8> = (0..100).map(|i| bases[i & 3]).collect();
+    let qual100 = vec![30u8; 100];
+    let seq_long: Vec<u8> = (0..40_000).map(|i| bases[i & 3]).collect();
+    let qual_long = vec![32u8; 40_000];
+
+    let mut records = Vec::new();
+    // Long read spanning across the 16 kb and 32 kb boundaries populates higher parent bins.
+    records.push(
+        RecordBuf::builder()
+            .set_name("parent_bin_spanner")
+            .set_flags(Flags::empty())
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::try_from(15_000).unwrap())
+            .set_mapping_quality(MappingQuality::new(60).unwrap())
+            .set_cigar([Op::new(Kind::Match, 40_000)].into_iter().collect())
+            .set_sequence(Sequence::from(seq_long))
+            .set_quality_scores(QualityScores::from(qual_long))
+            .build(),
+    );
+    for (idx, pos) in [16_400usize, 33_000, 80_000, 140_000]
+        .into_iter()
+        .enumerate()
+    {
+        records.push(
+            RecordBuf::builder()
+                .set_name(format!("mapped_{idx}"))
+                .set_flags(Flags::empty())
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::try_from(pos).unwrap())
+                .set_mapping_quality(MappingQuality::new(60).unwrap())
+                .set_cigar([Op::new(Kind::Match, 100)].into_iter().collect())
+                .set_sequence(Sequence::from(seq100.clone()))
+                .set_quality_scores(QualityScores::from(qual100.clone()))
+                .build(),
+        );
+        if idx == 1 || idx == 2 {
+            records.push(
+                RecordBuf::builder()
+                    .set_name(format!("placed_unmapped_{idx}"))
+                    .set_flags(Flags::UNMAPPED)
+                    .set_reference_sequence_id(0)
+                    .set_alignment_start(Position::try_from(pos + 25).unwrap())
+                    .build(),
+            );
+        }
+    }
+    records.sort_by_key(|r| r.alignment_start().map(usize::from).unwrap_or(usize::MAX));
+
+    let fix_bai = TempBamFixture::create(&header, &records, true)?;
+    let (fix_csi, _csi_path) = TempBamFixture::create_with_csi(&header, &records)?;
+
+    let queries: Vec<Region> = vec![
+        "chr1:16450-16450".parse().unwrap(),
+        "chr1:33025-33025".parse().unwrap(),
+        "chr1:80000-80120".parse().unwrap(),
+        "chr1:50000-50500".parse().unwrap(),
+        "chr1:1-200000".parse().unwrap(),
+        "chr2:100-200".parse().unwrap(),
+    ];
+
+    for (label, path) in [("bai", &fix_bai.bam_path), ("csi", &fix_csi.bam_path)] {
+        let par = ParallelReader::builder(path).threads(2).build()?;
+        let index = par.index().unwrap();
+
+        for exclude_unmapped in [false, true] {
+            for q in &queries {
+                let (ref_id, start, end) = crate::planner::resolve_closed_region(&header, q)?;
+                let slow_chunks =
+                    noodles_csi::BinningIndex::query(index, ref_id, (start..=end).into())?;
+                let fast_chunks =
+                    crate::planner::query_index_fast(index, ref_id, start, end, exclude_unmapped)?;
+
+                let collect_names = |chunks: &[Chunk]| -> io::Result<Vec<String>> {
+                    let mut stream = par.make_worker_stream(None)?;
+                    if exclude_unmapped {
+                        stream.set_filter(RecordFilter::mapped_primary());
+                    }
+                    let mut out = Vec::new();
+                    for &c in chunks {
+                        stream.stream_raw_while(c.start(), c.end(), |_, rec| {
+                            if exclude_unmapped && rec.flags().is_unmapped() {
+                                return Ok(true);
+                            }
+                            if let Some(Ok(tid)) = rec.reference_sequence_id()
+                                && tid == ref_id
+                                && let Some(Ok(s)) = rec.alignment_start()
+                            {
+                                let e = rec.alignment_end_fast().transpose()?.unwrap_or(s);
+                                if s <= end && e >= start {
+                                    out.push(rec.name().unwrap().to_string());
+                                }
+                            }
+                            Ok(true)
+                        })?;
+                    }
+                    out.sort();
+                    out.dedup();
+                    Ok(out)
+                };
+
+                let slow_names = collect_names(&slow_chunks)?;
+                let fast_names = collect_names(&fast_chunks)?;
+                assert_eq!(
+                    fast_names, slow_names,
+                    "{label} exclude_unmapped={exclude_unmapped} query={q} parity mismatch"
+                );
+            }
+        }
+
+        // Verify `max_off` trims trailing chunks past `chr1:16450-16450` (later bins exist at 80000/140000).
+        let (ref_id, s, e) = crate::planner::resolve_closed_region(&header, &queries[0])?;
+        let slow_early = noodles_csi::BinningIndex::query(index, ref_id, (s..=e).into())?;
+        let fast_early = crate::planner::query_index_fast(index, ref_id, s, e, true)?;
+        let slow_end = slow_early
+            .iter()
+            .map(|c| c.end())
+            .max()
+            .unwrap_or(bgzf::VirtualPosition::MIN);
+        let fast_end = fast_early
+            .iter()
+            .map(|c| c.end())
+            .max()
+            .unwrap_or(bgzf::VirtualPosition::MIN);
+        assert!(
+            fast_end <= slow_end,
+            "{label}: fast_end {fast_end:?} > slow_end {slow_end:?}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn test_block_stream_4slot_lru_cache_and_next_raw_record_into() -> io::Result<()> {
+    let mut rng = TestRng::new(0x1122_3344_5566_7788);
+    let contig_len = 250_000usize;
+    let header = sam::Header::builder()
+        .add_reference_sequence(
+            "chr1",
+            Map::<ReferenceSequence>::new(NonZero::new(contig_len).unwrap()),
+        )
+        .build();
+
+    let read_len = 500usize;
+    let mut records = Vec::new();
+    for i in 0..800usize {
+        let mut seq = Vec::with_capacity(read_len);
+        let mut qual = Vec::with_capacity(read_len);
+        for _ in 0..read_len {
+            seq.push(b"ACGT"[rng.gen_range(4)]);
+            qual.push((rng.gen_range(40) + 2) as u8);
+        }
+        records.push(
+            RecordBuf::builder()
+                .set_name(format!("lru_{i:04}"))
+                .set_flags(if i % 5 == 0 {
+                    Flags::DUPLICATE
+                } else {
+                    Flags::empty()
+                })
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::try_from(i * 250 + 1).unwrap())
+                .set_mapping_quality(MappingQuality::new(if i % 7 == 0 { 5 } else { 60 }).unwrap())
+                .set_cigar([Op::new(Kind::Match, read_len)].into_iter().collect())
+                .set_sequence(Sequence::from(seq))
+                .set_quality_scores(QualityScores::from(qual))
+                .build(),
+        );
+    }
+
+    let fix = TempBamFixture::create(&header, &records, true)?;
+    let progress = Progress::new();
+    let filter = RecordFilter::mapped_primary().min_mapq(20);
+    let par = ParallelReader::builder(&fix.bam_path)
+        .threads(2)
+        .filter(filter)
+        .progress(progress.clone())
+        .build()?;
+
+    let mut vpos_per_block: Vec<(u64, bgzf::VirtualPosition)> = Vec::new();
+    let eof_c = fs::metadata(&fix.bam_path)?.len();
+    let eof_vpos = bgzf::VirtualPosition::new(eof_c, 0).unwrap();
+
+    let mut block_starts: Vec<(u64, bgzf::VirtualPosition)> = Vec::new();
+    let idx = par.index().unwrap();
+    for c in crate::plan_whole_file(
+        par.header_end(),
+        eof_c,
+        idx,
+        PlanConfig::default().with_target_chunk_bytes(1),
+    ) {
+        let co = c.start.compressed();
+        if !block_starts.iter().any(|&(seen, _)| seen == co) {
+            block_starts.push((co, c.start));
+        }
+    }
+    assert!(
+        block_starts.len() >= 5,
+        "expected >=5 BGZF blocks in fixture, got {}",
+        block_starts.len()
+    );
+    vpos_per_block.extend_from_slice(&block_starts[..5]);
+
+    let mut stream = par.make_worker_stream(None)?;
+
+    let read_block_records =
+        |s: &mut BlockStream, vp: bgzf::VirtualPosition| -> io::Result<Vec<Vec<u8>>> {
+            let mut out = Vec::new();
+            s.stream_raw_while_with_hint(vp, eof_vpos, vp.compressed() + 1024, |raw, _| {
+                out.push(raw.to_vec());
+                Ok(false)
+            })?;
+            Ok(out)
+        };
+
+    // Prime 4 cache slots `[b0, b1, b2, b3]` -> 4 block reads.
+    let before = progress.snapshot().blocks_inflated;
+    let ref0 = read_block_records(&mut stream, vpos_per_block[0].1)?;
+    let ref1 = read_block_records(&mut stream, vpos_per_block[1].1)?;
+    let _ref2 = read_block_records(&mut stream, vpos_per_block[2].1)?;
+    let _ref3 = read_block_records(&mut stream, vpos_per_block[3].1)?;
+    let after_four = progress.snapshot().blocks_inflated;
+    assert_eq!(after_four - before, 4);
+
+    // Revisit `b0` and `b1` — both reside in the 4-slot LRU cache -> 0 new block reads!
+    assert_eq!(read_block_records(&mut stream, vpos_per_block[0].1)?, ref0);
+    assert_eq!(read_block_records(&mut stream, vpos_per_block[1].1)?, ref1);
+    assert_eq!(progress.snapshot().blocks_inflated, after_four);
+
+    // Reading `b4` evicts `b2` (oldest), incrementing `blocks_inflated` by 1.
+    let _ref4 = read_block_records(&mut stream, vpos_per_block[4].1)?;
+    assert_eq!(progress.snapshot().blocks_inflated, after_four + 1);
+
+    // Compare `next_raw_record_into` across the full file against `stream_raw_while_with_hint`.
+    let mut expected_raws = Vec::new();
+    stream.stream_raw_while_with_hint(par.header_end(), eof_vpos, eof_c, |raw, _| {
+        expected_raws.push(raw.to_vec());
+        Ok(true)
+    })?;
+
+    let mut pull_raws = Vec::new();
+    let mut started = false;
+    let mut dst = RawRecord::default();
+    while stream.next_raw_record_into(par.header_end(), eof_vpos, eof_c, &mut started, &mut dst)? {
+        pull_raws.push(dst.as_bytes().to_vec());
+    }
+    assert_eq!(pull_raws, expected_raws);
+    assert!(!expected_raws.is_empty());
+
+    Ok(())
+}
+
+#[test]
+fn test_multi_bam_streaming_pileup_parity_and_depth_cap() -> io::Result<()> {
+    let header = make_coord_sorted_header();
+    let bases = *b"ACGT";
+    let mut rng = TestRng::new(0xCAFE_BABE_1234_5678);
+
+    let mut make_sample = |seed_bias: usize, n: usize| -> Vec<RecordBuf> {
+        let mut recs = Vec::with_capacity(n);
+        for i in 0..n {
+            // Create two separated clusters (1_000..1_200 and 40_000..40_250) with indels & skips.
+            let pos = if i < n / 2 {
+                1_000 + (i * 3) % 150
+            } else {
+                40_000 + ((i - n / 2) * 4) % 200
+            };
+            let seq: Vec<u8> = (0..35)
+                .map(|j| bases[(j + seed_bias + rng.gen_range(4)) & 3])
+                .collect();
+            let qual: Vec<u8> = (0..35).map(|j| 10 + ((j * 5 + i) % 30) as u8).collect();
+            let cigar = if i % 4 == 0 {
+                vec![
+                    Op::new(Kind::Match, 15),
+                    Op::new(Kind::Deletion, 2),
+                    Op::new(Kind::Match, 20),
+                ]
+            } else if i % 4 == 1 {
+                vec![
+                    Op::new(Kind::Match, 10),
+                    Op::new(Kind::Insertion, 3),
+                    Op::new(Kind::Match, 22),
+                ]
+            } else if i % 4 == 2 {
+                vec![
+                    Op::new(Kind::Match, 10),
+                    Op::new(Kind::Skip, 10),
+                    Op::new(Kind::Match, 25),
+                ]
+            } else {
+                vec![Op::new(Kind::Match, 35)]
+            };
+            recs.push(
+                RecordBuf::builder()
+                    .set_name(format!("m_{seed_bias}_{i:04}"))
+                    .set_flags(Flags::empty())
+                    .set_reference_sequence_id(0)
+                    .set_alignment_start(Position::try_from(pos).unwrap())
+                    .set_mapping_quality(MappingQuality::new(60).unwrap())
+                    .set_cigar(cigar.into_iter().collect())
+                    .set_sequence(Sequence::from(seq))
+                    .set_quality_scores(QualityScores::from(qual))
+                    .build(),
+            );
+        }
+        recs.sort_by_key(|r| r.alignment_start().map(usize::from).unwrap());
+        recs
+    };
+
+    let recs_a = make_sample(0, 80);
+    let recs_b = make_sample(1, 70);
+    let fix_a = TempBamFixture::create(&header, &recs_a, true)?;
+    let fix_b = TempBamFixture::create(&header, &recs_b, true)?;
+
+    let pcfg = PlanConfig::default()
+        .with_target_chunk_bytes(512)
+        .with_max_window_bp(120);
+    let ra = ParallelReader::builder(&fix_a.bam_path)
+        .threads(4)
+        .plan_config(pcfg)
+        .build()?;
+    let rb = ParallelReader::builder(&fix_b.bam_path)
+        .threads(4)
+        .plan_config(pcfg)
+        .build()?;
+    let multi = MultiBamReader::new(vec![ra, rb])?;
+
+    let region: Region = "chr1:990-40300".parse().unwrap();
+    for &(skip_empty, min_bq) in &[(true, 0u8), (true, 20u8)] {
+        let cfg = PileupConfig::default()
+            .with_max_depth(8_000)
+            .with_min_base_quality(min_bq)
+            .with_skip_empty(skip_empty);
+        let parts = multi.par_pileup_windows(
+            Some(std::slice::from_ref(&region)),
+            cfg,
+            Vec::new,
+            |acc, _task, col| {
+                acc.push((
+                    col.pos(),
+                    collect_col_segments(&col.sample(0)),
+                    collect_col_segments(&col.sample(1)),
+                ));
+                Ok(())
+            },
+        )?;
+        let got: Vec<(usize, Vec<OracleSegment>, Vec<OracleSegment>)> =
+            parts.into_iter().flatten().collect();
+
+        let exp_a = oracle_pileup_window(&recs_a, 990, 40_300, cfg);
+        let exp_b = oracle_pileup_window(&recs_b, 990, 40_300, cfg);
+        let mut all_pos: Vec<usize> = exp_a.keys().chain(exp_b.keys()).copied().collect();
+        all_pos.sort_unstable();
+        all_pos.dedup();
+        let expected: Vec<(usize, Vec<OracleSegment>, Vec<OracleSegment>)> = all_pos
+            .into_iter()
+            .filter_map(|p| {
+                let sa = exp_a.get(&p).cloned().unwrap_or_default();
+                let sb = exp_b.get(&p).cloned().unwrap_or_default();
+                if !sa.is_empty() || !sb.is_empty() || !skip_empty {
+                    Some((p, sa, sb))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(got, expected, "multi streaming parity min_bq={min_bq}");
+    }
+
+    // Also verify `skip_empty = false` over a bounded sub-region + `max_depth = 2` cap.
+    let sub_reg: Region = "chr1:995-1060".parse().unwrap();
+    let cfg_full = PileupConfig::default()
+        .with_max_depth(8_000)
+        .with_skip_empty(false);
+    let got_full: Vec<usize> = multi
+        .par_pileup_windows(
+            Some(std::slice::from_ref(&sub_reg)),
+            cfg_full,
+            Vec::new,
+            |acc, _, col| {
+                acc.push(col.pos());
+                Ok(())
+            },
+        )?
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(got_full, (995usize..=1060).collect::<Vec<_>>());
+
+    let cfg_cap = PileupConfig::default().with_max_depth(2);
+    multi.par_pileup(&region, cfg_cap, |col| {
+        assert!(col.sample(0).depth() <= 2);
+        assert!(col.sample(1).depth() <= 2);
+        Ok(())
+    })?;
+
+    Ok(())
+}
+
+#[test]
+fn test_custom_thread_pool_and_unmapped_pooling() -> io::Result<()> {
+    let header = make_coord_sorted_header();
+    let mut records = make_synthetic_records(true);
+    // Append extra unplaced unmapped records at tail.
+    for i in 0..25usize {
+        records.push(
+            RecordBuf::builder()
+                .set_name(format!("tail_unmapped_{i:02}"))
+                .set_flags(Flags::UNMAPPED)
+                .set_sequence(Sequence::from(b"ACGT".to_vec()))
+                .set_quality_scores(QualityScores::from(vec![30; 4]))
+                .build(),
+        );
+    }
+
+    let fix = TempBamFixture::create(&header, &records, true)?;
+
+    // Build reader with custom `threads(2)` and `RecordFilter::mapped_primary()`.
+    let par = ParallelReader::builder(&fix.bam_path)
+        .threads(2)
+        .filter(RecordFilter::mapped_primary())
+        .plan_config(PlanConfig::default().with_target_chunk_bytes(1024))
+        .build()?;
+
+    let reg: Region = "chr1:1-50000".parse().unwrap();
+    let expected_depth = par.par_depth(&reg)?;
+
+    let pool_sizes = par.par_windows_with(
+        Some(std::slice::from_ref(&reg)),
+        || (),
+        |_, _, _| Ok(rayon::current_num_threads()),
+    )?;
+    assert!(!pool_sizes.is_empty());
+    assert!(pool_sizes.iter().all(|&n| n == 2));
+
+    let pileup_cols: usize = par
+        .par_pileup_windows(
+            Some(std::slice::from_ref(&reg)),
+            PileupConfig::default(),
+            || 0usize,
+            |cnt, _, col| {
+                if col.aligned_depth() > 0 {
+                    *cnt += 1;
+                }
+                Ok(())
+            },
+        )?
+        .into_iter()
+        .sum();
+    let expected_non_empty = expected_depth.iter().filter(|&&d| d > 0).count();
+    assert_eq!(pileup_cols, expected_non_empty);
+
+    // With `mapped_primary()` active, `par_unmapped_with` filters out UNMAPPED reads (0 returned)
+    // while preserving the reader's default filter for subsequent `par_fetch_regions` calls.
+    let unmapped_filtered: usize = par
+        .par_unmapped_with(
+            || 0usize,
+            |cnt, _, cs| {
+                cs.for_each_record(|_| {
+                    *cnt += 1;
+                    Ok(())
+                })?;
+                Ok(*cnt)
+            },
+        )?
+        .into_iter()
+        .sum();
+    assert_eq!(unmapped_filtered, 0);
+
+    // Confirm `par_fetch_regions` still honors `mapped_primary()` after pooled `par_unmapped_with`.
+    let fetched_mapped: usize = par
+        .par_fetch_regions(std::slice::from_ref(&reg), |_, rs| {
+            let mut n = 0usize;
+            rs.for_each_record(|_, rec| {
+                assert!(!rec.flags().is_unmapped());
+                n += 1;
+                Ok(())
+            })?;
+            Ok(n)
+        })?
+        .into_iter()
+        .sum();
+    assert!(fetched_mapped > 0);
+
+    // With `RecordFilter::all()`, `par_unmapped_with` via pooled streams sees every trailing unplaced read.
+    let expected_unmapped = records
+        .iter()
+        .filter(|r| r.reference_sequence_id().is_none())
+        .count();
+    let par_all = ParallelReader::builder(&fix.bam_path).threads(2).build()?;
+    let unmapped_all: usize = par_all
+        .par_unmapped_with(
+            || 0usize,
+            |cnt, _, cs| {
+                cs.for_each_record(|rec| {
+                    assert!(rec.reference_sequence_id().is_none());
+                    *cnt += 1;
+                    Ok(())
+                })?;
+                Ok(*cnt)
+            },
+        )?
+        .into_iter()
+        .sum();
+    assert_eq!(unmapped_all, expected_unmapped);
+
+    Ok(())
+}

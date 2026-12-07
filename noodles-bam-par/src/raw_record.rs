@@ -79,6 +79,11 @@ impl RawRecord {
         self.0.extend_from_slice(bytes);
     }
 
+    #[inline]
+    pub(crate) fn as_mut_vec(&mut self) -> &mut Vec<u8> {
+        &mut self.0
+    }
+
     /// Returns the raw BAM binary payload (`refID..aux`).
     #[inline(always)]
     pub fn as_bytes(&self) -> &[u8] {

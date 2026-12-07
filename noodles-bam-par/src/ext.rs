@@ -22,6 +22,19 @@ fn has_avx2() -> bool {
 }
 
 #[inline]
+pub(crate) fn alignment_span_fast_raw(raw: &[u8]) -> io::Result<Option<usize>> {
+    debug_assert!(raw.len() >= 32);
+    let l_read_name = usize::from(raw[8]);
+    let n_cigar_op = usize::from(u16::from_le_bytes([raw[12], raw[13]]));
+    if n_cigar_op == 0 {
+        return Ok(None);
+    }
+    let cigar_start = 32 + l_read_name;
+    let cigar_end = cigar_start + n_cigar_op * 4;
+    alignment_span_fast_bytes(&raw[cigar_start..cigar_end])
+}
+
+#[inline]
 pub(crate) fn alignment_span_fast_bytes(bytes: &[u8]) -> io::Result<Option<usize>> {
     if (bytes.len() & 3) != 0 {
         return Err(io::Error::new(

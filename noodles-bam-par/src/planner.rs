@@ -7,7 +7,11 @@ use noodles_bam::{Index as BamIndex, bai};
 use noodles_bgzf::VirtualPosition;
 use noodles_core::{Position, Region, region::Interval};
 use noodles_csi::{
-    self as csi, BinningIndex, binning_index::index::reference_sequence::bin::Chunk,
+    self as csi, BinningIndex,
+    binning_index::{
+        ReferenceSequence as _,
+        index::reference_sequence::{Bin, Index as _, bin::Chunk},
+    },
 };
 use noodles_sam as sam;
 use rayon::prelude::*;
@@ -375,12 +379,208 @@ struct RawTile {
     ref_id: usize,
     start: Position,
     end: Position,
-    original_index: usize,
-    dedup_start: Option<Position>,
+    targets: Vec<TargetRegion>,
     bgzf_chunks: Vec<Chunk>,
     min_c: u64,
     max_c: u64,
     eff_end_c: u64,
+}
+
+#[derive(Default)]
+struct ContigCache<'a> {
+    last: Option<(&'a [u8], usize, usize)>,
+}
+
+#[inline]
+pub(crate) fn query_index_fast(
+    index: &BamIndex,
+    ref_id: usize,
+    start: Position,
+    end: Position,
+    exclude_unmapped: bool,
+) -> io::Result<Vec<Chunk>> {
+    if start > end {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty or reversed region interval",
+        ));
+    }
+
+    let (min_shift, depth) = match index {
+        BamIndex::Bai(_) => (BAI_LINEAR_SHIFT as u8, 5u8),
+        BamIndex::Csi(csi_idx) => (csi_idx.min_shift(), csi_idx.depth()),
+    };
+
+    let total_shift = u32::from(min_shift) + 3 * u32::from(depth);
+    if usize::from(depth) >= 16 || total_shift >= usize::BITS {
+        return index.query(ref_id, Interval::from(start..=end));
+    }
+    let max_pos = 1usize << total_shift;
+    if end.get() > max_pos {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid end bound",
+        ));
+    }
+
+    let leaf_shift = u32::from(depth) * 3;
+    let leaf_first = ((1usize << leaf_shift) - 1) / 7;
+    let n_bins = leaf_first + (1usize << leaf_shift);
+
+    // Precompute inclusive reg2bins `[lo, hi]` ranges on the stack across `0..=depth`.
+    let beg0 = start.get() - 1;
+    let end0 = end.get() - 1;
+    let mut ranges = [(0usize, 0usize); 16];
+    let n_levels = usize::from(depth) + 1;
+    let mut total_candidates = 0usize;
+    let mut t = 0usize;
+    let mut s = total_shift;
+    for (l, slot) in ranges.iter_mut().take(n_levels).enumerate() {
+        let lo = t + (beg0 >> s);
+        let hi = t + (end0 >> s);
+        *slot = (lo, hi);
+        total_candidates = total_candidates.saturating_add(hi - lo + 1);
+        s = s.saturating_sub(3);
+        t += 1usize << (l * 3);
+    }
+
+    #[inline]
+    fn push_clamped_bin(
+        bin: &Bin,
+        min_off: VirtualPosition,
+        max_off: VirtualPosition,
+        out: &mut Vec<Chunk>,
+    ) {
+        for &c in bin.chunks() {
+            if c.end() > min_off && c.start() < max_off {
+                let u = c.start().max(min_off);
+                let v = c.end().min(max_off);
+                if u < v {
+                    out.push(Chunk::new(u, v));
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn compute_max_off<'a>(
+        end_pos: Position,
+        min_shift: u8,
+        leaf_first: usize,
+        n_bins: usize,
+        mut get_bin: impl FnMut(usize) -> Option<&'a Bin>,
+    ) -> VirtualPosition {
+        let mut bin = leaf_first + ((end_pos.get() - 1) >> min_shift) + 1;
+        if bin >= n_bins {
+            return VirtualPosition::MAX;
+        }
+        loop {
+            while bin > 0 && (bin % 8) == 1 {
+                bin = (bin - 1) / 8;
+            }
+            if bin == 0 {
+                return VirtualPosition::MAX;
+            }
+            if let Some(b) = get_bin(bin)
+                && let Some(first_start) = b.chunks().iter().map(|c| c.start()).min()
+            {
+                return first_start;
+            }
+            bin += 1;
+            if bin >= n_bins {
+                return VirtualPosition::MAX;
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    match index {
+        BamIndex::Bai(bai_idx) => {
+            let rs = bai_idx.reference_sequences().get(ref_id).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid reference sequence ID: {ref_id}"),
+                )
+            })?;
+            let bins = rs.bins();
+            if bins.is_empty() {
+                return Ok(out);
+            }
+            let linear = rs.index();
+            let rel_off = beg0 >> min_shift;
+            let mut min_off = linear.get(rel_off).copied().unwrap_or(VirtualPosition::MIN);
+            if !exclude_unmapped
+                && rs.metadata().is_none_or(|m| m.unmapped_record_count() > 0)
+                && min_off > VirtualPosition::MIN
+            {
+                let prefix_len = rel_off.min(linear.len());
+                let backed = linear[..prefix_len]
+                    .iter()
+                    .rev()
+                    .find(|&&v| v < min_off)
+                    .copied()
+                    .unwrap_or(VirtualPosition::MIN);
+                min_off = backed;
+            }
+            let max_off = compute_max_off(end, min_shift, leaf_first, n_bins, |id| bins.get(&id));
+
+            if total_candidates <= bins.len() {
+                for &(lo, hi) in &ranges[..n_levels] {
+                    for bin_id in lo..=hi {
+                        if let Some(b) = bins.get(&bin_id) {
+                            push_clamped_bin(b, min_off, max_off, &mut out);
+                        }
+                    }
+                }
+            } else {
+                for (&bin_id, b) in bins {
+                    if bin_id < n_bins
+                        && ranges[..n_levels]
+                            .iter()
+                            .any(|&(lo, hi)| bin_id >= lo && bin_id <= hi)
+                    {
+                        push_clamped_bin(b, min_off, max_off, &mut out);
+                    }
+                }
+            }
+        }
+        BamIndex::Csi(csi_idx) => {
+            let rs = csi_idx.reference_sequences().get(ref_id).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid reference sequence ID: {ref_id}"),
+                )
+            })?;
+            let bins = rs.bins();
+            if bins.is_empty() {
+                return Ok(out);
+            }
+            let min_off = rs.index().min_offset(min_shift, depth, start);
+            let max_off = compute_max_off(end, min_shift, leaf_first, n_bins, |id| bins.get(&id));
+
+            if total_candidates <= bins.len() {
+                for &(lo, hi) in &ranges[..n_levels] {
+                    for bin_id in lo..=hi {
+                        if let Some(b) = bins.get(&bin_id) {
+                            push_clamped_bin(b, min_off, max_off, &mut out);
+                        }
+                    }
+                }
+            } else {
+                for (&bin_id, b) in bins {
+                    if bin_id < n_bins
+                        && ranges[..n_levels]
+                            .iter()
+                            .any(|&(lo, hi)| bin_id >= lo && bin_id <= hi)
+                    {
+                        push_clamped_bin(b, min_off, max_off, &mut out);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(merge_bgzf_chunks(out, 0))
 }
 
 #[inline]
@@ -442,18 +642,17 @@ fn schedule_tasks_hybrid<T>(
     });
 }
 
-fn push_interval_tile(
+#[inline]
+fn make_raw_tile_from_chunks(
     index: &BamIndex,
     ref_id: usize,
-    sub_start: Position,
-    sub_end: Position,
-    original_index: usize,
-    dedup_start: Option<Position>,
-    out: &mut Vec<RawTile>,
-) -> io::Result<()> {
-    let bgzf_chunks = index.query(ref_id, Interval::from(sub_start..=sub_end))?;
+    start: Position,
+    end: Position,
+    targets: Vec<TargetRegion>,
+    bgzf_chunks: Vec<Chunk>,
+) -> Option<RawTile> {
     if bgzf_chunks.is_empty() {
-        return Ok(());
+        return None;
     }
     let min_c = bgzf_chunks
         .iter()
@@ -465,50 +664,71 @@ fn push_interval_tile(
         .map(|c| c.end().compressed())
         .max()
         .unwrap_or(min_c);
-    let eff_end_c = effective_compressed_end(index, ref_id, sub_end, min_c, max_c);
-    out.push(RawTile {
+    let eff_end_c = effective_compressed_end(index, ref_id, end, min_c, max_c);
+    Some(RawTile {
         ref_id,
-        start: sub_start,
-        end: sub_end,
-        original_index,
-        dedup_start,
+        start,
+        end,
+        targets,
         bgzf_chunks,
         min_c,
         max_c,
         eff_end_c,
-    });
-    Ok(())
+    })
 }
 
-fn build_tiles_for_region(
-    header: &sam::Header,
+fn build_tiles_for_single(
     index: &BamIndex,
+    ref_id: usize,
+    bounds: (Position, Position),
     original_index: usize,
-    region: &Region,
     target_bytes: u64,
-) -> io::Result<Vec<RawTile>> {
-    let (ref_id, start, end) = resolve_closed_region(header, region)?;
+    exclude_unmapped: bool,
+    out: &mut Vec<RawTile>,
+) -> io::Result<()> {
+    let (start, end) = bounds;
     let shift = index_shift(index);
     if ((start.get().saturating_sub(1)) >> shift) == ((end.get().saturating_sub(1)) >> shift) {
-        let mut local = Vec::with_capacity(1);
-        push_interval_tile(index, ref_id, start, end, original_index, None, &mut local)?;
-        return Ok(local);
+        let chunks = query_index_fast(index, ref_id, start, end, exclude_unmapped)?;
+        if let Some(tile) = make_raw_tile_from_chunks(
+            index,
+            ref_id,
+            start,
+            end,
+            vec![TargetRegion {
+                original_index,
+                start,
+                end,
+                dedup_start: None,
+            }],
+            chunks,
+        ) {
+            out.push(tile);
+        }
+        return Ok(());
     }
     let sub_intervals =
         split_interval_by_index_bytes(index, ref_id, start, end, target_bytes, None)?;
-    let mut local = Vec::with_capacity(sub_intervals.len());
     for (sub_idx, (sub_start, sub_end)) in sub_intervals.into_iter().enumerate() {
-        push_interval_tile(
+        let chunks = query_index_fast(index, ref_id, sub_start, sub_end, exclude_unmapped)?;
+        let dedup_start = if sub_idx > 0 { Some(sub_start) } else { None };
+        if let Some(tile) = make_raw_tile_from_chunks(
             index,
             ref_id,
             sub_start,
             sub_end,
-            original_index,
-            if sub_idx > 0 { Some(sub_start) } else { None },
-            &mut local,
-        )?;
+            vec![TargetRegion {
+                original_index,
+                start: sub_start,
+                end: sub_end,
+                dedup_start,
+            }],
+            chunks,
+        ) {
+            out.push(tile);
+        }
     }
-    Ok(local)
+    Ok(())
 }
 
 fn coalesce_raw_tiles(
@@ -521,7 +741,6 @@ fn coalesce_raw_tiles(
             .cmp(&b.ref_id)
             .then_with(|| a.start.cmp(&b.start))
             .then_with(|| a.end.cmp(&b.end))
-            .then_with(|| a.original_index.cmp(&b.original_index))
     });
 
     let mut tasks = Vec::new();
@@ -597,12 +816,7 @@ fn coalesce_raw_tiles(
             cur_max_end = cur_max_end.max(tile.end);
         }
 
-        cur_tiles.push(TargetRegion {
-            original_index: tile.original_index,
-            start: tile.start,
-            end: tile.end,
-            dedup_start: tile.dedup_start,
-        });
+        cur_tiles.extend(tile.targets);
         cur_chunks.extend(tile.bgzf_chunks);
     }
 
@@ -637,56 +851,226 @@ pub fn plan_regions(
     regions: &[Region],
     cfg: PlanConfig,
 ) -> io::Result<Vec<RegionTask>> {
+    plan_regions_with_filter(header, index, regions, cfg, false)
+}
+
+enum TileWork {
+    SingleBinGroup {
+        ref_id: usize,
+        min_start: Position,
+        max_end: Position,
+        targets: Vec<TargetRegion>,
+    },
+    MultiBin {
+        ref_id: usize,
+        start: Position,
+        end: Position,
+        original_index: usize,
+    },
+}
+
+fn build_tile_work_items(
+    sorted_items: &[(usize, Position, Position, usize)],
+    shift: usize,
+) -> Vec<TileWork> {
+    let mut work: Vec<TileWork> = Vec::with_capacity(sorted_items.len());
+    let mut i = 0usize;
+    while i < sorted_items.len() {
+        let (ref_id, start, end, orig_idx) = sorted_items[i];
+        let bin_s = (start.get().saturating_sub(1)) >> shift;
+        let bin_e = (end.get().saturating_sub(1)) >> shift;
+        if bin_s == bin_e {
+            let mut min_start = start;
+            let mut max_end = end;
+            let mut targets = vec![TargetRegion {
+                original_index: orig_idx,
+                start,
+                end,
+                dedup_start: None,
+            }];
+            let mut j = i + 1;
+            while j < sorted_items.len() {
+                let (r2, s2, e2, o2) = sorted_items[j];
+                if r2 != ref_id {
+                    break;
+                }
+                let bs2 = (s2.get().saturating_sub(1)) >> shift;
+                let be2 = (e2.get().saturating_sub(1)) >> shift;
+                if bs2 == bin_s && be2 == bin_s {
+                    if s2 < min_start {
+                        min_start = s2;
+                    }
+                    if e2 > max_end {
+                        max_end = e2;
+                    }
+                    targets.push(TargetRegion {
+                        original_index: o2,
+                        start: s2,
+                        end: e2,
+                        dedup_start: None,
+                    });
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            work.push(TileWork::SingleBinGroup {
+                ref_id,
+                min_start,
+                max_end,
+                targets,
+            });
+            i = j;
+        } else {
+            work.push(TileWork::MultiBin {
+                ref_id,
+                start,
+                end,
+                original_index: orig_idx,
+            });
+            i += 1;
+        }
+    }
+    work
+}
+
+pub(crate) fn plan_regions_with_filter(
+    header: &sam::Header,
+    index: &BamIndex,
+    regions: &[Region],
+    cfg: PlanConfig,
+    exclude_unmapped: bool,
+) -> io::Result<Vec<RegionTask>> {
     if regions.is_empty() {
         return Ok(Vec::new());
     }
 
-    let target_bytes = cfg.target_chunk_bytes.max(1);
-    let tiles: Vec<RawTile> = if regions.len() >= 256 {
-        let per_reg = regions
-            .par_iter()
+    let mut resolved: Vec<(usize, Position, Position, usize)> = if regions.len() >= 256 {
+        let per_chunk = regions
+            .par_chunks(256)
             .enumerate()
-            .map(|(original_index, region)| {
-                build_tiles_for_region(header, index, original_index, region, target_bytes)
+            .map(|(chunk_idx, slice)| {
+                let base = chunk_idx * 256;
+                let mut cache = ContigCache::default();
+                let mut local = Vec::with_capacity(slice.len());
+                for (off, reg) in slice.iter().enumerate() {
+                    let (ref_id, s, e, _) = resolve_closed_region_cached(header, reg, &mut cache)?;
+                    local.push((ref_id, s, e, base + off));
+                }
+                Ok(local)
             })
             .collect::<io::Result<Vec<_>>>()?;
-        per_reg.into_iter().flatten().collect()
+        per_chunk.into_iter().flatten().collect()
     } else {
+        let mut cache = ContigCache::default();
         let mut v = Vec::with_capacity(regions.len());
-        for (original_index, region) in regions.iter().enumerate() {
-            v.extend(build_tiles_for_region(
-                header,
-                index,
-                original_index,
-                region,
-                target_bytes,
-            )?);
+        for (orig_idx, reg) in regions.iter().enumerate() {
+            let (ref_id, s, e, _) = resolve_closed_region_cached(header, reg, &mut cache)?;
+            v.push((ref_id, s, e, orig_idx));
         }
         v
+    };
+
+    resolved.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+
+    let target_bytes = cfg.target_chunk_bytes.max(1);
+    let shift = index_shift(index);
+    let work = build_tile_work_items(&resolved, shift);
+
+    let run_item = |item: TileWork| -> io::Result<Vec<RawTile>> {
+        match item {
+            TileWork::SingleBinGroup {
+                ref_id,
+                min_start,
+                max_end,
+                targets,
+            } => {
+                let chunks = query_index_fast(index, ref_id, min_start, max_end, exclude_unmapped)?;
+                let mut local = Vec::with_capacity(1);
+                if let Some(tile) =
+                    make_raw_tile_from_chunks(index, ref_id, min_start, max_end, targets, chunks)
+                {
+                    local.push(tile);
+                }
+                Ok(local)
+            }
+            TileWork::MultiBin {
+                ref_id,
+                start,
+                end,
+                original_index,
+            } => {
+                let mut local = Vec::new();
+                build_tiles_for_single(
+                    index,
+                    ref_id,
+                    (start, end),
+                    original_index,
+                    target_bytes,
+                    exclude_unmapped,
+                    &mut local,
+                )?;
+                Ok(local)
+            }
+        }
+    };
+
+    let tiles: Vec<RawTile> = if work.len() >= 64 {
+        work.into_par_iter()
+            .map(run_item)
+            .collect::<io::Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .collect()
+    } else {
+        let mut out = Vec::with_capacity(work.len());
+        for item in work {
+            out.extend(run_item(item)?);
+        }
+        out
     };
 
     Ok(coalesce_raw_tiles(tiles, cfg, target_bytes))
 }
 
 /// Plans strictly disjoint site spans coalesced into byte-bounded [`RegionTask`]s for site-jumping pileup.
-pub(crate) fn plan_regions_for_sites(
+pub(crate) fn plan_regions_for_sites_with_filter(
     header: &sam::Header,
     index: &BamIndex,
     sites: &[Region],
     cfg: PlanConfig,
+    exclude_unmapped: bool,
 ) -> io::Result<Vec<RegionTask>> {
     if sites.is_empty() {
         return Ok(Vec::new());
     }
     let mut resolved: Vec<(usize, Position, Position)> = if sites.len() >= 256 {
         sites
-            .par_iter()
-            .map(|reg| resolve_closed_region(header, reg))
+            .par_chunks(256)
+            .map(|slice| {
+                let mut cache = ContigCache::default();
+                let mut local = Vec::with_capacity(slice.len());
+                for reg in slice {
+                    let (ref_id, s, e, _) = resolve_closed_region_cached(header, reg, &mut cache)?;
+                    local.push((ref_id, s, e));
+                }
+                Ok(local)
+            })
             .collect::<io::Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .collect()
     } else {
+        let mut cache = ContigCache::default();
         let mut v = Vec::with_capacity(sites.len());
         for reg in sites {
-            v.push(resolve_closed_region(header, reg)?);
+            let (ref_id, s, e, _) = resolve_closed_region_cached(header, reg, &mut cache)?;
+            v.push((ref_id, s, e));
         }
         v
     };
@@ -696,7 +1080,7 @@ pub(crate) fn plan_regions_for_sites(
             .then_with(|| a.1.cmp(&b.1))
             .then_with(|| a.2.cmp(&b.2))
     });
-    let mut merged: Vec<(usize, Position, Position)> = Vec::with_capacity(resolved.len());
+    let mut merged: Vec<(usize, Position, Position, usize)> = Vec::with_capacity(resolved.len());
     for (ref_id, start, end) in resolved {
         if let Some(last) = merged.last_mut()
             && last.0 == ref_id
@@ -707,42 +1091,73 @@ pub(crate) fn plan_regions_for_sites(
             }
             continue;
         }
-        merged.push((ref_id, start, end));
+        merged.push((ref_id, start, end, 0));
     }
 
     let target_bytes = cfg.target_chunk_bytes.max(1);
     let shift = index_shift(index);
-    let build_span = |ref_id: usize, start: Position, end: Position| -> io::Result<Vec<RawTile>> {
-        if ((start.get().saturating_sub(1)) >> shift) == ((end.get().saturating_sub(1)) >> shift) {
-            let mut local = Vec::with_capacity(1);
-            push_interval_tile(index, ref_id, start, end, 0, None, &mut local)?;
-            return Ok(local);
+    let work = build_tile_work_items(&merged, shift);
+
+    let run_item = |item: TileWork| -> io::Result<Vec<RawTile>> {
+        match item {
+            TileWork::SingleBinGroup {
+                ref_id,
+                min_start,
+                max_end,
+                targets,
+            } => {
+                let chunks = query_index_fast(index, ref_id, min_start, max_end, exclude_unmapped)?;
+                let mut local = Vec::with_capacity(1);
+                if let Some(tile) =
+                    make_raw_tile_from_chunks(index, ref_id, min_start, max_end, targets, chunks)
+                {
+                    local.push(tile);
+                }
+                Ok(local)
+            }
+            TileWork::MultiBin {
+                ref_id, start, end, ..
+            } => {
+                let subs =
+                    split_interval_by_index_bytes(index, ref_id, start, end, target_bytes, None)?;
+                let mut local = Vec::with_capacity(subs.len());
+                for (s, e) in subs {
+                    let chunks = query_index_fast(index, ref_id, s, e, exclude_unmapped)?;
+                    if let Some(tile) = make_raw_tile_from_chunks(
+                        index,
+                        ref_id,
+                        s,
+                        e,
+                        vec![TargetRegion {
+                            original_index: 0,
+                            start: s,
+                            end: e,
+                            dedup_start: None,
+                        }],
+                        chunks,
+                    ) {
+                        local.push(tile);
+                    }
+                }
+                Ok(local)
+            }
         }
-        let subs = split_interval_by_index_bytes(index, ref_id, start, end, target_bytes, None)?;
-        let mut local = Vec::with_capacity(subs.len());
-        for (s, e) in subs {
-            push_interval_tile(index, ref_id, s, e, 0, None, &mut local)?;
-        }
-        Ok(local)
     };
 
-    let mut tiles: Vec<RawTile> = if merged.len() >= 64 {
-        let per_span = merged
-            .par_iter()
-            .map(|&(ref_id, start, end)| build_span(ref_id, start, end))
-            .collect::<io::Result<Vec<_>>>()?;
-        per_span.into_iter().flatten().collect()
+    let tiles: Vec<RawTile> = if work.len() >= 64 {
+        work.into_par_iter()
+            .map(run_item)
+            .collect::<io::Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .collect()
     } else {
-        let mut v = Vec::with_capacity(merged.len());
-        for (ref_id, start, end) in merged {
-            v.extend(build_span(ref_id, start, end)?);
+        let mut out = Vec::with_capacity(work.len());
+        for item in work {
+            out.extend(run_item(item)?);
         }
-        v
+        out
     };
-
-    for (idx, tile) in tiles.iter_mut().enumerate() {
-        tile.original_index = idx;
-    }
 
     Ok(coalesce_raw_tiles(tiles, cfg, target_bytes))
 }
@@ -757,7 +1172,7 @@ pub fn plan_windows(
     regions: Option<&[Region]>,
     cfg: PlanConfig,
 ) -> io::Result<Vec<WindowTask>> {
-    plan_windows_all(header, index, regions, cfg, false)
+    plan_windows_all(header, index, regions, cfg, false, false)
 }
 
 pub(crate) fn plan_windows_all(
@@ -766,26 +1181,29 @@ pub(crate) fn plan_windows_all(
     regions: Option<&[Region]>,
     cfg: PlanConfig,
     include_empty: bool,
+    exclude_unmapped: bool,
 ) -> io::Result<Vec<WindowTask>> {
     let mut resolved: Vec<(usize, Position, Position, usize)> = match regions {
         Some(regs) => {
-            let resolve_one = |reg: &Region| {
-                let (ref_id, start, end) = resolve_closed_region(header, reg)?;
-                let contig_len = header
-                    .reference_sequences()
-                    .get_index(ref_id)
-                    .map(|(_, rs)| rs.length().get())
-                    .unwrap_or(end.get());
-                Ok((ref_id, start, end, contig_len))
-            };
             if regs.len() >= 256 {
-                regs.par_iter()
-                    .map(resolve_one)
+                regs.par_chunks(256)
+                    .map(|slice| {
+                        let mut cache = ContigCache::default();
+                        let mut local = Vec::with_capacity(slice.len());
+                        for reg in slice {
+                            local.push(resolve_closed_region_cached(header, reg, &mut cache)?);
+                        }
+                        Ok(local)
+                    })
                     .collect::<io::Result<Vec<_>>>()?
+                    .into_iter()
+                    .flatten()
+                    .collect()
             } else {
+                let mut cache = ContigCache::default();
                 let mut v = Vec::with_capacity(regs.len());
                 for reg in regs {
-                    v.push(resolve_one(reg)?);
+                    v.push(resolve_closed_region_cached(header, reg, &mut cache)?);
                 }
                 v
             }
@@ -826,6 +1244,45 @@ pub(crate) fn plan_windows_all(
     }
 
     let target_bytes = cfg.target_chunk_bytes.max(1);
+    let shift = index_shift(index);
+    let build_one_window = |ref_id: usize,
+                            emit_start: Position,
+                            emit_end: Position,
+                            contig_len: usize|
+     -> io::Result<Option<WindowTask>> {
+        let fetch_start_bp = emit_start.get().saturating_sub(cfg.halo_bp).max(1);
+        let fetch_end_bp = emit_end.get().saturating_add(cfg.halo_bp).min(contig_len);
+        let fetch_start = pos_or_err(fetch_start_bp)?;
+        let fetch_end = pos_or_err(fetch_end_bp)?;
+
+        let bgzf_chunks =
+            query_index_fast(index, ref_id, fetch_start, fetch_end, exclude_unmapped)?;
+        if !include_empty && bgzf_chunks.is_empty() {
+            return Ok(None);
+        }
+        let raw_sum = sum_chunk_comp_bytes(&bgzf_chunks);
+        let est_bytes = if let Some(first) = bgzf_chunks.first() {
+            let min_c = first.start().compressed();
+            let raw_max_c = bgzf_chunks
+                .last()
+                .map(|c| c.end().compressed())
+                .unwrap_or(min_c);
+            let eff_end = effective_compressed_end(index, ref_id, fetch_end, min_c, raw_max_c);
+            eff_end.saturating_sub(min_c).max(1).min(raw_sum)
+        } else {
+            raw_sum
+        };
+
+        Ok(Some(WindowTask {
+            window_index: 0,
+            reference_sequence_id: ref_id,
+            emit_interval: Interval::from(emit_start..=emit_end),
+            fetch_interval: Interval::from(fetch_start..=fetch_end),
+            bgzf_chunks,
+            estimated_comp_bytes: est_bytes,
+        }))
+    };
+
     let build_span_windows = |(ref_id, span_start, span_end, contig_len): (
         usize,
         Position,
@@ -833,6 +1290,15 @@ pub(crate) fn plan_windows_all(
         usize,
     )|
      -> io::Result<Vec<WindowTask>> {
+        if cfg.max_window_bp.is_none()
+            && ((span_start.get().saturating_sub(1)) >> shift)
+                == ((span_end.get().saturating_sub(1)) >> shift)
+        {
+            return match build_one_window(ref_id, span_start, span_end, contig_len)? {
+                Some(w) => Ok(vec![w]),
+                None => Ok(Vec::new()),
+            };
+        }
         let mut local = Vec::new();
         for (emit_start, emit_end) in split_interval_by_index_bytes(
             index,
@@ -842,40 +1308,9 @@ pub(crate) fn plan_windows_all(
             target_bytes,
             cfg.max_window_bp,
         )? {
-            let fetch_start_bp = emit_start.get().saturating_sub(cfg.halo_bp).max(1);
-            let fetch_end_bp = emit_end.get().saturating_add(cfg.halo_bp).min(contig_len);
-            let fetch_start = pos_or_err(fetch_start_bp)?;
-            let fetch_end = pos_or_err(fetch_end_bp)?;
-
-            let emit_interval = Interval::from(emit_start..=emit_end);
-            let fetch_interval = Interval::from(fetch_start..=fetch_end);
-
-            let raw_chunks = index.query(ref_id, fetch_interval)?;
-            let bgzf_chunks = merge_bgzf_chunks(raw_chunks, 0);
-            if !include_empty && bgzf_chunks.is_empty() {
-                continue;
+            if let Some(w) = build_one_window(ref_id, emit_start, emit_end, contig_len)? {
+                local.push(w);
             }
-            let raw_sum = sum_chunk_comp_bytes(&bgzf_chunks);
-            let est_bytes = if let Some(first) = bgzf_chunks.first() {
-                let min_c = first.start().compressed();
-                let raw_max_c = bgzf_chunks
-                    .last()
-                    .map(|c| c.end().compressed())
-                    .unwrap_or(min_c);
-                let eff_end = effective_compressed_end(index, ref_id, fetch_end, min_c, raw_max_c);
-                eff_end.saturating_sub(min_c).max(1).min(raw_sum)
-            } else {
-                raw_sum
-            };
-
-            local.push(WindowTask {
-                window_index: 0,
-                reference_sequence_id: ref_id,
-                emit_interval,
-                fetch_interval,
-                bgzf_chunks,
-                estimated_comp_bytes: est_bytes,
-            });
         }
         Ok(local)
     };
@@ -909,24 +1344,41 @@ pub(crate) fn plan_windows_all(
     Ok(windows)
 }
 
-pub(crate) fn resolve_closed_region(
+#[inline]
+fn resolve_closed_region_cached<'a>(
     header: &sam::Header,
-    region: &Region,
-) -> io::Result<(usize, Position, Position)> {
-    let ref_sequences = header.reference_sequences();
-    let ref_id = ref_sequences.get_index_of(region.name()).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("region reference sequence not found in BAM header: {region:?}"),
-        )
-    })?;
-    let (_, ref_map) = ref_sequences.get_index(ref_id).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("missing reference sequence entry for index {ref_id}"),
-        )
-    })?;
-    let contig_len = ref_map.length().get();
+    region: &'a Region,
+    cache: &mut ContigCache<'a>,
+) -> io::Result<(usize, Position, Position, usize)> {
+    let name_bytes = region.name().as_ref();
+    let (ref_id, contig_len) = if let Some((cached_name, cid, clen)) = cache.last
+        && cached_name == name_bytes
+    {
+        (cid, clen)
+    } else {
+        let ref_sequences = header.reference_sequences();
+        let ref_id = ref_sequences.get_index_of(region.name()).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("region reference sequence not found in BAM header: {region:?}"),
+            )
+        })?;
+        let (_, ref_map) = ref_sequences.get_index(ref_id).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("missing reference sequence entry for index {ref_id}"),
+            )
+        })?;
+        let contig_len = ref_map.length().get();
+        cache.last = Some((name_bytes, ref_id, contig_len));
+        (ref_id, contig_len)
+    };
+    let (start, end) = resolve_region_bounds(region, contig_len)?;
+    Ok((ref_id, start, end, contig_len))
+}
+
+#[inline]
+fn resolve_region_bounds(region: &Region, contig_len: usize) -> io::Result<(Position, Position)> {
     let max_pos = pos_or_err(contig_len)?;
 
     let start = match region.start() {
@@ -958,6 +1410,15 @@ pub(crate) fn resolve_closed_region(
         ));
     }
 
+    Ok((start, end))
+}
+
+pub(crate) fn resolve_closed_region(
+    header: &sam::Header,
+    region: &Region,
+) -> io::Result<(usize, Position, Position)> {
+    let mut cache = ContigCache::default();
+    let (ref_id, start, end, _) = resolve_closed_region_cached(header, region, &mut cache)?;
     Ok((ref_id, start, end))
 }
 
@@ -1102,29 +1563,29 @@ fn split_interval_by_index_bytes(
 
 /// Merges overlapping or nearby BGZF [`Chunk`]s sorted by start offset.
 pub fn merge_bgzf_chunks(mut chunks: Vec<Chunk>, merge_gap_bytes: u64) -> Vec<Chunk> {
-    if chunks.is_empty() {
+    if chunks.len() <= 1 {
         return chunks;
     }
 
-    chunks.sort_by(|a, b| {
+    chunks.sort_unstable_by(|a, b| {
         a.start()
             .cmp(&b.start())
             .then_with(|| a.end().cmp(&b.end()))
     });
 
-    let mut merged = Vec::with_capacity(chunks.len());
-    let mut cur = chunks[0];
-
-    for next in chunks.into_iter().skip(1) {
+    let mut write = 0usize;
+    for read in 1..chunks.len() {
+        let next = chunks[read];
+        let cur = chunks[write];
         if next.start().compressed() <= cur.end().compressed().saturating_add(merge_gap_bytes) {
-            cur = Chunk::new(cur.start(), cur.end().max(next.end()));
+            chunks[write] = Chunk::new(cur.start(), cur.end().max(next.end()));
         } else {
-            merged.push(cur);
-            cur = next;
+            write += 1;
+            chunks[write] = next;
         }
     }
-    merged.push(cur);
-    merged
+    chunks.truncate(write + 1);
+    chunks
 }
 
 #[inline]

@@ -3,33 +3,35 @@
 //!
 //! # Key Capabilities
 //!
-//! - **Whole-BAM & unindexed parallelism**: Byte-weighted `.bai`/`.csi` scheduling and O(1) BGZF + 4-record sync ([`ParallelReader`], [`plan_unindexed_file`]).
-//! - **L2-resident I/O & integrity**: Chunk-aware `pread` (default [`IoMode::Pread`]) or [`IoMode::Mmap`] (`~7–9 MB` RSS), with `libdeflate` CRC32 on by default.
+//! - **Whole-BAM, `.bai`/`.csi` & unindexed parallelism**: `O(depth)` `.bai`/`.csi` index queries with `[min_off, max_off]` chunk clamping, byte-weighted partitioning, and O(1) BGZF + 4-record sync ([`ParallelReader`], [`plan_unindexed_file`]).
+//! - **L2-resident I/O, caching & integrity**: Adaptive `32–256 KiB` gap-aware `pread` (default [`IoMode::Pread`]) or [`IoMode::Mmap`] (`~7–9 MB` RSS), 4-block decompressed LRU cache, warm worker stream/engine pooling, and `libdeflate` CRC32 on by default.
 //! - **Zero-copy BAM extensions**: [`RecordRefExt`] adds allocation-free `alignment_end_fast`, 32B header [`RecordFilter`] pushdown, zero-copy `aux_*` lookups, and 1-copy [`RawRecord`].
-//! - **Coalesced BED, balanced pileup & multi-BAM**: `par_fetch_regions`, byte-weighted `par_windows_with`, [`MultiBamReader`], bounded ordered streaming, [`CancelToken`], and [`Progress`].
+//! - **Coalesced BED, balanced pileup & multi-BAM**: `par_fetch_regions`, site-jumping [`ParallelReader::par_pileup_sites`], [`ParallelReader::par_depth`], `O(depth)` streaming [`MultiBamReader`], bounded ordered streaming, [`CancelToken`], and [`Progress`].
 //!
 //! # Which API Should I Use?
 //!
 //! | Workload | Recommended API | Why |
 //! |---|---|---|
 //! | Whole-BAM scan / stats (indexed or unindexed) | [`ParallelReader::par_fold_records`] / [`ParallelReader::par_chunks_ordered`] | End-to-end per-core inflate + filter (`~7–9 MB` RSS) |
-//! | One large region (`pysam`-style column pileup) | [`ParallelReader::pileup`] / [`ParallelReader::par_pileup`] | Byte-balanced windows, 16B `SegmentEntry` |
+//! | One large region (`pysam`-style column pileup) | [`ParallelReader::pileup`] / [`ParallelReader::par_pileup`] | Byte-balanced windows, 64B `ActiveCursor` slab & 16B `SegmentEntry` |
 //! | One large region (coverage depth only) | [`ParallelReader::par_depth`] | Single dense `Vec<u32>`, no active-read buffering |
 //! | Many BED intervals or batched VCF sites (counting bases/REF/ALT, skipping gaps) | [`ParallelReader::par_fetch_regions`] | Byte-coalesced BGZF sweep, zero-copy `RecordRef`, skips gap bases |
-//! | Clustered VCF sites needing [`PileupColumn`] without manual batching | [`ParallelReader::par_pileup_sites`] | Auto-coalesces sites, skips non-hitting read copies, jumps gap bases |
+//! | Clustered VCF sites needing [`PileupColumn`] without manual batching | [`ParallelReader::par_pileup_sites`] | Same-16kb-bin dedup, skips non-hitting copies, jumps gap bases |
 //! | Many batched regions needing full [`PileupColumn`] | [`ParallelReader::pileup_regions`] / [`ParallelReader::par_pileup_windows`] | One parallel pass over all batches (never loop `par_pileup`) |
-//! | Paired Tumor/Normal or cohort `mpileup` | [`MultiBamReader::par_pileup`] / [`MultiBamReader::par_pileup_windows`] | Joint compressed-byte window balance across BAMs |
+//! | Paired Tumor/Normal or cohort `mpileup` | [`MultiBamReader::par_pileup`] / [`MultiBamReader::par_pileup_windows`] | Joint compressed-byte windows, `O(depth)` lockstep streaming |
 //!
 //! # Performance Checklist (Avoid Common Traps)
 //!
-//! 1. **Build [`ParallelReader`] once and reuse it** — `open`/`build` parses `.bai`/`.csi` from disk, and reusing the reader keeps worker [`BlockStream`] & `PileupEngine` pools warm across queries.
+//! 1. **Build [`ParallelReader`] once and reuse it** — `open`/`build` parses `.bai`/`.csi` from disk, reusing the reader keeps worker [`BlockStream`] & `PileupEngine` pools warm across queries, and `.threads(N)` isolates both index planning and execution onto the reader's private Rayon pool.
 //! 2. **Never call `par_pileup(&batch)` or `par_query(&batch)` inside a loop** — small `<16 kb`
 //!    batches get no intra-batch parallelism and waste scheduling overhead. Pass the entire
 //!    `&[Region]` slice once to [`ParallelReader::par_fetch_regions`],
 //!    [`ParallelReader::par_pileup_sites`], or [`ParallelReader::par_pileup_windows`].
 //! 3. **Prefer [`ParallelReader::par_pileup_sites`] or [`ParallelReader::par_fetch_regions`]** when
-//!    skipping non-target gap coordinates (`101`, `102`), and pre-batch clustered VCF sites
-//!    (`2–10 kb`) for peak zero-copy throughput on `par_fetch_regions`.
+//!    skipping non-target gap coordinates (`101`, `102`) — both automatically deduplicate
+//!    same-16kb-bin index queries and trim trailing parent-bin chunks via `[min_off, max_off]`,
+//!    making even unbatched 1-bp site slices fast (optional `2–10 kb` pre-batching still maximizes
+//!    zero-copy throughput on `par_fetch_regions`).
 //! 4. **Keep BGZF CRC32 enabled (`verify_crc(true)`, the default)** in production to preserve
 //!    end-to-end decompression integrity checks.
 //!
@@ -90,7 +92,7 @@
 //! ## 3. Parallel `pysam`-style column pileup & per-base depth
 //!
 //! [`ParallelReader::pileup`] builds a fluent [`PileupQuery`] yielding `pysam`-style per-base
-//! columns (`pos`, `depth`, lazy base/qual, indels) across parallel byte-weighted windows, while
+//! columns (`pos`, `depth`, inline base/qual, indels) across parallel byte-weighted windows, while
 //! [`ParallelReader::par_depth`] computes `samtools depth`-style coverage (`M`/`=`/`X`, skipping
 //! `D`/`N`):
 //!
@@ -115,26 +117,36 @@
 //! # Ok::<_, Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! ## 4. Batched VCF-site counting (`chr1:100`, `chr1:103`, ...)
+//! ## 4. VCF-site counting & site-jumping pileup (`chr1:100`, `chr1:103`, ...)
 //!
-//! Group clustered variant coordinates into `2–10 kb` batch intervals once, then pass the whole
-//! slice to [`ParallelReader::par_fetch_regions`] so shared BGZF blocks inflate at most once and
-//! non-target gap coordinates (`101`, `102`) are never stepped:
+//! Pass raw 1-bp VCF coordinates directly to [`ParallelReader::par_pileup_sites`] (auto-coalesces
+//! same-16kb-bin queries and jumps gap coordinates), or pre-batch clustered sites into `2–10 kb`
+//! intervals with [`ParallelReader::par_fetch_regions`] for peak zero-copy throughput:
 //!
 //! ```no_run
-//! use noodles_bam_par::{ParallelReader, PlanConfig, RecordFilter};
+//! use noodles_bam_par::{ParallelReader, PileupConfig, PlanConfig, RecordFilter};
 //! use noodles_core::Region;
 //!
-//! // Greedy 2–10 kb batches covering clustered sites (e.g. chr1:100 and chr1:103 -> chr1:100-103)
-//! let batch_regions: Vec<Region> = vec!["chr1:100-103".parse()?, "chr1:5000-5120".parse()?];
-//! let batch_sites: Vec<Vec<usize>> = vec![vec![100, 103], vec![5000, 5042, 5120]];
-//!
-//! // Build once (verify_crc = true default) and pass all batches in ONE parallel call:
 //! let reader = ParallelReader::builder("sample.bam")
 //!     .filter(RecordFilter::mapped_primary())
 //!     .plan_config(PlanConfig::default().with_target_chunk_bytes(1024 * 1024))
 //!     .build()?;
 //!
+//! // Option A: unbatched 1-bp VCF sites -> site-jumping PileupColumn (CRC32 ON):
+//! let sites: Vec<Region> = vec!["chr1:100-100".parse()?, "chr1:103-103".parse()?];
+//! let site_depths = reader.par_pileup_sites(
+//!     &sites,
+//!     PileupConfig::default().with_min_base_quality(20),
+//!     Vec::new,
+//!     |local, col| {
+//!         local.push((col.pos(), col.aligned_depth()));
+//!         Ok(())
+//!     },
+//! )?;
+//!
+//! // Option B: greedy 2–10 kb batches -> zero-copy par_fetch_regions:
+//! let batch_regions: Vec<Region> = vec!["chr1:100-103".parse()?, "chr1:5000-5120".parse()?];
+//! let batch_sites: Vec<Vec<usize>> = vec![vec![100, 103], vec![5000, 5042, 5120]];
 //! let per_task_depths = reader.par_fetch_regions(&batch_regions, |_task, stream| {
 //!     let mut local = Vec::new();
 //!     stream.for_each_record(|orig_batch_idx, rec| {
@@ -146,14 +158,15 @@
 //!     })?;
 //!     Ok(local)
 //! })?;
-//! # let _ = per_task_depths;
+//! # let _ = (site_depths, per_task_depths);
 //! # Ok::<_, Box<dyn std::error::Error>>(())
 //! ```
 //!
 //! ## 5. Synchronized Tumor / Normal streaming & `mpileup`
 //!
 //! [`MultiBamReader`] balances windows by joint compressed bytes (`tumor + normal`), provides
-//! lockstep column pileup via [`MultiBamReader::par_pileup`] ([`MultiPileupColumn`]), and exposes
+//! `O(depth)` lockstep column pileup via [`MultiBamReader::par_pileup`] ([`MultiPileupColumn`])
+//! over pooled worker streams/engines without whole-window buffering, and exposes
 //! `task.emit_range()` / `task.emit_len()` on custom windowed passes:
 //!
 //! ```no_run
@@ -187,9 +200,9 @@
 //! All **9 optimizations**, ranked by measured runtime reduction:
 //!
 //! 1. **End-to-end per-core pipeline (`−84%`, `6.22×` whole-BAM 12T scalar)**: Eliminates the serial consumer thread and cross-thread queue churn; I/O, `libdeflate` inflate+CRC32, validation, filtering, and callbacks run per core (`chrom20` 12T: `1,214.7 ms -> 195.3 ms`; `16.2 GB` WGS unindexed: `9.1 s` / `9.2 MB` RSS).
-//! 2. **Compressed-byte-weighted windows + pooled workers + 16B column pileup (`2.53×` dense vs pre-opened 12T `rust-htslib`, `3.94×` batched hotspot VCF)**: Splits pileup and [`MultiBamReader`] cohorts by compressed bytes instead of fixed bp, pools warm worker streams & engines, jumps gap bases in [`ParallelReader::par_pileup_sites`], and packs `base`/`qual`/2-bit `indel_kind` inline in 16-byte `SegmentEntry` (`WES chr20:1-20M`: `159.3 ms` vs `403.6 ms` pre-opened 12T `rust-htslib`).
-//! 3. **Parallel `.bai`/`.csi` planning, LPT scheduling & zero-gap BED coalescing (`−64%`, `2.81×` on 10k BEDs)**: Queries indices in parallel, schedules largest chunks first (LPT) to prevent tail stragglers, and merges nearby BED intervals into one BGZF sweep (`781 ms -> 277.7 ms`).
-//! 4. **Adaptive `64–256 KiB` L2-resident `pread` vs `mmap` (`−62%` vs `mmap` on 16.2 GB WGS)**: Fits hot worker buffers inside L2 cache (`~8–9 MB` RSS vs `13.15 GB` mapped RSS), avoids multi-GB minor page-fault/dTLB shootdowns, and clamps read-ahead to region spans (`--tlen 90-150`: `104.1 ms`, `min 100.5 ms` = `2.97 GB/s`).
+//! 2. **Compressed-byte-weighted windows + pooled workers + 64B `ActiveCursor` slab & 16B `SegmentEntry` (`2.53×` dense vs pre-opened 12T `rust-htslib`, `4.05×` batched hotspot VCF)**: Splits pileup and [`MultiBamReader`] cohorts by compressed bytes instead of fixed bp, pools warm worker streams & engines with a 4-block decompressed LRU cache, streams `MultiBamReader::par_pileup_windows` in `O(depth)` memory, jumps gap bases in [`ParallelReader::par_pileup_sites`], uses a 2-branch interior match fast path, and packs `base`/`qual`/2-bit `indel_kind` inline in 16-byte `SegmentEntry` (`WES chr20:1-20M`: `142.0 ms` vs `360.0 ms` pre-opened 12T `rust-htslib`).
+//! 3. **`O(depth)` `.bai`/`.csi` query + `[min_off, max_off]` clamping + same-bin dedup & LPT scheduling (`−64%`, `2.81×` on 10k BEDs)**: Looks up candidate bins in `O(depth)`, trims trailing parent-bin chunks via `max_off`, deduplicates same-16kb-bin queries (`48.7k` 1-bp `par_pileup_sites`: `107.1 -> 46.8 ms` / `1.05×` vs batched `rust-htslib`; `20k` 1-bp `par_fetch_regions`: `75.6 -> 27.2 ms` / `3.94×`), schedules heavy tasks via hybrid LPT, and merges nearby BED intervals into one BGZF sweep (`781 ms -> 277.7 ms`).
+//! 4. **Adaptive `32–256 KiB` gap-aware `pread` + 4-block LRU cache (`−62%` vs `mmap` on 16.2 GB WGS)**: Fits hot worker buffers inside L2 cache (`~8–9 MB` RSS vs `13.15 GB` mapped RSS), avoids multi-GB minor page-fault/dTLB shootdowns, and clamps read-ahead across chunk gaps (`--tlen 90-150`: `104.1 ms`, `min 100.5 ms` = `2.97 GB/s`).
 //! 5. **Zero-allocation raw CIGAR & O(1) raw `aux_*` scanning ([`RecordRefExt`], `−29%` on CIGAR-heavy loops)**: `alignment_end_fast()` reads packed 4-byte CIGAR words inline (1-op fast path + AVX2 8-op path; no `Box<dyn Cigar>` heap allocation; `1,216 ms -> 862 ms`) and `aux_*()` skips tags in O(1) pointer steps with SIMD NUL scan.
 //! 6. **Zero-copy `RecordRef<'_>` over the sliding inflate buffer (+ 1-copy [`RawRecord`])**: Eliminates per-record `memcpy` into `bam::Record` (bundled in #1; only cross-block straddling records touch a reusable `spill_buf`).
 //! 7. **32-byte header [`RecordFilter`] pushdown + branchless validation**: Rejects non-matching reads directly from the raw 32-byte BAM header inside [`BlockStream`] before full bounds validation or callback dispatch (`--tlen 90-150`: `195.3 ms -> 104.1 ms`, `min 100.5 ms` = `2.97 GB/s`).

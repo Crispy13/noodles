@@ -7,6 +7,7 @@ use noodles_bam::RecordRef;
 use noodles_bgzf::VirtualPosition;
 
 use crate::{
+    RawRecord,
     filter::RecordFilter,
     progress::{CancelToken, Progress},
 };
@@ -16,6 +17,7 @@ pub(crate) const SMALL_SEEK_READAHEAD_BYTES: usize = 32 * 1024;
 pub(crate) const MAX_BGZF_BLOCK_SIZE: usize = 65_536;
 pub(crate) const MIN_BAM_RECORD_SIZE: usize = 32;
 pub(crate) const MAX_SANE_BAM_RECORD_SIZE: usize = 512 * 1024 * 1024;
+const BLOCK_CACHE_SLOTS: usize = 4;
 
 /// Compressed file I/O strategy used by [`BlockStream`] and [`ParallelReader`](crate::ParallelReader).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -349,6 +351,16 @@ enum LoadStatus {
     Cancelled,
 }
 
+#[derive(Default)]
+struct CachedBlock {
+    coffset: u64,
+    next_coffset: u64,
+    uncomp_len: usize,
+    last_used: u64,
+    valid: bool,
+    data: Vec<u8>,
+}
+
 /// Per-worker reusable BGZF reader that streams [`RecordRef`] directly from
 /// a 64 KiB block buffer using either adaptive positional `pread` or `mmap` I/O.
 pub struct BlockStream {
@@ -362,11 +374,10 @@ pub struct BlockStream {
     comp_buf: Vec<u8>,
     comp_file_pos: u64,
     comp_valid: usize,
-    uncomp_buf: Vec<u8>,
-    uncomp_len: usize,
+    cache: [CachedBlock; BLOCK_CACHE_SLOTS],
+    active_slot: usize,
+    cache_clock: u64,
     uoffset: usize,
-    block_coffset: u64,
-    next_block_coffset: u64,
     block_loaded: bool,
     spill_buf: Vec<u8>,
     decompressor: Decompressor,
@@ -417,15 +428,34 @@ impl BlockStream {
             comp_buf,
             comp_file_pos: 0,
             comp_valid: 0,
-            uncomp_buf: vec![0u8; MAX_BGZF_BLOCK_SIZE],
-            uncomp_len: 0,
+            cache: [
+                CachedBlock::default(),
+                CachedBlock::default(),
+                CachedBlock::default(),
+                CachedBlock::default(),
+            ],
+            active_slot: 0,
+            cache_clock: 0,
             uoffset: 0,
-            block_coffset: 0,
-            next_block_coffset: 0,
             block_loaded: false,
             spill_buf: Vec::with_capacity(4096),
             decompressor: Decompressor::new(),
         })
+    }
+
+    #[inline(always)]
+    fn active_coffset(&self) -> u64 {
+        self.cache[self.active_slot].coffset
+    }
+
+    #[inline(always)]
+    fn active_next_coffset(&self) -> u64 {
+        self.cache[self.active_slot].next_coffset
+    }
+
+    #[inline(always)]
+    fn active_uncomp_len(&self) -> usize {
+        self.cache[self.active_slot].uncomp_len
     }
 
     /// Updates the pushed-down 32-byte header [`RecordFilter`].
@@ -490,7 +520,7 @@ impl BlockStream {
     }
 
     /// Streams matching BAM records in `[start, end)` passing both the raw validated slice
-    /// (for 1-copy [`RawRecord`](crate::RawRecord) construction) and zero-copy [`RecordRef`].
+    /// (for 1-copy [`RawRecord`] construction) and zero-copy [`RecordRef`].
     pub fn stream_raw_while<F>(
         &mut self,
         start: VirtualPosition,
@@ -524,7 +554,7 @@ impl BlockStream {
 
         let end_hint_c = end_hint_c.max(end.compressed()).min(self.file_len);
         let start_c = start.compressed();
-        if !self.block_loaded || self.block_coffset != start_c {
+        if !self.block_loaded || self.active_coffset() != start_c {
             match self.load_block_at(start_c, end_hint_c)? {
                 LoadStatus::Loaded => {}
                 LoadStatus::Eof => return Ok(true),
@@ -533,12 +563,12 @@ impl BlockStream {
         }
 
         let start_u = usize::from(start.uncompressed());
-        if start_u > self.uncomp_len {
+        let first_uncomp_len = self.active_uncomp_len();
+        if start_u > first_uncomp_len {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "virtual position uncompressed offset {start_u} exceeds BGZF block length {}",
-                    self.uncomp_len
+                    "virtual position uncompressed offset {start_u} exceeds BGZF block length {first_uncomp_len}",
                 ),
             ));
         }
@@ -552,12 +582,12 @@ impl BlockStream {
         let mut blk_filtered = 0u64;
 
         loop {
-            while self.uoffset == self.uncomp_len {
+            while self.uoffset == self.active_uncomp_len() {
                 self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
                 if self.is_cancelled() {
                     return Ok(false);
                 }
-                let next_c = self.next_block_coffset;
+                let next_c = self.active_next_coffset();
                 if (next_c > end_c || (next_c == end_c && end_u == 0)) || next_c >= self.file_len {
                     return Ok(true);
                 }
@@ -568,20 +598,20 @@ impl BlockStream {
                 }
             }
 
-            if self.block_coffset > end_c || (self.block_coffset == end_c && self.uoffset >= end_u)
-            {
+            let cur_coffset = self.active_coffset();
+            let uncomp_len = self.active_uncomp_len();
+            if cur_coffset > end_c || (cur_coffset == end_c && self.uoffset >= end_u) {
                 self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
                 return Ok(true);
             }
 
-            let block_end_u = if self.block_coffset == end_c {
-                end_u.min(self.uncomp_len)
+            let block_end_u = if cur_coffset == end_c {
+                end_u.min(uncomp_len)
             } else {
-                self.uncomp_len
+                uncomp_len
             };
 
-            let uncomp_len = self.uncomp_len;
-            let uncomp_slice = &self.uncomp_buf[..uncomp_len];
+            let uncomp_slice = &self.cache[self.active_slot].data[..uncomp_len];
             let mut u = self.uoffset;
             let mut hit_straddle = false;
 
@@ -722,6 +752,155 @@ impl BlockStream {
         }
     }
 
+    /// Pulls the next matching validated BAM record in `[start, end)` directly into `dst`,
+    /// positioning to `start` on the first call (`!*started`). Returns `Ok(false)` at `end`/EOF/cancel.
+    pub(crate) fn next_raw_record_into(
+        &mut self,
+        start: VirtualPosition,
+        end: VirtualPosition,
+        end_hint_c: u64,
+        started: &mut bool,
+        dst: &mut RawRecord,
+    ) -> io::Result<bool> {
+        let end_hint_c = end_hint_c.max(end.compressed()).min(self.file_len);
+        if !*started {
+            *started = true;
+            if start >= end || self.is_cancelled() {
+                return Ok(false);
+            }
+            let start_c = start.compressed();
+            if !self.block_loaded || self.active_coffset() != start_c {
+                match self.load_block_at(start_c, end_hint_c)? {
+                    LoadStatus::Loaded => {}
+                    LoadStatus::Eof | LoadStatus::Cancelled => return Ok(false),
+                }
+            }
+            let start_u = usize::from(start.uncompressed());
+            let first_uncomp_len = self.active_uncomp_len();
+            if start_u > first_uncomp_len {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "virtual position uncompressed offset {start_u} exceeds BGZF block length {first_uncomp_len}",
+                    ),
+                ));
+            }
+            self.uoffset = start_u;
+        } else if start >= end || self.is_cancelled() {
+            return Ok(false);
+        }
+
+        let filter = self.filter;
+        let check_filter = !filter.is_noop();
+        let end_c = end.compressed();
+        let end_u = usize::from(end.uncompressed());
+        let mut blk_passed = 0u64;
+        let mut blk_filtered = 0u64;
+
+        loop {
+            while self.uoffset == self.active_uncomp_len() {
+                self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
+                if self.is_cancelled() {
+                    return Ok(false);
+                }
+                let next_c = self.active_next_coffset();
+                if (next_c > end_c || (next_c == end_c && end_u == 0)) || next_c >= self.file_len {
+                    return Ok(false);
+                }
+                match self.load_block_at(next_c, end_hint_c)? {
+                    LoadStatus::Loaded => {}
+                    LoadStatus::Eof | LoadStatus::Cancelled => return Ok(false),
+                }
+            }
+
+            let cur_coffset = self.active_coffset();
+            let uncomp_len = self.active_uncomp_len();
+            if cur_coffset > end_c || (cur_coffset == end_c && self.uoffset >= end_u) {
+                self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
+                return Ok(false);
+            }
+
+            let u = self.uoffset;
+            let uncomp_slice = &self.cache[self.active_slot].data[..uncomp_len];
+            if uncomp_len - u >= 4 {
+                let bs = u32::from_le_bytes([
+                    uncomp_slice[u],
+                    uncomp_slice[u + 1],
+                    uncomp_slice[u + 2],
+                    uncomp_slice[u + 3],
+                ]) as usize;
+                let rec_start = u + 4;
+                if bs <= uncomp_len - rec_start {
+                    self.uoffset = rec_start + bs;
+                    let rec_slice = &uncomp_slice[rec_start..rec_start + bs];
+                    if rec_slice.len() < MIN_BAM_RECORD_SIZE {
+                        self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "BAM record length {} smaller than 32-byte header",
+                                rec_slice.len()
+                            ),
+                        ));
+                    }
+                    if check_filter && !filter.matches_raw_head_unchecked_len(rec_slice) {
+                        blk_filtered += 1;
+                        continue;
+                    }
+                    if let Err(e) = validate_bam_record_bounds_ge32(rec_slice) {
+                        self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
+                        return Err(e);
+                    }
+                    dst.copy_from_validated_slice(rec_slice);
+                    blk_passed += 1;
+                    self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
+                    return Ok(true);
+                }
+            }
+
+            let mut bs_buf = [0u8; 4];
+            if !self.read_exact_across_blocks(
+                &mut bs_buf,
+                end_hint_c,
+                &mut blk_passed,
+                &mut blk_filtered,
+            )? {
+                self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
+                return Ok(false);
+            }
+            let bs = u32::from_le_bytes(bs_buf) as usize;
+            if !(MIN_BAM_RECORD_SIZE..=MAX_SANE_BAM_RECORD_SIZE).contains(&bs) {
+                self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid BAM record block_size {bs}"),
+                ));
+            }
+            let buf = dst.as_mut_vec();
+            buf.resize(bs, 0);
+            if !self.read_exact_across_blocks(
+                buf,
+                end_hint_c,
+                &mut blk_passed,
+                &mut blk_filtered,
+            )? {
+                self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
+                return Ok(false);
+            }
+            if check_filter && !filter.matches_raw_head(buf) {
+                blk_filtered += 1;
+                continue;
+            }
+            if let Err(e) = validate_bam_record_bounds_ge32(buf) {
+                self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
+                return Err(e);
+            }
+            blk_passed += 1;
+            self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
+            return Ok(true);
+        }
+    }
+
     #[inline]
     fn flush_record_progress(&self, passed: &mut u64, filtered: &mut u64) {
         if (*passed > 0 || *filtered > 0)
@@ -741,9 +920,9 @@ impl BlockStream {
         blk_filtered: &mut u64,
     ) -> io::Result<bool> {
         while !dst.is_empty() {
-            while self.uoffset == self.uncomp_len {
+            while self.uoffset == self.active_uncomp_len() {
                 self.flush_record_progress(blk_passed, blk_filtered);
-                let next_c = self.next_block_coffset;
+                let next_c = self.active_next_coffset();
                 match self.load_block_at(next_c, end_hint_c)? {
                     LoadStatus::Loaded => {}
                     LoadStatus::Cancelled => return Ok(false),
@@ -755,9 +934,12 @@ impl BlockStream {
                     }
                 }
             }
-            let avail = self.uncomp_len - self.uoffset;
+            let uncomp_len = self.active_uncomp_len();
+            let avail = uncomp_len - self.uoffset;
             let take = avail.min(dst.len());
-            dst[..take].copy_from_slice(&self.uncomp_buf[self.uoffset..self.uoffset + take]);
+            dst[..take].copy_from_slice(
+                &self.cache[self.active_slot].data[self.uoffset..self.uoffset + take],
+            );
             self.uoffset += take;
             dst = &mut dst[take..];
         }
@@ -773,6 +955,44 @@ impl BlockStream {
             return Ok(LoadStatus::Cancelled);
         }
 
+        if self.block_loaded
+            && self.cache[self.active_slot].valid
+            && self.cache[self.active_slot].coffset == coffset
+        {
+            self.cache_clock = self.cache_clock.wrapping_add(1);
+            self.cache[self.active_slot].last_used = self.cache_clock;
+            self.uoffset = 0;
+            return Ok(LoadStatus::Loaded);
+        }
+
+        for idx in 0..BLOCK_CACHE_SLOTS {
+            if self.cache[idx].valid && self.cache[idx].coffset == coffset {
+                self.cache_clock = self.cache_clock.wrapping_add(1);
+                self.cache[idx].last_used = self.cache_clock;
+                self.active_slot = idx;
+                self.uoffset = 0;
+                self.block_loaded = true;
+                return Ok(LoadStatus::Loaded);
+            }
+        }
+
+        let mut victim = 0usize;
+        let mut oldest_used = u64::MAX;
+        for (idx, slot) in self.cache.iter().enumerate() {
+            if !slot.valid {
+                victim = idx;
+                break;
+            }
+            if slot.last_used < oldest_used {
+                oldest_used = slot.last_used;
+                victim = idx;
+            }
+        }
+
+        if self.cache[victim].data.len() < MAX_BGZF_BLOCK_SIZE {
+            self.cache[victim].data.resize(MAX_BGZF_BLOCK_SIZE, 0);
+        }
+
         let (block_total, isize) = match &self.source {
             #[cfg(unix)]
             BlockSource::Mmap { mapped, .. } => {
@@ -781,7 +1001,7 @@ impl BlockStream {
                     slice,
                     coffset,
                     &mut self.decompressor,
-                    &mut self.uncomp_buf,
+                    &mut self.cache[victim].data,
                     self.verify_crc,
                 )?
             }
@@ -793,7 +1013,7 @@ impl BlockStream {
                     slice,
                     coffset,
                     &mut self.decompressor,
-                    &mut self.uncomp_buf,
+                    &mut self.cache[victim].data,
                     self.verify_crc,
                 )?
             }
@@ -803,9 +1023,13 @@ impl BlockStream {
             p.add_block(block_total as u64, 0, 0);
         }
 
-        self.block_coffset = coffset;
-        self.next_block_coffset = coffset + block_total as u64;
-        self.uncomp_len = isize;
+        self.cache_clock = self.cache_clock.wrapping_add(1);
+        self.cache[victim].coffset = coffset;
+        self.cache[victim].next_coffset = coffset + block_total as u64;
+        self.cache[victim].uncomp_len = isize;
+        self.cache[victim].last_used = self.cache_clock;
+        self.cache[victim].valid = true;
+        self.active_slot = victim;
         self.uoffset = 0;
         self.block_loaded = true;
         Ok(LoadStatus::Loaded)
