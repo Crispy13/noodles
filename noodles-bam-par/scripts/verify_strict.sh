@@ -126,10 +126,10 @@ run_sanitizers() {
 
 run_fuzz() {
     echo "=== cargo +nightly fuzz smoke passes (10s per target) ==="
-    for t in fuzz_aux_and_cigar fuzz_bgzf_and_record fuzz_unindexed_sync; do
+    for t in fuzz_aux_and_cigar fuzz_bgzf_and_record fuzz_unindexed_sync fuzz_pileup_and_depth; do
         cargo +nightly fuzz run --fuzz-dir "$CRATE_DIR/fuzz" "$t" -- -max_total_time=10
     done
-    rm -f /tmp/noodles_bam_par_fuzz_*.bam
+    rm -f /tmp/noodles_bam_par_fuzz_*.bam /tmp/noodles_bam_par_fuzz_*.bam.bai
 }
 
 if [[ "$RUN_FAST" -eq 1 ]]; then

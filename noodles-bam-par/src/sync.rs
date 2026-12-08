@@ -15,6 +15,7 @@ use crate::{
 };
 
 const LOOKAHEAD_BLOCKS: usize = 4;
+const MAX_LOOKAHEAD_BLOCKS: usize = 12;
 const SYNC_CHAIN_RECORDS: usize = 4;
 const MAX_SYNC_RECORD_SIZE: usize = 16 * 1024 * 1024;
 const QUERY_CONSUMING_MASK: u32 = (1 << 0) | (1 << 1) | (1 << 4) | (1 << 7) | (1 << 8); // M, I, S, =, X
@@ -209,18 +210,14 @@ pub(crate) fn find_next_bgzf_block(
     if scan_limit == 0 {
         return Ok(None);
     }
-    let search_end_off = (scan_limit + 2).min(slice.len());
+    let search_end_off = (scan_limit + 3).min(slice.len());
     let mut off = 0usize;
 
     while off < scan_limit {
-        let Some(rel) = slice[off..search_end_off].find(b"\x1f\x8b\x08") else {
+        let Some(rel) = slice[off..search_end_off].find(b"\x1f\x8b\x08\x04") else {
             break;
         };
         off += rel;
-        if (slice[off + 3] & 0x04) == 0 {
-            off += 1;
-            continue;
-        }
         let cand_c = search_start + off as u64;
         let Ok((block_total, _, _, _, _)) = parse_bgzf_header(&slice[off..], cand_c) else {
             off += 1;
@@ -302,81 +299,155 @@ fn sync_bam_record_at(
     let mut comp_win_start = u64::MAX;
     let mut comp_win_valid = 0usize;
 
-    for _ in 1..LOOKAHEAD_BLOCKS {
-        if cancel.is_some_and(CancelToken::is_cancelled) {
-            return Ok(None);
-        }
-        if reached_end {
-            break;
+    let mut blocks_loaded = 1usize;
+
+    loop {
+        while blocks_loaded < LOOKAHEAD_BLOCKS && !reached_end {
+            if !extend_sync_lookahead(
+                source,
+                file_len,
+                end_vpos,
+                verify_crc,
+                cancel,
+                decomp,
+                comp_scratch,
+                uncomp_scratch,
+                lookahead,
+                &mut cur_c,
+                &mut reached_end,
+                &mut comp_win_start,
+                &mut comp_win_valid,
+            )? {
+                return Ok(None);
+            }
+            blocks_loaded += 1;
         }
 
-        let inflated = match source {
-            #[cfg(unix)]
-            BlockSource::Mmap { mapped, .. } => {
-                let slice = mapped.as_slice().get(cur_c as usize..).unwrap_or(&[]);
-                inflate_bgzf_slice(slice, cur_c, decomp, uncomp_scratch, verify_crc)
-            }
-            BlockSource::File { .. } => {
-                let win_end = comp_win_start.saturating_add(comp_win_valid as u64);
-                let need_reload = comp_win_start == u64::MAX
-                    || cur_c < comp_win_start
-                    || cur_c >= win_end
-                    || ((win_end - cur_c) < MAX_BGZF_BLOCK_SIZE as u64 && win_end < file_len);
-                if need_reload {
-                    comp_win_valid = source.read_window(cur_c, comp_scratch)?;
-                    comp_win_start = cur_c;
-                }
-                let off = (cur_c - comp_win_start) as usize;
-                inflate_bgzf_slice(
-                    &comp_scratch[off..comp_win_valid],
-                    cur_c,
-                    decomp,
-                    uncomp_scratch,
-                    verify_crc,
-                )
-            }
-        };
-        let Ok((bt, isize)) = inflated else {
-            return Ok(None);
-        };
-
-        let at_mid_end = cur_c == end_vpos.compressed() && end_vpos.uncompressed() > 0;
-        let append_len = if at_mid_end {
-            isize.min(usize::from(end_vpos.uncompressed()))
-        } else {
-            isize
-        };
-        if append_len > 0 {
-            lookahead.extend_from_slice(&uncomp_scratch[..append_len]);
-        }
-        cur_c += bt as u64;
-        if at_mid_end
-            || cur_c >= file_len
-            || VirtualPosition::new(cur_c, 0).unwrap_or(VirtualPosition::MAX) >= end_vpos
+        if blk0_scan_len > 0
+            && lookahead.len() >= 36
+            && let Some(vpos) = find_valid_sync_vpos(
+                lookahead,
+                blk0_scan_len,
+                blk0_coffset,
+                end_vpos,
+                contig_lens,
+                reached_end,
+            )
         {
-            reached_end = true;
+            return Ok(Some(vpos));
         }
+
+        if reached_end || blocks_loaded >= MAX_LOOKAHEAD_BLOCKS {
+            return Ok(None);
+        }
+
+        if !extend_sync_lookahead(
+            source,
+            file_len,
+            end_vpos,
+            verify_crc,
+            cancel,
+            decomp,
+            comp_scratch,
+            uncomp_scratch,
+            lookahead,
+            &mut cur_c,
+            &mut reached_end,
+            &mut comp_win_start,
+            &mut comp_win_valid,
+        )? {
+            return Ok(None);
+        }
+        blocks_loaded += 1;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extend_sync_lookahead(
+    source: &BlockSource,
+    file_len: u64,
+    end_vpos: VirtualPosition,
+    verify_crc: bool,
+    cancel: Option<&CancelToken>,
+    decomp: &mut Decompressor,
+    comp_scratch: &mut [u8],
+    uncomp_scratch: &mut [u8],
+    lookahead: &mut Vec<u8>,
+    cur_c: &mut u64,
+    reached_end: &mut bool,
+    comp_win_start: &mut u64,
+    comp_win_valid: &mut usize,
+) -> io::Result<bool> {
+    if cancel.is_some_and(CancelToken::is_cancelled) {
+        return Ok(false);
     }
 
-    if blk0_scan_len == 0 || lookahead.len() < 36 {
-        return Ok(None);
-    }
+    let c = *cur_c;
+    let inflated = match source {
+        #[cfg(unix)]
+        BlockSource::Mmap { mapped, .. } => {
+            let slice = mapped.as_slice().get(c as usize..).unwrap_or(&[]);
+            inflate_bgzf_slice(slice, c, decomp, uncomp_scratch, verify_crc)
+        }
+        BlockSource::File { .. } => {
+            let win_end = comp_win_start.saturating_add(*comp_win_valid as u64);
+            let need_reload = *comp_win_start == u64::MAX
+                || c < *comp_win_start
+                || c >= win_end
+                || ((win_end - c) < MAX_BGZF_BLOCK_SIZE as u64 && win_end < file_len);
+            if need_reload {
+                *comp_win_valid = source.read_window(c, comp_scratch)?;
+                *comp_win_start = c;
+            }
+            let off = (c - *comp_win_start) as usize;
+            inflate_bgzf_slice(
+                &comp_scratch[off..*comp_win_valid],
+                c,
+                decomp,
+                uncomp_scratch,
+                verify_crc,
+            )
+        }
+    };
+    let Ok((bt, isize)) = inflated else {
+        return Ok(false);
+    };
 
+    let at_mid_end = c == end_vpos.compressed() && end_vpos.uncompressed() > 0;
+    let append_len = if at_mid_end {
+        isize.min(usize::from(end_vpos.uncompressed()))
+    } else {
+        isize
+    };
+    if append_len > 0 {
+        lookahead.extend_from_slice(&uncomp_scratch[..append_len]);
+    }
+    *cur_c = c + bt as u64;
+    if at_mid_end
+        || *cur_c >= file_len
+        || VirtualPosition::new(*cur_c, 0).unwrap_or(VirtualPosition::MAX) >= end_vpos
+    {
+        *reached_end = true;
+    }
+    Ok(true)
+}
+
+fn find_valid_sync_vpos(
+    lookahead: &[u8],
+    blk0_scan_len: usize,
+    blk0_coffset: u64,
+    end_vpos: VirtualPosition,
+    contig_lens: &[usize],
+    reached_end: bool,
+) -> Option<VirtualPosition> {
     for u in 0..blk0_scan_len {
         if validate_record_chain(lookahead, u, contig_lens, reached_end) {
-            let Ok(u16_off) = u16::try_from(u) else {
-                break;
-            };
-            if let Some(vpos) = VirtualPosition::new(blk0_coffset, u16_off)
-                && vpos < end_vpos
-            {
-                return Ok(Some(vpos));
-            }
-            return Ok(None);
+            let u16_off = u16::try_from(u).ok()?;
+            let vpos = VirtualPosition::new(blk0_coffset, u16_off)?;
+            return (vpos < end_vpos).then_some(vpos);
         }
     }
-
-    Ok(None)
+    None
 }
 
 #[inline(always)]

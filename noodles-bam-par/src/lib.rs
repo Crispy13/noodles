@@ -6,20 +6,20 @@
 //! - **Whole-BAM, `.bai`/`.csi` & unindexed parallelism**: `O(depth)` `.bai`/`.csi` index queries with `[min_off, max_off]` chunk clamping, byte-weighted partitioning, and O(1) BGZF + 4-record sync ([`ParallelReader`], [`plan_unindexed_file`]).
 //! - **L2-resident I/O, caching & integrity**: Adaptive `32–256 KiB` gap-aware `pread` (default [`IoMode::Pread`]) or [`IoMode::Mmap`] (`~7–9 MB` RSS), 4-block decompressed LRU cache, warm worker stream/engine pooling, and `libdeflate` CRC32 on by default.
 //! - **Zero-copy BAM extensions**: [`RecordRefExt`] adds allocation-free `alignment_end_fast`, 32B header [`RecordFilter`] pushdown, zero-copy `aux_*` lookups, and 1-copy [`RawRecord`].
-//! - **Coalesced BED, balanced pileup & multi-BAM**: `par_fetch_regions`, site-jumping [`ParallelReader::par_pileup_sites`], [`ParallelReader::par_depth`], `O(depth)` streaming [`MultiBamReader`], bounded ordered streaming, [`CancelToken`], and [`Progress`].
+//! - **Coalesced BED, balanced pileup & multi-BAM**: `par_fetch_regions`, site-jumping [`ParallelReader::par_pileup_sites`] & [`MultiBamReader::par_pileup_sites`], `O(N_reads + L)` [`ParallelReader::par_depth`], `O(depth)` streaming [`MultiBamReader`], bounded ordered streaming, [`CancelToken`], and [`Progress`].
 //!
 //! # Which API Should I Use?
 //!
 //! | Workload | Recommended API | Why |
 //! |---|---|---|
 //! | Whole-BAM scan / stats (indexed or unindexed) | [`ParallelReader::par_fold_records`] / [`ParallelReader::par_chunks_ordered`] | End-to-end per-core inflate + filter (`~7–9 MB` RSS) |
-//! | One large region (`pysam`-style column pileup) | [`ParallelReader::pileup`] / [`ParallelReader::par_pileup`] | Byte-balanced windows, 64B `ActiveCursor` slab & 16B `SegmentEntry` |
-//! | One large region (coverage depth only) | [`ParallelReader::par_depth`] | Single dense `Vec<u32>`, no active-read buffering |
+//! | One large region (`pysam`-style column pileup) | [`ParallelReader::pileup`] / [`ParallelReader::par_pileup`] | Byte-balanced windows, 64B `ActiveCursor` slab, 16B `SegmentEntry`, zero-copy [`PileupSegment::raw_bytes`] |
+//! | One large region (coverage depth only) | [`ParallelReader::par_depth`] | Single dense `Vec<u32>` via in-place difference array (`O(N_reads + L)`), no active-read buffering |
 //! | Many BED intervals or batched VCF sites (counting bases/REF/ALT, skipping gaps) | [`ParallelReader::par_fetch_regions`] | Byte-coalesced BGZF sweep, zero-copy `RecordRef`, skips gap bases |
 //! | Clustered VCF sites needing [`PileupColumn`] or full per-read materialization | [`ParallelReader::par_pileup_sites`] | Incremental 64B `ActiveCursor` CIGAR walk, same-bin dedup, jumps gap bases |
 //! | Many batched regions needing full [`PileupColumn`] | [`ParallelReader::pileup_regions`] / [`ParallelReader::par_pileup_windows`] | One parallel pass over all batches (never loop `par_pileup`) |
 //! | Many independent BAMs over the same sites (N-BAM cohort) | [`ParallelReaderBuilder::thread_pool`] + `readers.par_iter()` | One shared pool across all BAMs with cross-BAM work-stealing |
-//! | Paired Tumor/Normal or cohort `mpileup` | [`MultiBamReader::par_pileup`] / [`MultiBamReader::par_pileup_windows`] | Joint compressed-byte windows, `O(depth)` lockstep streaming |
+//! | Paired Tumor/Normal or cohort `mpileup` | [`MultiBamReader::par_pileup`] / [`MultiBamReader::par_pileup_windows`] / [`MultiBamReader::par_pileup_sites`] | Joint compressed-byte windows, `O(depth)` lockstep streaming, site jumping |
 //!
 //! # Performance Checklist (Avoid Common Traps)
 //!
@@ -28,7 +28,7 @@
 //!    batches get no intra-batch parallelism and waste scheduling overhead. Pass the entire
 //!    `&[Region]` slice once to [`ParallelReader::par_pileup_sites`],
 //!    [`ParallelReader::par_fetch_regions`], or [`ParallelReader::par_pileup_windows`].
-//! 3. **Pick `par_pileup_sites` for clustered materialization, `par_fetch_regions` for counting, and push flags into [`RecordFilter`]** — [`ParallelReader::par_pileup_sites`] walks CIGAR incrementally once per read and emits reads per site contiguously, whereas [`ParallelReader::par_fetch_regions`] avoids `RawRecord` copies for counting/aggregation. Exclude `SECONDARY | SUPPLEMENTARY` / chain `.proper_pair()` via [`ParallelReaderBuilder::filter`] when `max_depth` is finite, and inspect coalescing/inflation with [`ParallelReader::plan_sites`] + [`PlanStats`] + [`Progress::snapshot`].
+//! 3. **Pick `par_pileup_sites` for clustered materialization, `par_fetch_regions` for counting, and push flags into [`RecordFilter`]** — [`ParallelReader::par_pileup_sites`] (and [`MultiBamReader::par_pileup_sites`]) walks CIGAR incrementally once per read and emits reads per site contiguously with zero-copy [`PileupSegment::raw_bytes`] (or [`PileupSegment::to_raw_record`]), whereas [`ParallelReader::par_fetch_regions`] avoids `RawRecord` copies for counting/aggregation. Exclude `SECONDARY | SUPPLEMENTARY` / chain [`RecordFilter::require_flags`] or `.proper_pair()` via [`ParallelReaderBuilder::filter`] when `max_depth` is finite, and inspect coalescing/inflation with [`ParallelReader::plan_sites`] + [`PlanStats`] + [`Progress::snapshot`].
 //! 4. **Keep BGZF CRC32 enabled (`verify_crc(true)`, the default)** in production to preserve
 //!    end-to-end decompression integrity checks.
 //!
@@ -162,9 +162,11 @@
 //! ## 5. Synchronized Tumor / Normal streaming & `mpileup`
 //!
 //! [`MultiBamReader`] balances windows by joint compressed bytes (`tumor + normal`), provides
-//! `O(depth)` lockstep column pileup via [`MultiBamReader::par_pileup`] ([`MultiPileupColumn`])
-//! over pooled worker streams/engines without whole-window buffering, and exposes
-//! `task.emit_range()` / `task.emit_len()` on custom windowed passes:
+//! `O(depth)` lockstep column pileup over regions ([`MultiBamReader::par_pileup`],
+//! [`MultiBamReader::par_pileup_windows`]) and clustered VCF sites
+//! ([`MultiBamReader::par_pileup_sites`]) yielding [`MultiPileupColumn`] over pooled worker
+//! streams/engines without whole-window buffering, and exposes `task.emit_range()` /
+//! `task.emit_len()` on custom windowed passes:
 //!
 //! ```no_run
 //! use noodles_bam_par::{MultiBamReader, ParallelReader, PileupConfig, RecordFilter};

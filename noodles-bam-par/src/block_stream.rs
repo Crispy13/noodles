@@ -233,7 +233,7 @@ pub(crate) fn parse_bgzf_header(
         ));
     }
 
-    if slice[0] != 0x1f || slice[1] != 0x8b || slice[2] != 0x08 || (slice[3] & 0x04) == 0 {
+    if slice[0] != 0x1f || slice[1] != 0x8b || slice[2] != 0x08 || slice[3] != 0x04 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("invalid BGZF header at offset {coffset}"),
@@ -335,11 +335,26 @@ pub(crate) fn inflate_bgzf_slice(
                 ));
             }
         }
-    } else if verify_crc && expected_crc != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("non-zero CRC32 on empty BGZF block at offset {coffset}"),
-        ));
+    } else {
+        if verify_crc && expected_crc != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("non-zero CRC32 on empty BGZF block at offset {coffset}"),
+            ));
+        }
+        let deflated = &slice[deflate_start..deflate_end];
+        if deflated != [0x03, 0x00] {
+            let mut empty = [];
+            let got = decompressor
+                .deflate_decompress(deflated, &mut empty)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            if got != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("BGZF ISIZE mismatch: expected 0, got {got}"),
+                ));
+            }
+        }
     }
 
     Ok((block_total, isize))
@@ -612,6 +627,10 @@ impl BlockStream {
                     return Err(e);
                 }
             }
+        } else {
+            self.pending_cache_hits += 1;
+            self.cache_clock = self.cache_clock.wrapping_add(1);
+            self.cache[self.active_slot].last_used = self.cache_clock;
         }
 
         let start_u = usize::from(start.uncompressed());
@@ -838,6 +857,10 @@ impl BlockStream {
                         return Err(e);
                     }
                 }
+            } else {
+                self.pending_cache_hits += 1;
+                self.cache_clock = self.cache_clock.wrapping_add(1);
+                self.cache[self.active_slot].last_used = self.cache_clock;
             }
             let start_u = usize::from(start.uncompressed());
             let first_uncomp_len = self.active_uncomp_len();
@@ -1220,8 +1243,8 @@ impl BlockStream {
 }
 
 #[inline]
-fn peek_bgzf_block_total(s: &[u8]) -> Option<usize> {
-    if s.len() < 18 || s[0] != 0x1f || s[1] != 0x8b || s[2] != 0x08 || (s[3] & 0x04) == 0 {
+pub(crate) fn peek_bgzf_block_total(s: &[u8]) -> Option<usize> {
+    if s.len() < 18 || s[0] != 0x1f || s[1] != 0x8b || s[2] != 0x08 || s[3] != 0x04 {
         return None;
     }
     let xlen = usize::from(u16::from_le_bytes([s[10], s[11]]));

@@ -6283,3 +6283,634 @@ fn test_multi_bam_progress_batching_and_ordered_stream_pool_reuse() -> io::Resul
 
     Ok(())
 }
+
+fn build_synthetic_bgzf_block(flg: u8, deflate_payload: &[u8], crc: u32, isize: u32) -> Vec<u8> {
+    let total = 18 + deflate_payload.len() + 8;
+    let bsize = u16::try_from(total - 1).unwrap();
+    let mut blk = Vec::with_capacity(total);
+    blk.extend_from_slice(&[0x1f, 0x8b, 0x08, flg]);
+    blk.extend_from_slice(&[0u8; 6]); // MTIME, XFL, OS
+    blk.extend_from_slice(&6u16.to_le_bytes()); // XLEN = 6
+    blk.extend_from_slice(b"BC");
+    blk.extend_from_slice(&2u16.to_le_bytes()); // SLEN = 2
+    blk.extend_from_slice(&bsize.to_le_bytes());
+    blk.extend_from_slice(deflate_payload);
+    blk.extend_from_slice(&crc.to_le_bytes());
+    blk.extend_from_slice(&isize.to_le_bytes());
+    blk
+}
+
+#[test]
+fn test_bgzf_strict_flg_and_isize0_payload_validation() {
+    use crate::block_stream::{inflate_bgzf_slice, parse_bgzf_header, peek_bgzf_block_total};
+
+    // Valid canonical BGZF EOF block: FLG == 0x04, payload = [0x03, 0x00], crc = 0, isize = 0.
+    let eof_blk = build_synthetic_bgzf_block(0x04, &[0x03, 0x00], 0, 0);
+    assert_eq!(peek_bgzf_block_total(&eof_blk), Some(eof_blk.len()));
+    let mut decomp = libdeflater::Decompressor::new();
+    let mut dst = vec![0u8; 64 * 1024];
+    assert_eq!(
+        inflate_bgzf_slice(&eof_blk, 0, &mut decomp, &mut dst, true).unwrap(),
+        (eof_blk.len(), 0)
+    );
+
+    // Valid stored non-canonical empty deflate block ([0x01, 0x00, 0x00, 0xff, 0xff]).
+    let empty_stored = build_synthetic_bgzf_block(0x04, &[0x01, 0x00, 0x00, 0xff, 0xff], 0, 0);
+    assert_eq!(
+        inflate_bgzf_slice(&empty_stored, 0, &mut decomp, &mut dst, true).unwrap(),
+        (empty_stored.len(), 0)
+    );
+
+    // Non-0x04 FLG values (FNAME=0x08, FCOMMENT=0x10, FHCRC=0x02, FEXTRA|FNAME=0x0C, 0x00).
+    for bad_flg in [0x00u8, 0x02, 0x08, 0x10, 0x0c, 0x24] {
+        let bad = build_synthetic_bgzf_block(bad_flg, &[0x03, 0x00], 0, 0);
+        assert!(
+            parse_bgzf_header(&bad, 0).is_err(),
+            "parse_bgzf_header must reject FLG=0x{bad_flg:02x}"
+        );
+        assert!(
+            peek_bgzf_block_total(&bad).is_none(),
+            "peek_bgzf_block_total must reject FLG=0x{bad_flg:02x}"
+        );
+    }
+
+    // Corrupt isize=0 block with crc=0 and garbage non-empty DEFLATE payload must be rejected.
+    let bad_empty = build_synthetic_bgzf_block(0x04, &[0xff, 0xff, 0xde, 0xad, 0xbe, 0xef], 0, 0);
+    assert!(inflate_bgzf_slice(&bad_empty, 0, &mut decomp, &mut dst, true).is_err());
+
+    // Empty isize=0 payload that decompresses to >0 bytes must fail ISIZE mismatch or InsufficientSpace.
+    let raw_hello = [0x01u8, 0x01, 0x00, 0xfe, 0xff, b'X'];
+    let mismatch_empty = build_synthetic_bgzf_block(0x04, &raw_hello, 0, 0);
+    assert!(inflate_bgzf_slice(&mismatch_empty, 0, &mut decomp, &mut dst, true).is_err());
+}
+
+#[test]
+fn test_block_stream_active_slot_cache_hits_mmap_and_straddle_paths() -> io::Result<()> {
+    let header = make_coord_sorted_header();
+    let mut recs = Vec::new();
+    // Create records with 200bp sequences so multiple records share single BGZF blocks,
+    // plus enough records to straddle BGZF block boundaries (>65 KiB uncompressed).
+    for i in 0..400usize {
+        recs.push(
+            RecordBuf::builder()
+                .set_name(format!("bs_{i:04}"))
+                .set_flags(Flags::empty())
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::try_from(100 + i * 100).unwrap())
+                .set_mapping_quality(MappingQuality::new(60).unwrap())
+                .set_cigar([Op::new(Kind::Match, 220)].into_iter().collect())
+                .set_sequence(Sequence::from(vec![b'A'; 220]))
+                .set_quality_scores(QualityScores::from(vec![30u8; 220]))
+                .build(),
+        );
+    }
+    let fix = TempBamFixture::create(&header, &recs, true)?;
+    let r = ParallelReader::builder(&fix.bam_path).threads(1).build()?;
+    let h_end = r.header_end();
+    let file_len = fs::metadata(&fix.bam_path)?.len();
+    let file = Arc::new(File::open(&fix.bam_path)?);
+
+    // 1. Active-slot bypass cache_hits tracking in both stream_raw_bytes and next_raw_record_into.
+    for mode in [IoMode::Pread, IoMode::Mmap] {
+        let prog = Progress::new();
+        let src = crate::block_stream::BlockSource::open(Arc::clone(&file), file_len, mode)?;
+        let mut bs = BlockStream::from_source(
+            src,
+            true,
+            RecordFilter::all(),
+            None,
+            None,
+            Some(prog.clone()),
+        )?;
+        let eof_v = bgzf::VirtualPosition::new(file_len.min((1u64 << 48) - 1), 0).unwrap();
+
+        let mut c1 = 0usize;
+        bs.stream_raw_while(h_end, eof_v, |_, _| {
+            c1 += 1;
+            Ok(c1 < 2)
+        })?;
+        assert_eq!(c1, 2);
+        // Subsequent calls starting in the SAME active BGZF block must trigger active-slot cache hits.
+        let mut started = false;
+        let mut raw_rec = crate::RawRecord::default();
+        let got = bs.next_raw_record_into(h_end, eof_v, file_len, &mut started, &mut raw_rec)?;
+        assert!(got);
+        bs.stream_raw_while(h_end, eof_v, |_, _| Ok(false))?;
+        let snap = prog.snapshot();
+        assert!(
+            snap.cache_hits >= 1,
+            "expected active-slot cache_hits >= 1 in mode={mode:?}, got {}",
+            snap.cache_hits
+        );
+
+        // Cancel propagation in both Mmap & Pread.
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let csrc = crate::block_stream::BlockSource::open(Arc::clone(&file), file_len, mode)?;
+        let mut cbs =
+            BlockStream::from_source(csrc, true, RecordFilter::all(), Some(cancel), None, None)?;
+        assert!(!cbs.stream_range_while(h_end, eof_v, |_| Ok(true))?);
+        let mut c_started = false;
+        assert!(!cbs.next_raw_record_into(h_end, eof_v, file_len, &mut c_started, &mut raw_rec)?);
+    }
+
+    // 2. Truncated BAM straddle error handling cleanly returns Err instead of panicking.
+    let trunc_path = fix.dir.join("trunc_straddle.bam");
+    let raw_bam = fs::read(&fix.bam_path)?;
+    // Strip the final 28-byte EOF block and chop mid-way so a block_size or record straddle hits EOF.
+    let cut = raw_bam.len().saturating_sub(40);
+    fs::write(&trunc_path, &raw_bam[..cut])?;
+    let trunc_file = Arc::new(File::open(&trunc_path)?);
+    let mut tbs = BlockStream::with_options(
+        trunc_file,
+        cut as u64,
+        IoMode::Mmap,
+        true,
+        RecordFilter::all(),
+    )?;
+    let eof_trunc = bgzf::VirtualPosition::new(cut as u64, 0).unwrap();
+    let _ = tbs.stream_range(h_end, eof_trunc, |_| Ok(()));
+
+    Ok(())
+}
+
+#[test]
+fn test_ordered_bounded_worker_cap_lazy_init_cancel_and_errors() -> io::Result<()> {
+    use crate::ordered::run_ordered_bounded;
+
+    // 1. max_in_flight = 1 caps active workers & init calls to <= 1 even with 4 threads.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+    let init_calls = AtomicUsize::new(0);
+    let cancel = CancelToken::new();
+    let tasks: Vec<usize> = (0..12).collect();
+    let mut emitted = Vec::new();
+    run_ordered_bounded(
+        Some(&pool),
+        &tasks,
+        1,
+        &cancel,
+        || false,
+        || {
+            init_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        },
+        |_, &t| Ok(t * 2),
+        |idx, val| {
+            assert_eq!(val, idx * 2);
+            emitted.push(val);
+            Ok(())
+        },
+    )?;
+    assert_eq!(init_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(emitted, (0..12).map(|x| x * 2).collect::<Vec<_>>());
+
+    // 2. init() returning Err aborts cleanly and propagates Err.
+    let cancel_init = CancelToken::new();
+    let err_init = run_ordered_bounded(
+        Some(&pool),
+        &tasks,
+        2,
+        &cancel_init,
+        || false,
+        || -> io::Result<()> { Err(io::Error::other("init boom")) },
+        |_, &t| Ok(t),
+        |_, _| Ok(()),
+    )
+    .unwrap_err();
+    assert!(err_init.to_string().contains("init boom"));
+    assert!(cancel_init.is_cancelled());
+
+    // 3. Consumer returning Err cancels workers waiting on cvar and returns Err.
+    let cancel_cons = CancelToken::new();
+    let err_cons = run_ordered_bounded(
+        Some(&pool),
+        &tasks,
+        2,
+        &cancel_cons,
+        || false,
+        || Ok(()),
+        |_, &t| {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            Ok(t)
+        },
+        |idx, _| {
+            if idx == 2 {
+                Err(io::Error::other("consumer stop"))
+            } else {
+                Ok(())
+            }
+        },
+    )
+    .unwrap_err();
+    assert!(err_cons.to_string().contains("consumer stop"));
+    assert!(cancel_cons.is_cancelled());
+
+    // 4. External user cancel stops cleanly without running leftover init/tasks.
+    let user_cancel = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let cancel_ext = CancelToken::new();
+    let init_ext = AtomicUsize::new(0);
+    run_ordered_bounded(
+        Some(&pool),
+        &tasks,
+        2,
+        &cancel_ext,
+        || user_cancel.load(Ordering::Relaxed),
+        || {
+            init_ext.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        },
+        |_, &t| Ok(t),
+        |_, _| Ok(()),
+    )?;
+    assert_eq!(init_ext.load(Ordering::Relaxed), 0);
+
+    Ok(())
+}
+
+#[test]
+fn test_unindexed_sync_dynamic_long_reads_over_four_bgzf_blocks() -> io::Result<()> {
+    let header = sam::Header::builder()
+        .set_header(
+            sam::header::record::value::Map::<
+                sam::header::record::value::map::header::Header,
+            >::builder()
+            .insert(
+                sam::header::record::value::map::header::tag::SORT_ORDER,
+                sam::header::record::value::map::header::sort_order::COORDINATE,
+            )
+            .build()
+            .unwrap(),
+        )
+        .add_reference_sequence(
+            "chr1",
+            sam::header::record::value::Map::<
+                sam::header::record::value::map::ReferenceSequence,
+            >::new(NonZero::new(20_000_000).unwrap()),
+        )
+        .build();
+
+    // Synthesize 28 long PacBio/ONT-like reads (~95 KiB uncompressed each with pseudo-random
+    // bases so BGZF compressed size exceeds 512 KiB across 15+ BGZF blocks, meaning 4 records
+    // span ~380 KiB > old LOOKAHEAD_BLOCKS * 64 KiB = 256 KiB).
+    let bases = *b"ACGT";
+    let read_len = 80_000usize;
+    let mut seq_bytes = Vec::with_capacity(read_len);
+    let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+    for _ in 0..read_len {
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        seq_bytes.push(bases[((rng.wrapping_mul(0x2545_f491_4f6c_dd1d)) >> 60) as usize & 3]);
+    }
+    let qual_bytes: Vec<u8> = (0..read_len).map(|i| 20 + (i % 15) as u8).collect();
+
+    let mut recs = Vec::new();
+    for i in 0..28usize {
+        recs.push(
+            RecordBuf::builder()
+                .set_name(format!("ont_long_read_{i:04}"))
+                .set_flags(Flags::empty())
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::try_from(1_000 + i * 90_000).unwrap())
+                .set_mapping_quality(MappingQuality::new(60).unwrap())
+                .set_cigar([Op::new(Kind::Match, read_len)].into_iter().collect())
+                .set_sequence(Sequence::from(seq_bytes.clone()))
+                .set_quality_scores(QualityScores::from(qual_bytes.clone()))
+                .build(),
+        );
+    }
+
+    let fix = TempBamFixture::create(&header, &recs, true)?;
+    let par = ParallelReader::builder(&fix.bam_path)
+        .allow_unindexed(true)
+        .threads(4)
+        .plan_config(PlanConfig::default().with_target_chunk_bytes(128 * 1024))
+        .build()?;
+
+    let chunks = par.plan_whole_file_chunks(&CancelToken::new())?;
+    assert!(
+        chunks.len() > 1,
+        "expected dynamic >4-block sync to find multiple split points, got {} chunks",
+        chunks.len()
+    );
+
+    let mut got_names: Vec<String> = par.par_filter_map_records(|rec| {
+        Ok(Some(
+            String::from_utf8_lossy(rec.name().unwrap().as_ref()).into_owned(),
+        ))
+    })?;
+    got_names.sort();
+    let expected: Vec<String> = (0..28).map(|i| format!("ont_long_read_{i:04}")).collect();
+    assert_eq!(got_names, expected);
+
+    Ok(())
+}
+
+#[test]
+fn test_par_depth_diff_array_exact_parity_oracle() -> io::Result<()> {
+    let header = make_coord_sorted_header();
+    let mut recs = Vec::new();
+    // Mix 1-op (M, =, X) and complex multi-op (S, I, D, N, M, H, P), overlapping boundaries,
+    // high depth, and filtered records.
+    for i in 0..180usize {
+        let start = 950 + (i % 45) * 7;
+        let (ops, qlen) = match i % 4 {
+            0 => (vec![Op::new(Kind::Match, 80)], 80usize), // 1-op M
+            1 => (vec![Op::new(Kind::SequenceMatch, 60)], 60usize), // 1-op =
+            2 => (vec![Op::new(Kind::SequenceMismatch, 45)], 45usize), // 1-op X
+            _ => (
+                vec![
+                    Op::new(Kind::HardClip, 4),
+                    Op::new(Kind::SoftClip, 5),
+                    Op::new(Kind::Match, 15),
+                    Op::new(Kind::Insertion, 3),
+                    Op::new(Kind::Deletion, 4),
+                    Op::new(Kind::SequenceMatch, 12),
+                    Op::new(Kind::Skip, 10),
+                    Op::new(Kind::SequenceMismatch, 18),
+                    Op::new(Kind::Pad, 2),
+                    Op::new(Kind::SoftClip, 3),
+                ],
+                5 + 15 + 3 + 12 + 18 + 3,
+            ),
+        };
+        let flags = if i % 11 == 0 {
+            Flags::SECONDARY
+        } else {
+            Flags::empty()
+        };
+        recs.push(
+            RecordBuf::builder()
+                .set_name(format!("dep_{i:04}"))
+                .set_flags(flags)
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::try_from(start).unwrap())
+                .set_mapping_quality(MappingQuality::new(40).unwrap())
+                .set_cigar(ops.into_iter().collect())
+                .set_sequence(Sequence::from(vec![b'G'; qlen]))
+                .set_quality_scores(QualityScores::from(vec![35u8; qlen]))
+                .build(),
+        );
+    }
+    recs.sort_by_key(|r| r.alignment_start().unwrap().get());
+
+    let fix = TempBamFixture::create(&header, &recs, true)?;
+    let filter = RecordFilter::mapped_primary();
+    let region: Region = "chr1:960-1320".parse().unwrap();
+    let empty_region: Region = "chr1:50000-50050".parse().unwrap();
+
+    // Independent naive per-base reference oracle (matching noodles_util Depth / samtools depth).
+    let (start_bp, end_bp) = (960usize, 1320usize);
+    let mut expected = vec![0u32; end_bp - start_bp + 1];
+    for rec in &recs {
+        if rec.flags().contains(Flags::SECONDARY) {
+            continue;
+        }
+        let mut ref_pos = rec.alignment_start().unwrap().get();
+        for op in rec.cigar().as_ref() {
+            match op.kind() {
+                Kind::Match | Kind::SequenceMatch | Kind::SequenceMismatch => {
+                    for p in ref_pos..ref_pos + op.len() {
+                        if (start_bp..=end_bp).contains(&p) {
+                            expected[p - start_bp] += 1;
+                        }
+                    }
+                    ref_pos += op.len();
+                }
+                Kind::Deletion | Kind::Skip => ref_pos += op.len(),
+                _ => {}
+            }
+        }
+    }
+
+    for threads in [1usize, 2, 4] {
+        let r = ParallelReader::builder(&fix.bam_path)
+            .threads(threads)
+            .filter(filter)
+            .plan_config(PlanConfig::default().with_target_chunk_bytes(256))
+            .build()?;
+        assert_eq!(
+            r.par_depth(&region)?,
+            expected,
+            "par_depth threads={threads}"
+        );
+
+        let win_concat: Vec<u32> = r
+            .par_depth_windows(Some(std::slice::from_ref(&region)), |_, sl| Ok(sl.to_vec()))?
+            .into_iter()
+            .flatten()
+            .collect();
+        assert_eq!(win_concat, expected, "par_depth_windows threads={threads}");
+
+        assert_eq!(r.par_depth(&empty_region)?, vec![0u32; 51]);
+    }
+
+    Ok(())
+}
+
+#[test]
+fn test_multi_bam_par_pileup_sites_parity_and_edge_cases() -> io::Result<()> {
+    let header_all = make_coord_sorted_header();
+    // Contig header lacking chr2 in BAM 2 to test missing-contig sample handling across cohorts.
+    let header_chr1_only = sam::Header::builder()
+        .set_header(
+            sam::header::record::value::Map::<
+                sam::header::record::value::map::header::Header,
+            >::builder()
+            .insert(
+                sam::header::record::value::map::header::tag::SORT_ORDER,
+                sam::header::record::value::map::header::sort_order::COORDINATE,
+            )
+            .build()
+            .unwrap(),
+        )
+        .add_reference_sequence(
+            "chr1",
+            sam::header::record::value::Map::<
+                sam::header::record::value::map::ReferenceSequence,
+            >::new(NonZero::new(200_000).unwrap()),
+        )
+        .build();
+
+    let mut recs0 = Vec::new();
+    let mut recs1 = Vec::new();
+    let mut recs2 = Vec::new();
+    for i in 0..80usize {
+        let s = 1_000 + i * 25;
+        let ops = [
+            Op::new(Kind::Match, 20),
+            Op::new(Kind::Deletion, 2),
+            Op::new(Kind::Match, 25),
+        ];
+        let make_rec = |prefix: &str, ref_id: usize, pos: usize| {
+            RecordBuf::builder()
+                .set_name(format!("{prefix}_{i:03}"))
+                .set_flags(Flags::empty())
+                .set_reference_sequence_id(ref_id)
+                .set_alignment_start(Position::try_from(pos).unwrap())
+                .set_mapping_quality(MappingQuality::new(50).unwrap())
+                .set_cigar(ops.into_iter().collect())
+                .set_sequence(Sequence::from(vec![b'T'; 45]))
+                .set_quality_scores(QualityScores::from(vec![30u8; 45]))
+                .build()
+        };
+        recs0.push(make_rec("b0", 0, s));
+        if i % 2 == 0 {
+            recs1.push(make_rec("b1", 0, s));
+        }
+        if i % 3 == 0 {
+            recs2.push(make_rec("b2", 0, s));
+        }
+    }
+    // Add chr2 reads to BAM 0 & BAM 1 only.
+    for i in 0..10usize {
+        let r = RecordBuf::builder()
+            .set_name(format!("c2_{i:02}"))
+            .set_flags(Flags::empty())
+            .set_reference_sequence_id(1)
+            .set_alignment_start(Position::try_from(500 + i * 10).unwrap())
+            .set_mapping_quality(MappingQuality::new(50).unwrap())
+            .set_cigar([Op::new(Kind::Match, 30)].into_iter().collect())
+            .set_sequence(Sequence::from(vec![b'A'; 30]))
+            .set_quality_scores(QualityScores::from(vec![32u8; 30]))
+            .build();
+        recs0.push(r.clone());
+        if i % 2 == 1 {
+            recs1.push(r);
+        }
+    }
+
+    let fix0_bai = TempBamFixture::create(&header_all, &recs0, true)?;
+    let (fix1_csi, _) = TempBamFixture::create_with_csi(&header_all, &recs1)?;
+    let fix2_bai = TempBamFixture::create(&header_chr1_only, &recs2, true)?;
+
+    // Deliberately include unsorted, overlapping, adjacent, chr2, and empty sites.
+    let sites: Vec<Region> = vec![
+        "chr1:1200-1202".parse().unwrap(),
+        "chr1:1201-1203".parse().unwrap(),
+        "chr1:1020-1020".parse().unwrap(),
+        "chr1:1450-1450".parse().unwrap(),
+        "chr1:50000-50000".parse().unwrap(),
+        "chr2:515-515".parse().unwrap(),
+        "chr2:525-525".parse().unwrap(),
+    ];
+
+    let target_positions: std::collections::BTreeSet<(String, usize)> = [
+        ("chr1", 1020),
+        ("chr1", 1200),
+        ("chr1", 1201),
+        ("chr1", 1202),
+        ("chr1", 1203),
+        ("chr1", 1450),
+        ("chr1", 50000),
+        ("chr2", 515),
+        ("chr2", 525),
+    ]
+    .into_iter()
+    .map(|(c, p)| (c.to_string(), p))
+    .collect();
+
+    for skip_empty in [true, false] {
+        let pcfg = PileupConfig::default()
+            .with_min_base_quality(15)
+            .with_skip_empty(skip_empty);
+        let r0 = ParallelReader::builder(&fix0_bai.bam_path)
+            .threads(2)
+            .io_mode(IoMode::Pread)
+            .filter(RecordFilter::mapped_primary())
+            .build()?;
+        let r1 = ParallelReader::builder(&fix1_csi.bam_path)
+            .threads(2)
+            .io_mode(IoMode::Mmap)
+            .filter(RecordFilter::mapped_primary())
+            .build()?;
+        let r2 = ParallelReader::builder(&fix2_bai.bam_path)
+            .threads(2)
+            .io_mode(IoMode::Pread)
+            .filter(RecordFilter::mapped_primary())
+            .build()?;
+
+        let expected_0: Vec<(usize, usize)> = r0
+            .par_pileup_sites(&sites, pcfg, Vec::new, |v, col| {
+                v.push((col.pos(), col.aligned_depth()));
+                Ok(())
+            })?
+            .into_iter()
+            .flatten()
+            .collect();
+        let expected_win: Vec<(String, usize, [usize; 3])> = {
+            let multi_tmp = MultiBamReader::new(vec![
+                ParallelReader::builder(&fix0_bai.bam_path)
+                    .filter(RecordFilter::mapped_primary())
+                    .build()?,
+                ParallelReader::builder(&fix1_csi.bam_path)
+                    .filter(RecordFilter::mapped_primary())
+                    .build()?,
+                ParallelReader::builder(&fix2_bai.bam_path)
+                    .filter(RecordFilter::mapped_primary())
+                    .build()?,
+            ])?;
+            let wide: Vec<Region> = vec![
+                "chr1:1000-2000".parse().unwrap(),
+                "chr1:50000-50000".parse().unwrap(),
+                "chr2:500-600".parse().unwrap(),
+            ];
+            multi_tmp
+                .par_pileup_windows(Some(&wide), pcfg, Vec::new, |v, _, col| {
+                    let key = (col.reference_name().to_string(), col.pos());
+                    if target_positions.contains(&key) {
+                        v.push((
+                            key.0,
+                            key.1,
+                            [
+                                col.sample(0).aligned_depth(),
+                                col.sample(1).aligned_depth(),
+                                col.sample(2).aligned_depth(),
+                            ],
+                        ));
+                    }
+                    Ok(())
+                })?
+                .into_iter()
+                .flatten()
+                .collect()
+        };
+
+        let multi = MultiBamReader::new(vec![r0, r1, r2])?;
+        let got: Vec<(String, usize, [usize; 3])> = multi
+            .par_pileup_sites(&sites, pcfg, Vec::new, |v, col| {
+                v.push((
+                    col.reference_name().to_string(),
+                    col.pos(),
+                    [
+                        col.sample(0).aligned_depth(),
+                        col.sample(1).aligned_depth(),
+                        col.sample(2).aligned_depth(),
+                    ],
+                ));
+                Ok(())
+            })?
+            .into_iter()
+            .flatten()
+            .collect();
+
+        assert_eq!(
+            got, expected_win,
+            "MultiBamReader::par_pileup_sites vs windows mismatch skip_empty={skip_empty}"
+        );
+        if !skip_empty {
+            assert_eq!(got.len(), target_positions.len());
+            assert_eq!(
+                got.iter().map(|(_, p, d)| (*p, d[0])).collect::<Vec<_>>(),
+                expected_0
+            );
+            // Site on chr2 in missing-contig BAM 2 must cleanly return 0 depth.
+            assert_eq!(got.last().unwrap().2[2], 0);
+        }
+    }
+
+    Ok(())
+}

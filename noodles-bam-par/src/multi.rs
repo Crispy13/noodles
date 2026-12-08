@@ -21,8 +21,8 @@ use crate::{
         return_local_pileup_engine,
     },
     planner::{
-        collect_bin_compressed_points, index_shift, pos_or_err, push_capped_range,
-        query_index_fast, resolve_closed_region, sum_chunk_comp_bytes,
+        collect_bin_compressed_points, index_shift, merge_bgzf_chunks, pos_or_err,
+        push_capped_range, query_index_fast, resolve_regions_parallel, sum_chunk_comp_bytes,
     },
     progress::CancelToken,
     reader::{ParallelReader, chunk_readahead_hint, parse_raw_ref_and_pos},
@@ -243,29 +243,19 @@ impl MultiBamReader {
         let cfg = primary.plan_config();
         let target_bytes = cfg.target_chunk_bytes.max(1);
 
-        let mut resolved: Vec<(usize, BString, Position, Position, usize)> = match regions {
-            Some(regs) => {
-                let mut v = Vec::with_capacity(regs.len());
-                for reg in regs {
-                    let (ref_id, start, end) = resolve_closed_region(primary.header(), reg)?;
-                    let (name, rs_map) = primary
-                        .header()
-                        .reference_sequences()
-                        .get_index(ref_id)
-                        .ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidInput, "missing contig")
-                    })?;
-                    v.push((ref_id, name.clone(), start, end, rs_map.length().get()));
-                }
-                v
-            }
+        let mut resolved: Vec<(usize, Position, Position, usize)> = match regions {
+            Some(regs) => resolve_regions_parallel(
+                primary.header(),
+                regs,
+                |ref_id, start, end, contig_len, _| (ref_id, start, end, contig_len),
+            )?,
             None => {
                 let mut v = Vec::with_capacity(primary.header().reference_sequences().len());
-                for (ref_id, (name, rs_map)) in
+                for (ref_id, (_, rs_map)) in
                     primary.header().reference_sequences().iter().enumerate()
                 {
                     let len = rs_map.length().get();
-                    v.push((ref_id, name.clone(), Position::MIN, pos_or_err(len)?, len));
+                    v.push((ref_id, Position::MIN, pos_or_err(len)?, len));
                 }
                 v
             }
@@ -277,12 +267,13 @@ impl MultiBamReader {
 
         resolved.sort_by(|a, b| {
             a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
                 .then_with(|| a.2.cmp(&b.2))
-                .then_with(|| a.3.cmp(&b.3))
         });
+        let ref_seqs = primary.header().reference_sequences();
         let mut merged_spans: Vec<(usize, BString, Position, Position, usize)> =
             Vec::with_capacity(resolved.len());
-        for (ref_id, name, start, end, contig_len) in resolved {
+        for (ref_id, start, end, contig_len) in resolved {
             if let Some(last) = merged_spans.last_mut()
                 && last.0 == ref_id
                 && start.get() <= last.3.get().saturating_add(1)
@@ -292,6 +283,10 @@ impl MultiBamReader {
                 }
                 continue;
             }
+            let name = ref_seqs
+                .get_index(ref_id)
+                .map(|(n, _)| n.clone())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing contig"))?;
             merged_spans.push((ref_id, name, start, end, contig_len));
         }
 
@@ -748,6 +743,523 @@ impl MultiBamReader {
         results.sort_unstable_by_key(|(idx, _)| *idx);
         Ok(results.into_iter().map(|(_, v)| v).collect())
     }
+
+    /// Streams synchronized per-base [`MultiPileupColumn`]s across **target `sites`** only in
+    /// lockstep across all attached BAMs, coalescing nearby sites sharing BGZF blocks and jumping
+    /// over gap coordinates without stepping intervening bases.
+    ///
+    /// Returns per-task accumulators sorted in deterministic genomic order. Unlike
+    /// [`Self::par_pileup_windows`], callers can pass raw 1-bp VCF coordinates directly without
+    /// manual batching.
+    pub fn par_pileup_sites<T, Init, F>(
+        &self,
+        sites: &[Region],
+        config: PileupConfig,
+        init: Init,
+        f: F,
+    ) -> io::Result<Vec<T>>
+    where
+        T: Send,
+        Init: Fn() -> T + Sync,
+        F: Fn(&mut T, MultiPileupColumn<'_>) -> io::Result<()> + Sync,
+    {
+        if self.readers.iter().any(|r| r.cancel_token().is_cancelled()) || sites.is_empty() {
+            return Ok(Vec::new());
+        }
+        for r in &self.readers {
+            r.source_ref().advise_random();
+        }
+        let mut tasks = self.plan_sites_in_order(sites, !config.skip_empty)?;
+        if tasks.is_empty() {
+            return Ok(Vec::new());
+        }
+        tasks.sort_by(|a, b| {
+            b.estimated_comp_bytes
+                .cmp(&a.estimated_comp_bytes)
+                .then_with(|| a.task_index.cmp(&b.task_index))
+        });
+
+        let num_bams = self.readers.len();
+        let batch_cancel = CancelToken::new();
+        let n_workers = self.worker_count(tasks.len());
+        let next_idx = AtomicUsize::new(0);
+
+        let run = || {
+            (0..n_workers)
+                .into_par_iter()
+                .map(|_| -> io::Result<Vec<(usize, T)>> {
+                    if batch_cancel.is_cancelled()
+                        || self.readers.iter().any(|r| r.cancel_token().is_cancelled())
+                    {
+                        return Ok(Vec::new());
+                    }
+                    let mut w_idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if w_idx >= tasks.len() {
+                        return Ok(Vec::new());
+                    }
+                    let mut streams = Vec::with_capacity(num_bams);
+                    let stream_guard = ReturnStreams {
+                        readers: &self.readers,
+                        streams: &mut streams,
+                    };
+                    for r in stream_guard.readers {
+                        stream_guard
+                            .streams
+                            .push(r.checkout_stream_raw(Some(&batch_cancel))?);
+                    }
+                    let mut engines = Vec::with_capacity(num_bams);
+                    let engine_guard = ReturnEngines {
+                        engines: &mut engines,
+                    };
+                    for _ in 0..num_bams {
+                        engine_guard
+                            .engines
+                            .push(checkout_local_pileup_engine_raw());
+                    }
+                    let mut cursors: Vec<BamPeekCursor> =
+                        (0..num_bams).map(|_| BamPeekCursor::default()).collect();
+                    let mut local = Vec::new();
+
+                    loop {
+                        let task = &tasks[w_idx];
+                        let res = run_multi_pileup_sites(
+                            task,
+                            stream_guard.streams,
+                            engine_guard.engines,
+                            &mut cursors,
+                            config,
+                            &init,
+                            &f,
+                        );
+                        match res {
+                            Ok(val) => local.push((task.task_index, val)),
+                            Err(e) => {
+                                batch_cancel.cancel();
+                                return Err(e);
+                            }
+                        }
+                        if batch_cancel.is_cancelled()
+                            || stream_guard
+                                .readers
+                                .iter()
+                                .any(|r| r.cancel_token().is_cancelled())
+                        {
+                            break;
+                        }
+                        w_idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if w_idx >= tasks.len() {
+                            break;
+                        }
+                    }
+
+                    Ok(local)
+                })
+                .collect::<io::Result<Vec<_>>>()
+        };
+
+        let per_worker = match self.readers.iter().find_map(ParallelReader::pool_ref) {
+            Some(pool) => pool.install(run),
+            None => run(),
+        }?;
+
+        let total: usize = per_worker.iter().map(Vec::len).sum();
+        let mut results = Vec::with_capacity(total);
+        for mut part in per_worker {
+            results.append(&mut part);
+        }
+        results.sort_unstable_by_key(|(idx, _)| *idx);
+        Ok(results.into_iter().map(|(_, v)| v).collect())
+    }
+
+    fn plan_sites_in_order(
+        &self,
+        sites: &[Region],
+        include_empty: bool,
+    ) -> io::Result<Vec<MultiSiteTask>> {
+        let primary = &self.readers[0];
+        let cfg = primary.plan_config();
+        let target_bytes = cfg.target_chunk_bytes.max(1);
+
+        let mut resolved: Vec<(usize, Position, Position)> =
+            resolve_regions_parallel(primary.header(), sites, |ref_id, s, e, _, _| (ref_id, s, e))?;
+        if resolved.is_empty() {
+            return Ok(Vec::new());
+        }
+        resolved.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+
+        let mut merged: Vec<(usize, Position, Position)> = Vec::with_capacity(resolved.len());
+        for (ref_id, start, end) in resolved {
+            if let Some(last) = merged.last_mut()
+                && last.0 == ref_id
+                && start.get() <= last.2.get().saturating_add(1)
+            {
+                if end > last.2 {
+                    last.2 = end;
+                }
+                continue;
+            }
+            merged.push((ref_id, start, end));
+        }
+
+        let common_shift = self
+            .readers
+            .iter()
+            .filter_map(|r| r.index_arc().map(|idx| index_shift(idx)))
+            .max()
+            .unwrap_or(14);
+        let common_window = 1usize << common_shift;
+        let num_bams = self.readers.len();
+
+        struct ContigSites {
+            primary_tid: usize,
+            reference_name: BString,
+            intervals: Vec<(Position, Position)>,
+        }
+        let ref_seqs = primary.header().reference_sequences();
+        let mut by_contig: Vec<ContigSites> = Vec::new();
+        for (ref_id, s, e) in merged {
+            if let Some(last) = by_contig.last_mut()
+                && last.primary_tid == ref_id
+            {
+                last.intervals.push((s, e));
+                continue;
+            }
+            let name = ref_seqs
+                .get_index(ref_id)
+                .map(|(n, _)| n.clone())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing contig"))?;
+            by_contig.push(ContigSites {
+                primary_tid: ref_id,
+                reference_name: name,
+                intervals: vec![(s, e)],
+            });
+        }
+
+        struct RawMultiTile {
+            primary_tid: usize,
+            reference_name: BString,
+            per_bam_tids: Vec<Option<usize>>,
+            targets: Vec<(usize, usize)>,
+            per_bam_chunks: Vec<Vec<Chunk>>,
+            per_bam_ranges: Vec<Option<(u64, u64)>>,
+            any_chunks: bool,
+            est_bytes: u64,
+        }
+
+        let mut raw_tiles: Vec<RawMultiTile> = Vec::new();
+        let push_raw_tile = |tiles: &mut Vec<RawMultiTile>,
+                             primary_tid: usize,
+                             reference_name: &BString,
+                             per_bam_tids: &[Option<usize>],
+                             query_start: Position,
+                             query_end: Position,
+                             targets: Vec<(usize, usize)>|
+         -> io::Result<()> {
+            let mut per_bam_chunks = Vec::with_capacity(num_bams);
+            let mut per_bam_ranges = Vec::with_capacity(num_bams);
+            let mut any_chunks = false;
+            let mut est_bytes = 0u64;
+            for (reader, &tid_opt) in self.readers.iter().zip(per_bam_tids.iter()) {
+                if let (Some(tid), Some(idx)) = (tid_opt, reader.index_arc()) {
+                    let chunks = query_index_fast(
+                        idx,
+                        tid,
+                        query_start,
+                        query_end,
+                        reader.excludes_unmapped(),
+                    )?;
+                    if let (Some(first), Some(last)) = (chunks.first(), chunks.last()) {
+                        any_chunks = true;
+                        est_bytes += sum_chunk_comp_bytes(&chunks);
+                        per_bam_ranges
+                            .push(Some((first.start().compressed(), last.end().compressed())));
+                    } else {
+                        per_bam_ranges.push(None);
+                    }
+                    per_bam_chunks.push(chunks);
+                } else {
+                    per_bam_chunks.push(Vec::new());
+                    per_bam_ranges.push(None);
+                }
+            }
+            if !include_empty && !any_chunks {
+                return Ok(());
+            }
+            tiles.push(RawMultiTile {
+                primary_tid,
+                reference_name: reference_name.clone(),
+                per_bam_tids: per_bam_tids.to_vec(),
+                targets,
+                per_bam_chunks,
+                per_bam_ranges,
+                any_chunks,
+                est_bytes,
+            });
+            Ok(())
+        };
+
+        for ContigSites {
+            primary_tid,
+            reference_name: contig_name,
+            intervals,
+        } in by_contig
+        {
+            let per_bam_tids: Vec<Option<usize>> = self
+                .readers
+                .iter()
+                .map(|r| {
+                    r.header()
+                        .reference_sequences()
+                        .get_index_of(contig_name.as_slice())
+                })
+                .collect();
+
+            let mut idx_i = 0usize;
+            while idx_i < intervals.len() {
+                let (s0, e0) = intervals[idx_i];
+                let bin0 = (s0.get() - 1) >> common_shift;
+                let ebin0 = (e0.get() - 1) >> common_shift;
+
+                if bin0 == ebin0 {
+                    let mut group_targets = vec![(s0.get(), e0.get())];
+                    let mut max_end = e0;
+                    idx_i += 1;
+                    while idx_i < intervals.len() {
+                        let (si, ei) = intervals[idx_i];
+                        if ((si.get() - 1) >> common_shift) == bin0
+                            && ((ei.get() - 1) >> common_shift) == bin0
+                        {
+                            group_targets.push((si.get(), ei.get()));
+                            if ei > max_end {
+                                max_end = ei;
+                            }
+                            idx_i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Some(cap) = cfg
+                        .max_targets_per_task
+                        .filter(|&c| group_targets.len() > c)
+                    {
+                        for slice in group_targets.chunks(cap) {
+                            let qs = pos_or_err(slice.first().map(|t| t.0).unwrap_or(1))?;
+                            let qe = pos_or_err(slice.iter().map(|t| t.1).max().unwrap_or(1))?;
+                            push_raw_tile(
+                                &mut raw_tiles,
+                                primary_tid,
+                                &contig_name,
+                                &per_bam_tids,
+                                qs,
+                                qe,
+                                slice.to_vec(),
+                            )?;
+                        }
+                    } else {
+                        push_raw_tile(
+                            &mut raw_tiles,
+                            primary_tid,
+                            &contig_name,
+                            &per_bam_tids,
+                            s0,
+                            max_end,
+                            group_targets,
+                        )?;
+                    }
+                } else {
+                    idx_i += 1;
+                    let mut events: Vec<(usize, usize, u64)> = Vec::new();
+                    for (bam_i, (reader, &tid_opt)) in
+                        self.readers.iter().zip(per_bam_tids.iter()).enumerate()
+                    {
+                        let Some(tid) = tid_opt else { continue };
+                        let Some(idx) = reader.index_arc() else {
+                            continue;
+                        };
+                        let (shift, pts) =
+                            collect_bin_compressed_points(idx, tid, s0.get(), e0.get());
+                        let shift_diff = common_shift.saturating_sub(shift);
+                        for (bin_idx, coff) in pts {
+                            events.push((bin_idx >> shift_diff, bam_i, coff));
+                        }
+                    }
+                    events.sort_unstable();
+                    events.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+                    let subs = split_multi_by_joint_bytes(
+                        &events,
+                        num_bams,
+                        s0,
+                        e0,
+                        common_window,
+                        target_bytes,
+                        None,
+                    )?;
+                    for (ss, se) in subs {
+                        push_raw_tile(
+                            &mut raw_tiles,
+                            primary_tid,
+                            &contig_name,
+                            &per_bam_tids,
+                            ss,
+                            se,
+                            vec![(ss.get(), se.get())],
+                        )?;
+                    }
+                }
+            }
+        }
+
+        if raw_tiles.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let total_est_bytes: u64 = raw_tiles.iter().map(|t| t.est_bytes).sum();
+        let default_target = crate::PlanConfig::default().target_chunk_bytes;
+        let adaptive_tasks = self.worker_count(usize::MAX).saturating_mul(2);
+        let eff_target = if adaptive_tasks > 1
+            && cfg.target_chunk_bytes == default_target
+            && total_est_bytes > 0
+        {
+            target_bytes.min((total_est_bytes / adaptive_tasks as u64).max(512 * 1024))
+        } else {
+            target_bytes
+        };
+
+        let mut tasks: Vec<MultiSiteTask> = Vec::new();
+        let mut cur_tid: Option<usize> = None;
+        let mut cur_name = BString::default();
+        let mut cur_per_bam_tids: Vec<Option<usize>> = Vec::new();
+        let mut cur_empty = false;
+        let mut cur_targets: Vec<(usize, usize)> = Vec::new();
+        let mut cur_chunks: Vec<Vec<Chunk>> = Vec::new();
+        let mut cur_ranges: Vec<Option<(u64, u64)>> = Vec::new();
+
+        let flush = |tasks: &mut Vec<MultiSiteTask>,
+                     cur_name: &BString,
+                     cur_per_bam_tids: &[Option<usize>],
+                     cur_targets: &mut Vec<(usize, usize)>,
+                     cur_chunks: &mut Vec<Vec<Chunk>>| {
+            if cur_targets.is_empty() {
+                return;
+            }
+            let targets = std::mem::take(cur_targets);
+            let max_target_end = targets.iter().map(|&(_, e)| e).max().unwrap_or(1);
+            let mut per_bam = Vec::with_capacity(num_bams);
+            let mut total_bytes = 0u64;
+            for (tid_opt, raw_c) in cur_per_bam_tids.iter().zip(cur_chunks.drain(..)) {
+                let merged_c = merge_bgzf_chunks(raw_c, 0);
+                total_bytes += sum_chunk_comp_bytes(&merged_c);
+                per_bam.push(PerBamWindow {
+                    reference_sequence_id: *tid_opt,
+                    bgzf_chunks: merged_c,
+                });
+            }
+            tasks.push(MultiSiteTask {
+                task_index: tasks.len(),
+                reference_name: cur_name.clone(),
+                targets,
+                max_target_end,
+                per_bam,
+                estimated_comp_bytes: total_bytes.max(1),
+            });
+        };
+
+        for tile in raw_tiles {
+            let tile_empty = !tile.any_chunks;
+            let under_cap = cfg
+                .max_targets_per_task
+                .is_none_or(|c| cur_targets.len().saturating_add(tile.targets.len()) <= c);
+            let can_merge = match cur_tid {
+                Some(t) if t == tile.primary_tid && cur_empty == tile_empty && under_cap => {
+                    if tile_empty {
+                        true
+                    } else {
+                        let mut all_shared_close = true;
+                        let mut joint_span = 0u64;
+                        let mut adds_no_bytes = true;
+                        for (&cur_r, &tile_r) in cur_ranges.iter().zip(tile.per_bam_ranges.iter()) {
+                            match (cur_r, tile_r) {
+                                (Some((cs, ce)), Some((ts, te))) => {
+                                    if ts > ce.saturating_add(cfg.merge_gap_bytes) {
+                                        all_shared_close = false;
+                                        break;
+                                    }
+                                    if ts < cs || te > ce {
+                                        adds_no_bytes = false;
+                                    }
+                                    joint_span += ce.max(te).saturating_sub(cs.min(ts));
+                                }
+                                (Some((cs, ce)), None) => {
+                                    joint_span += ce.saturating_sub(cs);
+                                }
+                                (None, Some((ts, te))) => {
+                                    adds_no_bytes = false;
+                                    joint_span += te.saturating_sub(ts);
+                                }
+                                (None, None) => {}
+                            }
+                        }
+                        all_shared_close && (adds_no_bytes || joint_span <= eff_target)
+                    }
+                }
+                _ => false,
+            };
+
+            if !can_merge {
+                if cur_tid.is_some() {
+                    flush(
+                        &mut tasks,
+                        &cur_name,
+                        &cur_per_bam_tids,
+                        &mut cur_targets,
+                        &mut cur_chunks,
+                    );
+                }
+                cur_tid = Some(tile.primary_tid);
+                cur_name = tile.reference_name;
+                cur_per_bam_tids = tile.per_bam_tids;
+                cur_empty = tile_empty;
+                cur_targets = tile.targets;
+                cur_chunks = tile.per_bam_chunks;
+                cur_ranges = tile.per_bam_ranges;
+            } else {
+                cur_targets.extend(tile.targets);
+                for b in 0..num_bams {
+                    cur_chunks[b].extend(tile.per_bam_chunks[b].iter().copied());
+                    cur_ranges[b] = match (cur_ranges[b], tile.per_bam_ranges[b]) {
+                        (Some((cs, ce)), Some((ts, te))) => Some((cs.min(ts), ce.max(te))),
+                        (a @ Some(_), None) => a,
+                        (None, b) => b,
+                    };
+                }
+            }
+        }
+
+        if cur_tid.is_some() {
+            flush(
+                &mut tasks,
+                &cur_name,
+                &cur_per_bam_tids,
+                &mut cur_targets,
+                &mut cur_chunks,
+            );
+        }
+
+        Ok(tasks)
+    }
+}
+
+struct MultiSiteTask {
+    task_index: usize,
+    reference_name: BString,
+    targets: Vec<(usize, usize)>,
+    max_target_end: usize,
+    per_bam: Vec<PerBamWindow>,
+    estimated_comp_bytes: u64,
 }
 
 struct ReturnStreams<'a, 'b> {
@@ -877,6 +1389,82 @@ impl BamPeekCursor {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn step_multi_pileup_interval<F>(
+    reference_name: &BStr,
+    per_bam: &[PerBamWindow],
+    streams: &mut [BlockStream],
+    engines: &mut [PileupEngine],
+    cursors: &mut [BamPeekCursor],
+    range_start: usize,
+    range_end: usize,
+    max_end: usize,
+    config: PileupConfig,
+    mut on_column: F,
+) -> io::Result<()>
+where
+    F: FnMut(MultiPileupColumn<'_>) -> io::Result<()>,
+{
+    let num_bams = streams.len();
+    let mut cur_pos = range_start;
+    while cur_pos <= range_end {
+        let mut any_active = false;
+        let mut any_entries = false;
+        for i in 0..num_bams {
+            let engine = &mut engines[i];
+            let cursor = &mut cursors[i];
+            let ref_id = per_bam[i].reference_sequence_id;
+            let chunks = &per_bam[i].bgzf_chunks;
+            while let Some((as_, ae_)) = cursor.peeked {
+                if as_ > cur_pos {
+                    break;
+                }
+                if ae_ >= cur_pos {
+                    engine.push_from_raw_slice(
+                        cursor.peek_raw.as_bytes(),
+                        as_,
+                        ae_,
+                        cur_pos,
+                        config.max_depth,
+                    )?;
+                }
+                cursor.peeked = None;
+                cursor.advance_peek(&mut streams[i], ref_id, chunks, cur_pos, max_end)?;
+            }
+            if engine.step_pos(cur_pos, config.min_base_quality)? {
+                any_entries = true;
+            }
+            if engine.has_active() {
+                any_active = true;
+            }
+        }
+
+        if !any_active && !any_entries && config.skip_empty {
+            let next_pos = cursors
+                .iter()
+                .filter_map(|c| c.peeked.map(|(s, _)| s))
+                .min()
+                .unwrap_or(range_end.saturating_add(1));
+            cur_pos = next_pos.min(range_end.saturating_add(1)).max(cur_pos + 1);
+            continue;
+        }
+
+        if any_entries || !config.skip_empty {
+            let position = pos_or_err(cur_pos)?;
+            let col = MultiPileupColumn {
+                reference_name,
+                position,
+                per_bam,
+                engines,
+            };
+            on_column(col)?;
+        }
+
+        cur_pos += 1;
+    }
+    Ok(())
+}
+
 fn run_multi_pileup_window<T, Init, F>(
     task: &MultiWindowTask,
     streams: &mut [BlockStream],
@@ -905,61 +1493,76 @@ where
     }
 
     let mut acc = init();
-    let mut cur_pos = start;
-    while cur_pos <= end {
-        let mut any_active = false;
-        let mut any_entries = false;
-        for i in 0..num_bams {
-            let engine = &mut engines[i];
-            let cursor = &mut cursors[i];
-            let ref_id = task.per_bam[i].reference_sequence_id;
-            let chunks = &task.per_bam[i].bgzf_chunks;
-            while let Some((as_, ae_)) = cursor.peeked {
-                if as_ > cur_pos {
-                    break;
-                }
-                if ae_ >= cur_pos {
-                    engine.push_from_raw_slice(
-                        cursor.peek_raw.as_bytes(),
-                        as_,
-                        ae_,
-                        cur_pos,
-                        config.max_depth,
-                    )?;
-                }
-                cursor.peeked = None;
-                cursor.advance_peek(&mut streams[i], ref_id, chunks, start, end)?;
-            }
-            if engine.step_pos(cur_pos, config.min_base_quality)? {
-                any_entries = true;
-            }
+    step_multi_pileup_interval(
+        task.reference_name.as_ref(),
+        &task.per_bam,
+        streams,
+        engines,
+        cursors,
+        start,
+        end,
+        end,
+        config,
+        |col| f(&mut acc, task, col),
+    )?;
+
+    for engine in engines.iter_mut() {
+        engine.clear_active();
+    }
+
+    Ok(acc)
+}
+
+fn run_multi_pileup_sites<T, Init, F>(
+    task: &MultiSiteTask,
+    streams: &mut [BlockStream],
+    engines: &mut [PileupEngine],
+    cursors: &mut [BamPeekCursor],
+    config: PileupConfig,
+    init: &Init,
+    f: &F,
+) -> io::Result<T>
+where
+    Init: Fn() -> T,
+    F: Fn(&mut T, MultiPileupColumn<'_>) -> io::Result<()>,
+{
+    let num_bams = streams.len();
+    let mut acc = init();
+    let Some(&(first_start, _)) = task.targets.first() else {
+        return Ok(acc);
+    };
+    let max_end = task.max_target_end;
+
+    for i in 0..num_bams {
+        engines[i].clear_active();
+        cursors[i].reset();
+        cursors[i].advance_peek(
+            &mut streams[i],
+            task.per_bam[i].reference_sequence_id,
+            &task.per_bam[i].bgzf_chunks,
+            first_start,
+            max_end,
+        )?;
+    }
+
+    for &(t_start, t_end) in &task.targets {
+        for engine in engines.iter_mut() {
             if engine.has_active() {
-                any_active = true;
+                engine.prune_expired(t_start);
             }
         }
-
-        if !any_active && !any_entries && config.skip_empty {
-            let next_pos = cursors
-                .iter()
-                .filter_map(|c| c.peeked.map(|(s, _)| s))
-                .min()
-                .unwrap_or(end.saturating_add(1));
-            cur_pos = next_pos.max(cur_pos + 1);
-            continue;
-        }
-
-        if any_entries || !config.skip_empty {
-            let position = pos_or_err(cur_pos)?;
-            let col = MultiPileupColumn {
-                reference_name: task.reference_name.as_ref(),
-                position,
-                per_bam: &task.per_bam,
-                engines,
-            };
-            f(&mut acc, task, col)?;
-        }
-
-        cur_pos += 1;
+        step_multi_pileup_interval(
+            task.reference_name.as_ref(),
+            &task.per_bam,
+            streams,
+            engines,
+            cursors,
+            t_start,
+            t_end,
+            max_end,
+            config,
+            |col| f(&mut acc, col),
+        )?;
     }
 
     for engine in engines.iter_mut() {

@@ -1140,7 +1140,7 @@ fn build_tile_work_items(
     work
 }
 
-fn resolve_regions_parallel<T: Send>(
+pub(crate) fn resolve_regions_parallel<T: Send>(
     header: &sam::Header,
     regions: &[Region],
     map_item: impl Fn(usize, Position, Position, usize, usize) -> T + Sync,

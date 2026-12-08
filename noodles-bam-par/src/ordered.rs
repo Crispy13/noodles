@@ -72,7 +72,7 @@ where
         .map(rayon::ThreadPool::current_num_threads)
         .unwrap_or_else(rayon::current_num_threads)
         .max(1);
-    let n_workers = n_threads.min(total);
+    let n_workers = n_threads.min(total).min(window_cap);
 
     let is_cancelled = || call_cancel.is_cancelled() || is_user_cancelled();
 
@@ -97,20 +97,7 @@ where
             };
 
             let run_worker = || {
-                let mut worker_state = match init() {
-                    Ok(s) => s,
-                    Err(e) => {
-                        if let Ok(mut guard) = state.lock() {
-                            if guard.err.is_none() {
-                                guard.err = Some(e);
-                                call_cancel.cancel();
-                            }
-                            guard.buffer.clear();
-                            cvar.notify_all();
-                        }
-                        return;
-                    }
-                };
+                let mut worker_state: Option<S> = None;
 
                 loop {
                     let idx = {
@@ -140,7 +127,25 @@ where
                         }
                     };
 
-                    let res = producer(&mut worker_state, &tasks[idx]);
+                    let ws = match worker_state.as_mut() {
+                        Some(s) => s,
+                        None => match init() {
+                            Ok(s) => worker_state.insert(s),
+                            Err(e) => {
+                                if let Ok(mut guard) = state.lock() {
+                                    if guard.err.is_none() {
+                                        guard.err = Some(e);
+                                        call_cancel.cancel();
+                                    }
+                                    guard.buffer.clear();
+                                    cvar.notify_all();
+                                }
+                                return;
+                            }
+                        },
+                    };
+
+                    let res = producer(ws, &tasks[idx]);
 
                     let Ok(mut guard) = state.lock() else {
                         return;

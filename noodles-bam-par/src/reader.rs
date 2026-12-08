@@ -675,7 +675,10 @@ impl ParallelReader {
         Ok(out)
     }
 
-    fn plan_whole_file_chunks(&self, cancel: &CancelToken) -> io::Result<Vec<ByteChunk>> {
+    pub(crate) fn plan_whole_file_chunks(
+        &self,
+        cancel: &CancelToken,
+    ) -> io::Result<Vec<ByteChunk>> {
         let eof_c = self.file_len.min((1u64 << 48) - 1);
         let eof_vpos = VirtualPosition::new(eof_c, 0).unwrap_or(VirtualPosition::MAX);
 
@@ -916,9 +919,20 @@ impl ParallelReader {
     {
         self.par_windows_with(regions, Vec::new, |scratch: &mut Vec<u32>, task, stream| {
             let (start, end) = task.emit_range();
+            let fetch_end_bp = task.fetch_interval.end().map_or(end, |p| p.get());
             scratch.clear();
             scratch.resize(task.emit_len(), 0);
-            stream.for_each_record(|rec| accumulate_record_depth(rec, start, end, scratch))?;
+            stream_task_raw_bytes(
+                stream.stream,
+                task.reference_sequence_id,
+                fetch_end_bp,
+                &task.bgzf_chunks,
+                |raw, align_start_bp| {
+                    accumulate_raw_depth_diff(raw, align_start_bp, start, end, scratch)?;
+                    Ok(true)
+                },
+            )?;
+            finalize_depth_diff(scratch);
             f(task, scratch)
         })
     }
@@ -994,16 +1008,27 @@ impl ParallelReader {
                         .expect("checked-out stream present")
                         .get_mut();
                     let (win_start, win_end) = task.emit_range();
-                    let mut ws = WindowRecordStream {
+                    let fetch_end_bp = task.fetch_interval.end().map_or(win_end, |p| p.get());
+                    if let Err(e) = stream_task_raw_bytes(
                         stream,
-                        task: &task,
-                    };
-                    if let Err(e) = ws.for_each_record(|rec| {
-                        accumulate_record_depth(rec, win_start, win_end, slice)
-                    }) {
+                        task.reference_sequence_id,
+                        fetch_end_bp,
+                        &task.bgzf_chunks,
+                        |raw, align_start_bp| {
+                            accumulate_raw_depth_diff(
+                                raw,
+                                align_start_bp,
+                                win_start,
+                                win_end,
+                                slice,
+                            )?;
+                            Ok(true)
+                        },
+                    ) {
                         call_cancel.cancel();
                         return Err(e);
                     }
+                    finalize_depth_diff(slice);
                     Ok(())
                 },
             )
@@ -1930,26 +1955,80 @@ pub fn discover_associated_index<P: AsRef<Path>>(bam_path: P) -> io::Result<Opti
     Ok(None)
 }
 
+#[inline(always)]
+fn add_depth_interval_diff(
+    depths: &mut [u32],
+    ref_pos: usize,
+    op_len: usize,
+    start: usize,
+    end: usize,
+) {
+    if op_len == 0 || depths.is_empty() {
+        return;
+    }
+    let op_end = ref_pos.saturating_add(op_len - 1);
+    if op_end >= start {
+        let lo = ref_pos.max(start) - start;
+        let hi = op_end.min(end) - start;
+        depths[lo] = depths[lo].wrapping_add(1);
+        if hi + 1 < depths.len() {
+            depths[hi + 1] = depths[hi + 1].wrapping_sub(1);
+        }
+    }
+}
+
+/// Accumulates interval `+1` / `-1` difference markers directly into `depths` for CIGAR depth ops.
 #[inline]
-fn accumulate_record_depth(
-    rec: RecordRef<'_>,
+pub(crate) fn accumulate_raw_depth_diff(
+    raw: &[u8],
+    align_start_bp: usize,
     start: usize,
     end: usize,
     depths: &mut [u32],
 ) -> io::Result<()> {
-    let Some(align_start) = rec.alignment_start().transpose()? else {
-        return Ok(());
-    };
-    let cigar_bytes = rec.cigar().as_bytes();
-    let (chunks, remainder) = cigar_bytes.as_chunks::<4>();
-    if !remainder.is_empty() {
+    if raw.len() < 32 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "invalid BAM CIGAR byte length",
+            "BAM record shorter than 32 bytes",
         ));
     }
+    let l_read_name = usize::from(raw[8]);
+    let n_cigar_op = usize::from(u16::from_le_bytes([raw[12], raw[13]]));
+    if n_cigar_op == 0 {
+        return Ok(());
+    }
+    let cigar_start = 32 + l_read_name;
+    let cigar_bytes_len = n_cigar_op * 4;
+    let cigar_bytes = raw
+        .get(cigar_start..cigar_start + cigar_bytes_len)
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid BAM CIGAR byte length")
+        })?;
 
-    let mut ref_pos = align_start.get();
+    if n_cigar_op == 1 {
+        let word = u32::from_le_bytes([
+            cigar_bytes[0],
+            cigar_bytes[1],
+            cigar_bytes[2],
+            cigar_bytes[3],
+        ]);
+        let code = word & 0x0F;
+        if code > 8 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid BAM CIGAR op code {code}"),
+            ));
+        }
+        if align_start_bp <= end && matches!(code, 0 | 7 | 8) {
+            add_depth_interval_diff(depths, align_start_bp, (word >> 4) as usize, start, end);
+        }
+        return Ok(());
+    }
+
+    let (chunks, remainder) = cigar_bytes.as_chunks::<4>();
+    debug_assert!(remainder.is_empty());
+
+    let mut ref_pos = align_start_bp;
     for &chunk in chunks {
         let word = u32::from_le_bytes(chunk);
         let code = word & 0x0F;
@@ -1966,17 +2045,8 @@ fn accumulate_record_depth(
         match code {
             // M, =, X consume reference and contribute read depth.
             0 | 7 | 8 => {
-                if op_len > 0 {
-                    let op_end = ref_pos.saturating_add(op_len - 1);
-                    if op_end >= start {
-                        let lo = ref_pos.max(start) - start;
-                        let hi = op_end.min(end) - start;
-                        for d in &mut depths[lo..=hi] {
-                            *d = d.saturating_add(1);
-                        }
-                    }
-                    ref_pos = ref_pos.saturating_add(op_len);
-                }
+                add_depth_interval_diff(depths, ref_pos, op_len, start, end);
+                ref_pos = ref_pos.saturating_add(op_len);
             }
             // D, N consume reference without contributing read depth (`samtools depth` parity).
             2 | 3 => {
@@ -1987,6 +2057,16 @@ fn accumulate_record_depth(
     }
 
     Ok(())
+}
+
+/// Converts in-place wrapping difference markers in `depths` into final per-base read counts.
+#[inline]
+pub(crate) fn finalize_depth_diff(depths: &mut [u32]) {
+    let mut running: u32 = 0;
+    for d in depths.iter_mut() {
+        running = running.wrapping_add(*d);
+        *d = running;
+    }
 }
 
 /// Fluent builder-style handle returned by [`ParallelReader::pileup`] and

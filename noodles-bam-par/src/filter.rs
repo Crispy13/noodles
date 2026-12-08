@@ -105,6 +105,13 @@ impl RecordFilter {
         self
     }
 
+    /// Alias for [`Self::include_flags`]: requires every bit of `flags` to be set
+    /// (e.g. `Flags::PROPERLY_SEGMENTED`; see also [`Self::proper_pair`]).
+    #[inline]
+    pub const fn require_flags(self, flags: Flags) -> Self {
+        self.include_flags(flags)
+    }
+
     /// Requires `PROPERLY_SEGMENTED` flag (`0x02`).
     #[inline]
     pub const fn proper_pair(self) -> Self {

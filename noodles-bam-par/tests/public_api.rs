@@ -33,6 +33,12 @@ fn public_api_end_to_end_contract() -> io::Result<()> {
     let progress = Progress::new();
     let cancel = CancelToken::new();
     let filter = RecordFilter::mapped_primary().min_mapq(10).proper_pair();
+    assert_eq!(
+        RecordFilter::mapped_primary()
+            .min_mapq(10)
+            .require_flags(noodles_sam::alignment::record::Flags::PROPERLY_SEGMENTED),
+        filter
+    );
 
     let idx = discover_associated_index(&fix.bam_path)?.expect("associated .bai");
     let reader = ParallelReader::builder(&fix.bam_path)
@@ -253,6 +259,21 @@ fn public_api_end_to_end_contract() -> io::Result<()> {
         },
     )?;
     assert!(!multi_cols.is_empty());
+
+    let multi_site_cols: usize = multi
+        .par_pileup_sites(
+            &sites,
+            PileupConfig::default().with_min_base_quality(10),
+            || 0usize,
+            |cnt, col| {
+                assert_eq!(col.sample(0).aligned_depth(), col.sample(1).aligned_depth());
+                *cnt += 1;
+                Ok(())
+            },
+        )?
+        .into_iter()
+        .sum();
+    assert_eq!(multi_site_cols, site_cols);
 
     let unindexed = ParallelReader::from_path_unindexed(&fix.bam_path)?;
     let all_cnt: usize = unindexed

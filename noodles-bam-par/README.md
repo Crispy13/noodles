@@ -7,20 +7,20 @@
 - **Whole-BAM, `.bai`/`.csi` & unindexed**: Auto-discovers `.bam.bai` / `.bai` / `.bam.csi` / `.csi`, or uses O(1) BGZF + 4-record sync (`allow_unindexed(true)`) for unindexed/unsorted BAMs.
 - **L2-resident I/O & full validation**: Chunk-aware `pread` (or opt-in Unix `mmap`) keeping RSS at `~7–9 MB`, with hardware `libdeflate` CRC32 (`verify_crc: true`) and upstream BAM record bounds checks enabled by default.
 - **Zero-copy BAM extensions**: `RecordRefExt` adds allocation-free `alignment_end_fast()` (no `Box<dyn Cigar>`), zero-copy `aux_*` lookups, 32B header `RecordFilter` pushdown, and 1-copy `RawRecord`.
-- **BED coalescing, column pileup & telemetry**: Deduplicates overlapping BGZF sweeps (`par_fetch_regions`), runs `pysam`-style per-base column pileups (`par_pileup`, `par_pileup_windows`), computes CIGAR depth (`par_depth`), balances exon/intron windows (`par_windows_with`, `MultiBamReader`), and supports bounded ordered streaming, `CancelToken`, and `Progress`.
+- **BED coalescing, column pileup & telemetry**: Deduplicates overlapping BGZF sweeps (`par_fetch_regions`), runs `pysam`-style per-base column pileups (`par_pileup`, `par_pileup_windows`, `par_pileup_sites`, `MultiBamReader::par_pileup_sites`, zero-copy `PileupSegment::raw_bytes` / `to_raw_record`), computes `O(N_reads + L)` CIGAR depth via in-place difference arrays (`par_depth`), balances exon/intron windows (`par_windows_with`, `MultiBamReader`), and supports bounded ordered streaming, `RecordFilter::require_flags`, `CancelToken`, and `Progress`.
 
 ## Which API Should I Use?
 
 | Workload | Recommended API | Why |
 |---|---|---|
 | Whole-BAM scan / stats (indexed or unindexed) | `par_fold_records` / `par_chunks_ordered` | End-to-end per-core inflate + filter (`~7–9 MB` RSS) |
-| One large region (`pysam`-style column pileup) | `pileup` / `par_pileup` | Byte-balanced windows, 16B `SegmentEntry` |
-| One large region (coverage depth only) | `par_depth` | Single dense `Vec<u32>`, no active-read buffering |
+| One large region (`pysam`-style column pileup) | `pileup` / `par_pileup` | Byte-balanced windows, 16B `SegmentEntry`, zero-copy `PileupSegment::raw_bytes` |
+| One large region (coverage depth only) | `par_depth` | Single dense `Vec<u32>` via in-place difference array (`O(N_reads + L)`), no active-read buffering |
 | Many BED intervals or batched VCF sites (counting bases/REF/ALT, skipping gaps) | `par_fetch_regions` | Byte-coalesced BGZF sweep, zero-copy `RecordRef`, skips gap bases |
 | Clustered VCF sites needing `PileupColumn` or full per-read materialization | `par_pileup_sites` | Incremental 64B `ActiveCursor` CIGAR walk, same-bin dedup, jumps gap bases |
 | Many batched regions needing full `PileupColumn` | `pileup_regions` / `par_pileup_windows` | One parallel pass over all batches (never loop `par_pileup`) |
 | Many independent BAMs over the same sites (N-BAM cohort) | `thread_pool(pool)` + `readers.par_iter()` | One shared Rayon pool across all BAMs with cross-BAM work-stealing |
-| Paired Tumor/Normal or cohort `mpileup` | `MultiBamReader::par_pileup*` | Joint compressed-byte window balance across BAMs |
+| Paired Tumor/Normal or cohort `mpileup` | `MultiBamReader::par_pileup` / `par_pileup_windows` / `par_pileup_sites` | Joint compressed-byte window balance across BAMs & site jumping |
 
 > [!TIP]
 > **Avoid These Common Slow Patterns:**
@@ -121,9 +121,9 @@ multi.par_pileup(&region, PileupConfig::default().with_min_base_quality(20), |co
 **Choosing the right pileup API** (on `WES_IL_N_1 chr20:1-20M`, **12T pre-opened vs 12T pre-opened**, CRC32 ON):
 - **`pileup(...)` / `par_pileup*`** (**`142.0 ms`**): fluent `pysam`-style per-base columns (`base`, `qual`, `indel`, `RecordRef`) with 16-byte packed `SegmentEntry` and 64B `ActiveCursor` slab; **`2.53×`** faster than **12T pre-opened Rayon-sharded `rust-htslib`** (`360.0 ms`) and **`19.36×`** faster than **`rust-htslib set_threads(12)`** (`2,748.8 ms`).
 - **`par_pileup_sites`**: site-jumping `PileupColumn` over discrete/clustered sites (deduplicates same-16kb-bin queries, skips gap bases and non-hitting read copies; **`54.3 ms`** vs `107.2 ms` best batched `rust-htslib` [`1.98×`] on 20k `38x` hotspot sites, and **`46.8 ms`** vs `49.2 ms` [`1.05×`] on 48.7k `7.7x` shallow sites without manual batching).
-- **`par_depth` / `par_depth_windows`** (`1 line`): zero-copy `samtools depth` coverage without per-column active-read buffering.
+- **`par_depth` / `par_depth_windows`** (`1 line`): zero-copy `samtools depth` coverage via `O(N_reads + L)` in-place difference arrays + 1-op CIGAR fast path without per-column active-read buffering.
 - **`par_windows_with`** (**`95.0 ms`**): zero-copy custom read-centric loops (**`1.11×`–`1.23×`** faster than **12T Rayon-sharded stock `noodles-bam`**: `105.5 ms` equal-bp / `116.7 ms` byte-win).
-- **`MultiBamReader::par_pileup`** (**`367.6 ms`** head-to-head; `301.0 ms` standalone): `O(depth)` streaming lockstep multi-sample `mpileup` over joint byte-balanced windows (**`3.43×`–`3.63×`** faster than 12T Rayon `rust-htslib`; pre-opened paired ratio not yet re-baselined).
+- **`MultiBamReader::par_pileup` / `par_pileup_sites`** (**`367.6 ms`** head-to-head; `301.0 ms` standalone): `O(depth)` streaming lockstep multi-sample `mpileup` over joint byte-balanced windows (**`3.43×`–`3.63×`** faster than 12T Rayon `rust-htslib`) and site-jumping cohort pileup (`par_pileup_sites`).
 
 ### 4. Batched VCF-Site Counting (`chr1:100`, `chr1:103`, ...)
 

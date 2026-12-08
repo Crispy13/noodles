@@ -9,8 +9,12 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+noodles-bam = { path = "../../noodles-bam" }
 noodles-bam-par = { path = ".." }
 noodles-bgzf = { path = "../../noodles-bgzf", features = ["libdeflate"] }
+noodles-core = { path = "../../noodles-core" }
+noodles-csi = { path = "../../noodles-csi" }
+noodles-sam = { path = "../../noodles-sam" }
 
 [workspace]
 members = ["."]
@@ -28,4 +32,9 @@ doc = false
 [[bin]]
 name = "fuzz_unindexed_sync"
 path = "fuzz_targets/fuzz_unindexed_sync.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_pileup_and_depth"
+path = "fuzz_targets/fuzz_pileup_and_depth.rs"
 doc = false
