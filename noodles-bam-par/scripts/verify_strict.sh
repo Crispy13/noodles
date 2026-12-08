@@ -58,7 +58,11 @@ run_fast_gate() {
     cargo test --manifest-path "$MANIFEST" -p noodles-bam-par --doc
 
     echo "=== [5/5] cargo test --release ==="
-    cargo test --manifest-path "$MANIFEST" -p noodles-bam-par --release
+    if command -v cargo-nextest >/dev/null 2>&1; then
+        cargo nextest run --manifest-path "$MANIFEST" -p noodles-bam-par --release --all-features --status-level=fail --final-status-level=pass
+    else
+        cargo test --manifest-path "$MANIFEST" -p noodles-bam-par --release --lib --tests
+    fi
 }
 
 run_coverage() {
@@ -125,11 +129,50 @@ run_sanitizers() {
 }
 
 run_fuzz() {
-    echo "=== cargo +nightly fuzz smoke passes (10s per target) ==="
-    for t in fuzz_aux_and_cigar fuzz_bgzf_and_record fuzz_unindexed_sync fuzz_pileup_and_depth; do
-        cargo +nightly fuzz run --fuzz-dir "$CRATE_DIR/fuzz" "$t" -- -max_total_time=10
+    local fuzz_time="${FUZZ_TIME:-10}"
+    local host_triple
+    host_triple="$(rustc -vV | awk '/^host:/ { print $2 }')"
+    local targets=(fuzz_aux_and_cigar fuzz_bgzf_and_record fuzz_unindexed_sync fuzz_pileup_and_depth)
+
+    echo "=== cargo +nightly fuzz build + parallel 4-target run (${fuzz_time}s per target) ==="
+    cargo +nightly fuzz build --fuzz-dir "$CRATE_DIR/fuzz"
+
+    local bin_dir="$CRATE_DIR/fuzz/target/$host_triple/release"
+    local pids=()
+    local logs=()
+    for t in "${targets[@]}"; do
+        local art_dir="$CRATE_DIR/fuzz/artifacts/$t"
+        local corp_dir="$CRATE_DIR/fuzz/corpus/$t"
+        local log_file="/tmp/noodles_bam_par_fuzz_${t}.log"
+        mkdir -p "$art_dir" "$corp_dir"
+        "$bin_dir/$t" \
+            -artifact_prefix="$art_dir/" \
+            -max_total_time="$fuzz_time" \
+            "$corp_dir" >"$log_file" 2>&1 &
+        pids+=("$!")
+        logs+=("$log_file")
     done
-    rm -f /tmp/noodles_bam_par_fuzz_*.bam /tmp/noodles_bam_par_fuzz_*.bam.bai
+
+    local failed=0
+    for idx in "${!targets[@]}"; do
+        local t="${targets[$idx]}"
+        local pid="${pids[$idx]}"
+        local log_file="${logs[$idx]}"
+        if wait "$pid"; then
+            local summary
+            summary="$(grep -E "DONE|Done " "$log_file" | tail -n 2 | tr '\n' ' ' || true)"
+            echo "  [PASS] $t: ${summary:-completed}"
+        else
+            echo "  [FAIL] $t (log: $log_file):" >&2
+            cat "$log_file" >&2
+            failed=1
+        fi
+    done
+
+    rm -f /tmp/noodles_bam_par_fuzz_*.bam /tmp/noodles_bam_par_fuzz_*.bam.bai /tmp/noodles_bam_par_fuzz_*.log
+    if [[ "$failed" -ne 0 ]]; then
+        return 1
+    fi
 }
 
 if [[ "$RUN_FAST" -eq 1 ]]; then

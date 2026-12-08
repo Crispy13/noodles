@@ -695,13 +695,13 @@ fn test_multi_bam_paired_windows_parity() -> io::Result<()> {
         let mut r = File::open(path).map(noodles_bam::io::Reader::new)?;
         let h = r.read_header()?;
         let idx = bai::fs::read(bai_p)?;
+        let mut cols = vec![[0u32; 5]; 150_000];
         for res in r.query(&h, &idx, &reg)?.records() {
             let rec = res?;
-            let mut cols = vec![[0u32; 5]; 150_000];
             accumulate_record_pileup(&rec, 1, 150_000, &mut cols)?;
-            for (i, c) in cols.into_iter().enumerate() {
-                dst[i] += c.iter().sum::<u32>();
-            }
+        }
+        for (i, c) in cols.into_iter().enumerate() {
+            dst[i] += c.iter().sum::<u32>();
         }
     }
 
