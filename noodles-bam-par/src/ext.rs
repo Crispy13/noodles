@@ -176,6 +176,14 @@ pub(crate) unsafe fn alignment_span_avx2(bytes: &[u8]) -> io::Result<Option<usiz
 
 pub(crate) const BAM_BASE_LUT: [u8; 16] = *b"=ACMGRSVTWYHKDBN";
 
+const _: () = {
+    let mut i = 0;
+    while i < 16 {
+        assert!(BAM_BASE_LUT[i] < 0x80);
+        i += 1;
+    }
+};
+
 const BAM_BASE_PAIR_LUT: [[u8; 2]; 256] = {
     let mut lut = [[0u8; 2]; 256];
     let mut b = 0usize;
@@ -186,27 +194,93 @@ const BAM_BASE_PAIR_LUT: [[u8; 2]; 256] = {
     lut
 };
 
-/// Batch-decodes `base_count` BAM 4-bit packed bases into `dst` (replaced length = `base_count`)
-/// using a compile-time 2-base lookup table (`0` unsafe, `0` per-base heap allocations).
+/// Scalar fallback batch decoder using compile-time 2-base lookup (`0` zero-fill `memset`).
 #[inline]
-pub(crate) fn decode_bam_sequence_into(packed: &[u8], base_count: usize, dst: &mut Vec<u8>) {
+pub(crate) fn decode_bam_sequence_scalar(packed: &[u8], base_count: usize, dst: &mut Vec<u8>) {
     dst.clear();
     if base_count == 0 {
         return;
     }
-    let full_bytes = base_count / 2;
     let needed_bytes = base_count.div_ceil(2);
     if packed.len() < needed_bytes {
         return;
     }
-    dst.resize(base_count, 0);
-    let (pairs, rem) = dst.as_chunks_mut::<2>();
-    for (out_pair, &byte) in pairs.iter_mut().zip(&packed[..full_bytes]) {
-        *out_pair = BAM_BASE_PAIR_LUT[usize::from(byte)];
+    dst.reserve(base_count);
+    let full_bytes = base_count / 2;
+    let out = dst.as_mut_ptr();
+    // SAFETY: `dst.reserve(base_count)` ensures capacity for `base_count` bytes; every index
+    // in `0..base_count` (`2 * full_bytes + (base_count & 1)`) is initialized before `set_len`.
+    unsafe {
+        for (i, &byte) in packed[..full_bytes].iter().enumerate() {
+            let pair = BAM_BASE_PAIR_LUT[usize::from(byte)];
+            std::ptr::copy_nonoverlapping(pair.as_ptr(), out.add(i * 2), 2);
+        }
+        if (base_count & 1) != 0 {
+            *out.add(full_bytes * 2) = BAM_BASE_LUT[usize::from(packed[full_bytes] >> 4)];
+        }
+        dst.set_len(base_count);
     }
-    if let Some(last) = rem.first_mut() {
-        *last = BAM_BASE_LUT[usize::from(packed[full_bytes] >> 4)];
+}
+
+/// AVX2 batch decoder translating 16 packed bytes -> 32 uppercase ASCII bases per iteration.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn decode_bam_sequence_avx2(packed: &[u8], base_count: usize, dst: &mut Vec<u8>) {
+    use std::arch::x86_64::*;
+
+    dst.clear();
+    if base_count == 0 {
+        return;
     }
+    let needed_bytes = base_count.div_ceil(2);
+    if packed.len() < needed_bytes {
+        return;
+    }
+    dst.reserve(base_count);
+    let vec_iters = base_count / 32;
+    let full_bytes = base_count / 2;
+    let out = dst.as_mut_ptr();
+
+    // SAFETY: `dst.reserve(base_count)` ensures `base_count` writable bytes and `packed.len() >=
+    // base_count.div_ceil(2)` covers all read slices; every byte `0..base_count` is initialized.
+    unsafe {
+        let lut128 = _mm_loadu_si128(BAM_BASE_LUT.as_ptr() as *const __m128i);
+        let lut256 = _mm256_broadcastsi128_si256(lut128);
+        let mask0f = _mm_set1_epi8(0x0F);
+
+        for i in 0..vec_iters {
+            let raw128 = _mm_loadu_si128(packed.as_ptr().add(i * 16) as *const __m128i);
+            let hi_nib = _mm_and_si128(_mm_srli_epi16(raw128, 4), mask0f);
+            let lo_nib = _mm_and_si128(raw128, mask0f);
+            let nib_lo = _mm_unpacklo_epi8(hi_nib, lo_nib);
+            let nib_hi = _mm_unpackhi_epi8(hi_nib, lo_nib);
+            let nib32 = _mm256_inserti128_si256(_mm256_castsi128_si256(nib_lo), nib_hi, 1);
+            let ascii32 = _mm256_shuffle_epi8(lut256, nib32);
+            _mm256_storeu_si256(out.add(i * 32) as *mut __m256i, ascii32);
+        }
+
+        for i in (vec_iters * 16)..full_bytes {
+            let pair = BAM_BASE_PAIR_LUT[usize::from(packed[i])];
+            std::ptr::copy_nonoverlapping(pair.as_ptr(), out.add(i * 2), 2);
+        }
+        if (base_count & 1) != 0 {
+            *out.add(full_bytes * 2) = BAM_BASE_LUT[usize::from(packed[full_bytes] >> 4)];
+        }
+        dst.set_len(base_count);
+    }
+}
+
+/// Batch-decodes `base_count` BAM 4-bit packed bases into `dst` (replaced length = `base_count`)
+/// using runtime-dispatched AVX2 (32 bases/iter) or 2-base LUT scalar fallback (`0` zero-fill `memset`).
+#[inline]
+pub(crate) fn decode_bam_sequence_into(packed: &[u8], base_count: usize, dst: &mut Vec<u8>) {
+    #[cfg(target_arch = "x86_64")]
+    if base_count >= 32 && has_avx2() {
+        // SAFETY: guarded by `has_avx2()` runtime feature check.
+        unsafe { decode_bam_sequence_avx2(packed, base_count, dst) };
+        return;
+    }
+    decode_bam_sequence_scalar(packed, base_count, dst);
 }
 
 /// Batch-decodes `base_count` BAM 4-bit packed bases into an existing `String` buffer without
@@ -215,7 +289,8 @@ pub(crate) fn decode_bam_sequence_into(packed: &[u8], base_count: usize, dst: &m
 pub(crate) fn decode_bam_sequence_string_into(packed: &[u8], base_count: usize, dst: &mut String) {
     let mut bytes = std::mem::take(dst).into_bytes();
     decode_bam_sequence_into(packed, base_count, &mut bytes);
-    *dst = String::from_utf8(bytes).expect("BAM_BASE_LUT emits valid ASCII");
+    // SAFETY: compile-time `const` assertion above guarantees every byte in `BAM_BASE_LUT` is ASCII (< 0x80).
+    *dst = unsafe { String::from_utf8_unchecked(bytes) };
 }
 
 /// High-performance zero-allocation extensions on [`RecordRef`].

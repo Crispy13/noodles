@@ -2,6 +2,7 @@
 
 use std::{
     io,
+    ops::ControlFlow,
     sync::atomic::{AtomicUsize, Ordering},
 };
 
@@ -21,8 +22,9 @@ use crate::{
         return_local_pileup_engine,
     },
     planner::{
-        collect_bin_compressed_points, index_shift, merge_bgzf_chunks, pos_or_err,
-        push_capped_range, query_index_fast, resolve_regions_parallel, sum_chunk_comp_bytes,
+        collect_bin_compressed_points, effective_compressed_end, index_shift, merge_bgzf_chunks,
+        pos_or_err, push_capped_range, query_index_fast, resolve_regions_parallel,
+        sum_chunk_comp_bytes,
     },
     progress::CancelToken,
     reader::{ParallelReader, chunk_readahead_hint, parse_raw_ref_and_pos},
@@ -364,9 +366,15 @@ impl MultiBamReader {
                             fetch_end,
                             reader.excludes_unmapped(),
                         )?;
-                        if !bgzf_chunks.is_empty() {
+                        if let (Some(first), Some(last)) = (bgzf_chunks.first(), bgzf_chunks.last())
+                        {
                             any_chunks = true;
-                            total_bytes += sum_chunk_comp_bytes(&bgzf_chunks);
+                            let raw_sum = sum_chunk_comp_bytes(&bgzf_chunks);
+                            let min_c = first.start().compressed();
+                            let raw_max_c = last.end().compressed();
+                            let eff_end =
+                                effective_compressed_end(idx, tid, fetch_end, min_c, raw_max_c);
+                            total_bytes += eff_end.saturating_sub(min_c).max(1).min(raw_sum);
                         }
                         per_bam.push(PerBamWindow {
                             reference_sequence_id: Some(tid),
@@ -396,25 +404,26 @@ impl MultiBamReader {
             Ok(local)
         };
 
-        let mut windows: Vec<MultiWindowTask> = if merged_spans.len() >= 64 {
-            let run = || {
-                merged_spans
-                    .par_iter()
-                    .map(build_span_windows)
-                    .collect::<io::Result<Vec<_>>>()
+        let mut windows: Vec<MultiWindowTask> =
+            if merged_spans.len() >= 64 || (merged_spans.len() >= 2 && self.readers.len() >= 2) {
+                let run = || {
+                    merged_spans
+                        .par_iter()
+                        .map(build_span_windows)
+                        .collect::<io::Result<Vec<_>>>()
+                };
+                let per_span = match self.readers.iter().find_map(ParallelReader::pool_ref) {
+                    Some(pool) => pool.install(run),
+                    None => run(),
+                }?;
+                per_span.into_iter().flatten().collect()
+            } else {
+                let mut out = Vec::with_capacity(merged_spans.len());
+                for span in &merged_spans {
+                    out.extend(build_span_windows(span)?);
+                }
+                out
             };
-            let per_span = match self.readers.iter().find_map(ParallelReader::pool_ref) {
-                Some(pool) => pool.install(run),
-                None => run(),
-            }?;
-            per_span.into_iter().flatten().collect()
-        } else {
-            let mut out = Vec::with_capacity(merged_spans.len());
-            for span in &merged_spans {
-                out.extend(build_span_windows(span)?);
-            }
-            out
-        };
 
         for (idx, w) in windows.iter_mut().enumerate() {
             w.window_index = idx;
@@ -436,6 +445,105 @@ impl MultiBamReader {
                 rayon::ThreadPool::current_num_threads,
             );
         max_t.min(len).max(1)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn run_multi_workers<W, R, Init, RunTask, Finish>(
+        &self,
+        len: usize,
+        with_engines: bool,
+        init: &Init,
+        run_task: RunTask,
+        finish: Finish,
+    ) -> io::Result<Vec<R>>
+    where
+        R: Send,
+        Init: Fn() -> W + Sync,
+        RunTask: Fn(
+                &mut W,
+                &mut [BlockStream],
+                &mut [PileupEngine],
+                &mut [BamPeekCursor],
+                usize,
+            ) -> io::Result<()>
+            + Sync,
+        Finish: Fn(W) -> R + Sync,
+    {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let num_bams = self.readers.len();
+        let batch_cancel = CancelToken::new();
+        let n_workers = self.worker_count(len);
+        let next_idx = AtomicUsize::new(0);
+
+        let run = || {
+            (0..n_workers)
+                .into_par_iter()
+                .map(|_| -> io::Result<Option<R>> {
+                    if batch_cancel.is_cancelled()
+                        || self.readers.iter().any(|r| r.cancel_token().is_cancelled())
+                    {
+                        return Ok(None);
+                    }
+                    let mut idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= len {
+                        return Ok(None);
+                    }
+                    let mut streams = Vec::with_capacity(num_bams);
+                    for r in &self.readers {
+                        streams.push(r.checkout_stream(Some(&batch_cancel))?);
+                    }
+                    let mut engines = Vec::new();
+                    let engine_guard = ReturnEngines {
+                        engines: &mut engines,
+                    };
+                    let mut cursors = if with_engines {
+                        engine_guard.engines.reserve(num_bams);
+                        for _ in 0..num_bams {
+                            engine_guard
+                                .engines
+                                .push(checkout_local_pileup_engine_raw());
+                        }
+                        (0..num_bams)
+                            .map(|_| BamPeekCursor::default())
+                            .collect::<Vec<_>>()
+                    } else {
+                        Vec::new()
+                    };
+                    let mut state = init();
+                    loop {
+                        if let Err(e) = run_task(
+                            &mut state,
+                            &mut streams,
+                            engine_guard.engines,
+                            &mut cursors,
+                            idx,
+                        ) {
+                            batch_cancel.cancel();
+                            return Err(e);
+                        }
+                        if batch_cancel.is_cancelled()
+                            || self.readers.iter().any(|r| r.cancel_token().is_cancelled())
+                        {
+                            break;
+                        }
+                        idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if idx >= len {
+                            break;
+                        }
+                    }
+                    Ok(Some(finish(state)))
+                })
+                .collect::<io::Result<Vec<_>>>()
+        };
+
+        let per_worker = match self.readers.iter().find_map(ParallelReader::pool_ref) {
+            Some(pool) => pool.install(run),
+            None => run(),
+        }?;
+
+        Ok(per_worker.into_iter().flatten().collect())
     }
 
     /// Streams synchronized windows across Rayon workers reusing caller state `S` and all per-BAM
@@ -468,67 +576,21 @@ impl MultiBamReader {
                 .then_with(|| a.window_index.cmp(&b.window_index))
         });
 
-        let batch_cancel = CancelToken::new();
-        let n_workers = self.worker_count(windows.len());
-        let next_idx = AtomicUsize::new(0);
+        let per_worker = self.run_multi_workers(
+            windows.len(),
+            false,
+            &|| (init(), Vec::new()),
+            |(state, local), streams, _, _, idx| {
+                let task = &windows[idx];
+                let mut mws = MultiWindowStreams { streams, task };
+                let val = f(state, task, &mut mws)?;
+                local.push((task.window_index, val));
+                Ok(())
+            },
+            |(_, local)| local,
+        )?;
 
-        let run = || {
-            (0..n_workers)
-                .into_par_iter()
-                .map(|_| -> io::Result<Vec<(usize, T)>> {
-                    if batch_cancel.is_cancelled()
-                        || self.readers.iter().any(|r| r.cancel_token().is_cancelled())
-                    {
-                        return Ok(Vec::new());
-                    }
-                    let mut idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                    if idx >= windows.len() {
-                        return Ok(Vec::new());
-                    }
-                    let mut streams = Vec::with_capacity(self.readers.len());
-                    for r in &self.readers {
-                        streams.push(r.checkout_stream(Some(&batch_cancel))?);
-                    }
-                    let mut state = init();
-                    let mut local = Vec::new();
-                    loop {
-                        let task = &windows[idx];
-                        let mut mws = MultiWindowStreams {
-                            streams: &mut streams,
-                            task,
-                        };
-                        match f(&mut state, task, &mut mws) {
-                            Ok(val) => local.push((task.window_index, val)),
-                            Err(e) => {
-                                batch_cancel.cancel();
-                                return Err(e);
-                            }
-                        }
-                        if batch_cancel.is_cancelled()
-                            || self.readers.iter().any(|r| r.cancel_token().is_cancelled())
-                        {
-                            break;
-                        }
-                        idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                        if idx >= windows.len() {
-                            break;
-                        }
-                    }
-                    Ok(local)
-                })
-                .collect::<io::Result<Vec<_>>>()
-        };
-
-        let per_worker = match self.readers.iter().find_map(ParallelReader::pool_ref) {
-            Some(pool) => pool.install(run),
-            None => run(),
-        }?;
-
-        let total: usize = per_worker.iter().map(Vec::len).sum();
-        let mut results = Vec::with_capacity(total);
-        for mut part in per_worker {
-            results.append(&mut part);
-        }
+        let mut results = crate::reader::flatten_window_vecs(per_worker);
         results.sort_unstable_by_key(|(idx, _)| *idx);
         Ok(results.into_iter().map(|(_, v)| v).collect())
     }
@@ -634,87 +696,67 @@ impl MultiBamReader {
                 .then_with(|| a.window_index.cmp(&b.window_index))
         });
 
-        let num_bams = self.readers.len();
-        let batch_cancel = CancelToken::new();
-        let n_workers = self.worker_count(windows.len());
-        let next_idx = AtomicUsize::new(0);
+        let per_worker = self.run_multi_workers(
+            windows.len(),
+            true,
+            &Vec::new,
+            |local, streams, engines, cursors, w_idx| {
+                let task = &windows[w_idx];
+                let mut acc = init();
+                run_multi_pileup_window_into(
+                    task, streams, engines, cursors, config, &mut acc, &f,
+                )?;
+                local.push((task.window_index, acc));
+                Ok(())
+            },
+            std::convert::identity,
+        )?;
 
-        let run = || {
-            (0..n_workers)
-                .into_par_iter()
-                .map(|_| -> io::Result<Vec<(usize, T)>> {
-                    if batch_cancel.is_cancelled()
-                        || self.readers.iter().any(|r| r.cancel_token().is_cancelled())
-                    {
-                        return Ok(Vec::new());
-                    }
-                    let mut w_idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                    if w_idx >= windows.len() {
-                        return Ok(Vec::new());
-                    }
-                    let mut streams = Vec::with_capacity(num_bams);
-                    for r in &self.readers {
-                        streams.push(r.checkout_stream(Some(&batch_cancel))?);
-                    }
-                    let mut engines = Vec::with_capacity(num_bams);
-                    let engine_guard = ReturnEngines {
-                        engines: &mut engines,
-                    };
-                    for _ in 0..num_bams {
-                        engine_guard
-                            .engines
-                            .push(checkout_local_pileup_engine_raw());
-                    }
-                    let mut cursors: Vec<BamPeekCursor> =
-                        (0..num_bams).map(|_| BamPeekCursor::default()).collect();
-                    let mut local = Vec::new();
-
-                    loop {
-                        let task = &windows[w_idx];
-                        let res = run_multi_pileup_window(
-                            task,
-                            &mut streams,
-                            engine_guard.engines,
-                            &mut cursors,
-                            config,
-                            &init,
-                            &f,
-                        );
-                        match res {
-                            Ok(val) => local.push((task.window_index, val)),
-                            Err(e) => {
-                                batch_cancel.cancel();
-                                return Err(e);
-                            }
-                        }
-                        if batch_cancel.is_cancelled()
-                            || self.readers.iter().any(|r| r.cancel_token().is_cancelled())
-                        {
-                            break;
-                        }
-                        w_idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                        if w_idx >= windows.len() {
-                            break;
-                        }
-                    }
-
-                    Ok(local)
-                })
-                .collect::<io::Result<Vec<_>>>()
-        };
-
-        let per_worker = match self.readers.iter().find_map(ParallelReader::pool_ref) {
-            Some(pool) => pool.install(run),
-            None => run(),
-        }?;
-
-        let total: usize = per_worker.iter().map(Vec::len).sum();
-        let mut results = Vec::with_capacity(total);
-        for mut part in per_worker {
-            results.append(&mut part);
-        }
+        let mut results = crate::reader::flatten_window_vecs(per_worker);
         results.sort_unstable_by_key(|(idx, _)| *idx);
         Ok(results.into_iter().map(|(_, v)| v).collect())
+    }
+
+    /// Like [`Self::par_pileup_windows`], keeping **one** reusable accumulator `T` per Rayon
+    /// worker thread across all synchronized windows claimed by that thread (returned in worker order).
+    pub fn par_pileup_windows_fold<T, Init, F>(
+        &self,
+        regions: Option<&[Region]>,
+        config: PileupConfig,
+        init: Init,
+        f: F,
+    ) -> io::Result<Vec<T>>
+    where
+        T: Send,
+        Init: Fn() -> T + Sync,
+        F: Fn(&mut T, &MultiWindowTask, MultiPileupColumn<'_>) -> io::Result<()> + Sync,
+    {
+        if self.readers.iter().any(|r| r.cancel_token().is_cancelled()) {
+            return Ok(Vec::new());
+        }
+        for r in &self.readers {
+            r.source_ref().advise_sequential();
+        }
+        let mut windows = self.plan_windows_in_order_all(regions, !config.skip_empty)?;
+        if windows.is_empty() {
+            return Ok(Vec::new());
+        }
+        windows.sort_by(|a, b| {
+            b.estimated_comp_bytes
+                .cmp(&a.estimated_comp_bytes)
+                .then_with(|| a.window_index.cmp(&b.window_index))
+        });
+
+        self.run_multi_workers(
+            windows.len(),
+            true,
+            &init,
+            |acc, streams, engines, cursors, w_idx| {
+                let task = &windows[w_idx];
+                run_multi_pileup_window_into(task, streams, engines, cursors, config, acc, &f)
+            },
+            std::convert::identity,
+        )
     }
 
     /// Streams synchronized per-base [`MultiPileupColumn`]s across **target `sites`** only in
@@ -758,87 +800,65 @@ impl MultiBamReader {
                 .then_with(|| a.task_index.cmp(&b.task_index))
         });
 
-        let num_bams = self.readers.len();
-        let batch_cancel = CancelToken::new();
-        let n_workers = self.worker_count(tasks.len());
-        let next_idx = AtomicUsize::new(0);
+        let per_worker = self.run_multi_workers(
+            tasks.len(),
+            true,
+            &Vec::new,
+            |local, streams, engines, cursors, w_idx| {
+                let task = &tasks[w_idx];
+                let mut acc = init();
+                run_multi_pileup_sites_into(task, streams, engines, cursors, config, &mut acc, &f)?;
+                local.push((task.task_index, acc));
+                Ok(())
+            },
+            std::convert::identity,
+        )?;
 
-        let run = || {
-            (0..n_workers)
-                .into_par_iter()
-                .map(|_| -> io::Result<Vec<(usize, T)>> {
-                    if batch_cancel.is_cancelled()
-                        || self.readers.iter().any(|r| r.cancel_token().is_cancelled())
-                    {
-                        return Ok(Vec::new());
-                    }
-                    let mut w_idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                    if w_idx >= tasks.len() {
-                        return Ok(Vec::new());
-                    }
-                    let mut streams = Vec::with_capacity(num_bams);
-                    for r in &self.readers {
-                        streams.push(r.checkout_stream(Some(&batch_cancel))?);
-                    }
-                    let mut engines = Vec::with_capacity(num_bams);
-                    let engine_guard = ReturnEngines {
-                        engines: &mut engines,
-                    };
-                    for _ in 0..num_bams {
-                        engine_guard
-                            .engines
-                            .push(checkout_local_pileup_engine_raw());
-                    }
-                    let mut cursors: Vec<BamPeekCursor> =
-                        (0..num_bams).map(|_| BamPeekCursor::default()).collect();
-                    let mut local = Vec::new();
-
-                    loop {
-                        let task = &tasks[w_idx];
-                        let res = run_multi_pileup_sites(
-                            task,
-                            &mut streams,
-                            engine_guard.engines,
-                            &mut cursors,
-                            config,
-                            &init,
-                            &f,
-                        );
-                        match res {
-                            Ok(val) => local.push((task.task_index, val)),
-                            Err(e) => {
-                                batch_cancel.cancel();
-                                return Err(e);
-                            }
-                        }
-                        if batch_cancel.is_cancelled()
-                            || self.readers.iter().any(|r| r.cancel_token().is_cancelled())
-                        {
-                            break;
-                        }
-                        w_idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                        if w_idx >= tasks.len() {
-                            break;
-                        }
-                    }
-
-                    Ok(local)
-                })
-                .collect::<io::Result<Vec<_>>>()
-        };
-
-        let per_worker = match self.readers.iter().find_map(ParallelReader::pool_ref) {
-            Some(pool) => pool.install(run),
-            None => run(),
-        }?;
-
-        let total: usize = per_worker.iter().map(Vec::len).sum();
-        let mut results = Vec::with_capacity(total);
-        for mut part in per_worker {
-            results.append(&mut part);
-        }
+        let mut results = crate::reader::flatten_window_vecs(per_worker);
         results.sort_unstable_by_key(|(idx, _)| *idx);
         Ok(results.into_iter().map(|(_, v)| v).collect())
+    }
+
+    /// Like [`Self::par_pileup_sites`], keeping **one** reusable accumulator `T` per Rayon
+    /// worker thread across all site tasks claimed by that thread (returned in worker order).
+    pub fn par_pileup_sites_fold<T, Init, F>(
+        &self,
+        sites: &[Region],
+        config: PileupConfig,
+        init: Init,
+        f: F,
+    ) -> io::Result<Vec<T>>
+    where
+        T: Send,
+        Init: Fn() -> T + Sync,
+        F: Fn(&mut T, MultiPileupColumn<'_>) -> io::Result<()> + Sync,
+    {
+        if self.readers.iter().any(|r| r.cancel_token().is_cancelled()) || sites.is_empty() {
+            return Ok(Vec::new());
+        }
+        for r in &self.readers {
+            r.source_ref().advise_random();
+        }
+        let mut tasks = self.plan_sites_in_order(sites, !config.skip_empty)?;
+        if tasks.is_empty() {
+            return Ok(Vec::new());
+        }
+        tasks.sort_by(|a, b| {
+            b.estimated_comp_bytes
+                .cmp(&a.estimated_comp_bytes)
+                .then_with(|| a.task_index.cmp(&b.task_index))
+        });
+
+        self.run_multi_workers(
+            tasks.len(),
+            true,
+            &init,
+            |acc, streams, engines, cursors, w_idx| {
+                let task = &tasks[w_idx];
+                run_multi_pileup_sites_into(task, streams, engines, cursors, config, acc, &f)
+            },
+            std::convert::identity,
+        )
     }
 
     fn plan_sites_in_order(
@@ -884,35 +904,26 @@ impl MultiBamReader {
         let common_window = 1usize << common_shift;
         let num_bams = self.readers.len();
 
-        struct ContigSites {
-            primary_tid: usize,
-            reference_name: BString,
-            intervals: Vec<(Position, Position)>,
-        }
-        let ref_seqs = primary.header().reference_sequences();
-        let mut by_contig: Vec<ContigSites> = Vec::new();
-        for (ref_id, s, e) in merged {
-            if let Some(last) = by_contig.last_mut()
-                && last.primary_tid == ref_id
-            {
-                last.intervals.push((s, e));
-                continue;
-            }
-            let name = ref_seqs
-                .get_index(ref_id)
-                .map(|(n, _)| n.clone())
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing contig"))?;
-            by_contig.push(ContigSites {
-                primary_tid: ref_id,
-                reference_name: name,
-                intervals: vec![(s, e)],
-            });
-        }
-
-        struct RawMultiTile {
+        struct ContigMeta {
             primary_tid: usize,
             reference_name: BString,
             per_bam_tids: Vec<Option<usize>>,
+        }
+        enum MultiSiteWork {
+            SingleBinGroup {
+                contig_idx: usize,
+                min_start: Position,
+                max_end: Position,
+                targets: Vec<(usize, usize)>,
+            },
+            MultiBin {
+                contig_idx: usize,
+                start: Position,
+                end: Position,
+            },
+        }
+        struct RawMultiTile {
+            contig_idx: usize,
             targets: Vec<(usize, usize)>,
             per_bam_chunks: Vec<Vec<Chunk>>,
             per_bam_ranges: Vec<Option<(u64, u64)>>,
@@ -920,19 +931,90 @@ impl MultiBamReader {
             est_bytes: u64,
         }
 
+        let ref_seqs = primary.header().reference_sequences();
+        let mut contig_meta: Vec<ContigMeta> = Vec::new();
+        let mut work: Vec<MultiSiteWork> = Vec::with_capacity(merged.len());
+
+        let mut i = 0usize;
+        while i < merged.len() {
+            let (ref_id, s0, e0) = merged[i];
+            let contig_idx = if let Some(last_idx) = contig_meta
+                .len()
+                .checked_sub(1)
+                .filter(|&idx| contig_meta[idx].primary_tid == ref_id)
+            {
+                last_idx
+            } else {
+                let name = ref_seqs
+                    .get_index(ref_id)
+                    .map(|(n, _)| n.clone())
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing contig"))?;
+                let per_bam_tids = self
+                    .readers
+                    .iter()
+                    .map(|r| {
+                        r.header()
+                            .reference_sequences()
+                            .get_index_of(name.as_slice())
+                    })
+                    .collect();
+                contig_meta.push(ContigMeta {
+                    primary_tid: ref_id,
+                    reference_name: name,
+                    per_bam_tids,
+                });
+                contig_meta.len() - 1
+            };
+
+            let bin0 = (s0.get() - 1) >> common_shift;
+            let ebin0 = (e0.get() - 1) >> common_shift;
+            if bin0 == ebin0 {
+                let mut group_targets = vec![(s0.get(), e0.get())];
+                let mut max_end = e0;
+                i += 1;
+                while i < merged.len() {
+                    let (ri, si, ei) = merged[i];
+                    if ri == ref_id
+                        && ((si.get() - 1) >> common_shift) == bin0
+                        && ((ei.get() - 1) >> common_shift) == bin0
+                    {
+                        group_targets.push((si.get(), ei.get()));
+                        if ei > max_end {
+                            max_end = ei;
+                        }
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                work.push(MultiSiteWork::SingleBinGroup {
+                    contig_idx,
+                    min_start: s0,
+                    max_end,
+                    targets: group_targets,
+                });
+            } else {
+                work.push(MultiSiteWork::MultiBin {
+                    contig_idx,
+                    start: s0,
+                    end: e0,
+                });
+                i += 1;
+            }
+        }
+
         let push_raw_tile = |tiles: &mut Vec<RawMultiTile>,
-                             primary_tid: usize,
-                             reference_name: &BString,
-                             per_bam_tids: &[Option<usize>],
+                             contig_idx: usize,
                              query_start: Position,
                              query_end: Position,
                              targets: Vec<(usize, usize)>|
          -> io::Result<()> {
+            let meta = &contig_meta[contig_idx];
             let mut per_bam_chunks = Vec::with_capacity(num_bams);
             let mut per_bam_ranges = Vec::with_capacity(num_bams);
             let mut any_chunks = false;
             let mut est_bytes = 0u64;
-            for (reader, &tid_opt) in self.readers.iter().zip(per_bam_tids.iter()) {
+            for (reader, &tid_opt) in self.readers.iter().zip(meta.per_bam_tids.iter()) {
                 if let (Some(tid), Some(idx)) = (tid_opt, reader.index_arc()) {
                     let chunks = query_index_fast(
                         idx,
@@ -943,9 +1025,13 @@ impl MultiBamReader {
                     )?;
                     if let (Some(first), Some(last)) = (chunks.first(), chunks.last()) {
                         any_chunks = true;
-                        est_bytes += sum_chunk_comp_bytes(&chunks);
-                        per_bam_ranges
-                            .push(Some((first.start().compressed(), last.end().compressed())));
+                        let raw_sum = sum_chunk_comp_bytes(&chunks);
+                        let min_c = first.start().compressed();
+                        let raw_max_c = last.end().compressed();
+                        let eff_end =
+                            effective_compressed_end(idx, tid, query_end, min_c, raw_max_c);
+                        est_bytes += eff_end.saturating_sub(min_c).max(1).min(raw_sum);
+                        per_bam_ranges.push(Some((min_c, eff_end)));
                     } else {
                         per_bam_ranges.push(None);
                     }
@@ -959,9 +1045,7 @@ impl MultiBamReader {
                 return Ok(());
             }
             tiles.push(RawMultiTile {
-                primary_tid,
-                reference_name: reference_name.clone(),
-                per_bam_tids: per_bam_tids.to_vec(),
+                contig_idx,
                 targets,
                 per_bam_chunks,
                 per_bam_ranges,
@@ -971,80 +1055,37 @@ impl MultiBamReader {
             Ok(())
         };
 
-        let build_contig_tiles = |ContigSites {
-                                      primary_tid,
-                                      reference_name: contig_name,
-                                      intervals,
-                                  }: ContigSites|
-         -> io::Result<Vec<RawMultiTile>> {
+        let build_work_item = |item: MultiSiteWork| -> io::Result<Vec<RawMultiTile>> {
             let mut local_tiles = Vec::new();
-            let per_bam_tids: Vec<Option<usize>> = self
-                .readers
-                .iter()
-                .map(|r| {
-                    r.header()
-                        .reference_sequences()
-                        .get_index_of(contig_name.as_slice())
-                })
-                .collect();
-
-            let mut idx_i = 0usize;
-            while idx_i < intervals.len() {
-                let (s0, e0) = intervals[idx_i];
-                let bin0 = (s0.get() - 1) >> common_shift;
-                let ebin0 = (e0.get() - 1) >> common_shift;
-
-                if bin0 == ebin0 {
-                    let mut group_targets = vec![(s0.get(), e0.get())];
-                    let mut max_end = e0;
-                    idx_i += 1;
-                    while idx_i < intervals.len() {
-                        let (si, ei) = intervals[idx_i];
-                        if ((si.get() - 1) >> common_shift) == bin0
-                            && ((ei.get() - 1) >> common_shift) == bin0
-                        {
-                            group_targets.push((si.get(), ei.get()));
-                            if ei > max_end {
-                                max_end = ei;
-                            }
-                            idx_i += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    if let Some(cap) = cfg
-                        .max_targets_per_task
-                        .filter(|&c| group_targets.len() > c)
-                    {
-                        for slice in group_targets.chunks(cap) {
+            match item {
+                MultiSiteWork::SingleBinGroup {
+                    contig_idx,
+                    min_start,
+                    max_end,
+                    targets,
+                } => {
+                    if let Some(cap) = cfg.max_targets_per_task.filter(|&c| targets.len() > c) {
+                        for slice in targets.chunks(cap) {
                             let qs = pos_or_err(slice.first().map(|t| t.0).unwrap_or(1))?;
                             let qe = pos_or_err(slice.iter().map(|t| t.1).max().unwrap_or(1))?;
-                            push_raw_tile(
-                                &mut local_tiles,
-                                primary_tid,
-                                &contig_name,
-                                &per_bam_tids,
-                                qs,
-                                qe,
-                                slice.to_vec(),
-                            )?;
+                            push_raw_tile(&mut local_tiles, contig_idx, qs, qe, slice.to_vec())?;
                         }
                     } else {
-                        push_raw_tile(
-                            &mut local_tiles,
-                            primary_tid,
-                            &contig_name,
-                            &per_bam_tids,
-                            s0,
-                            max_end,
-                            group_targets,
-                        )?;
+                        push_raw_tile(&mut local_tiles, contig_idx, min_start, max_end, targets)?;
                     }
-                } else {
-                    idx_i += 1;
+                }
+                MultiSiteWork::MultiBin {
+                    contig_idx,
+                    start: s0,
+                    end: e0,
+                } => {
+                    let meta = &contig_meta[contig_idx];
                     let mut events: Vec<(usize, usize, u64)> = Vec::new();
-                    for (bam_i, (reader, &tid_opt)) in
-                        self.readers.iter().zip(per_bam_tids.iter()).enumerate()
+                    for (bam_i, (reader, &tid_opt)) in self
+                        .readers
+                        .iter()
+                        .zip(meta.per_bam_tids.iter())
+                        .enumerate()
                     {
                         let Some(tid) = tid_opt else { continue };
                         let Some(idx) = reader.index_arc() else {
@@ -1071,9 +1112,7 @@ impl MultiBamReader {
                     for (ss, se) in subs {
                         push_raw_tile(
                             &mut local_tiles,
-                            primary_tid,
-                            &contig_name,
-                            &per_bam_tids,
+                            contig_idx,
                             ss,
                             se,
                             vec![(ss.get(), se.get())],
@@ -1084,22 +1123,22 @@ impl MultiBamReader {
             Ok(local_tiles)
         };
 
-        let raw_tiles: Vec<RawMultiTile> = if by_contig.len() >= 2 && num_bams >= 2 {
+        let raw_tiles: Vec<RawMultiTile> = if work.len() >= 64 || (work.len() >= 2 && num_bams >= 2)
+        {
             let run = || {
-                by_contig
-                    .into_par_iter()
-                    .map(build_contig_tiles)
+                work.into_par_iter()
+                    .map(build_work_item)
                     .collect::<io::Result<Vec<_>>>()
             };
-            let per_contig = match self.readers.iter().find_map(ParallelReader::pool_ref) {
+            let per_item = match self.readers.iter().find_map(ParallelReader::pool_ref) {
                 Some(pool) => pool.install(run),
                 None => run(),
             }?;
-            per_contig.into_iter().flatten().collect()
+            per_item.into_iter().flatten().collect()
         } else {
-            let mut out = Vec::new();
-            for cs in by_contig {
-                out.extend(build_contig_tiles(cs)?);
+            let mut out = Vec::with_capacity(work.len());
+            for item in work {
+                out.extend(build_work_item(item)?);
             }
             out
         };
@@ -1121,19 +1160,17 @@ impl MultiBamReader {
         };
 
         let mut tasks: Vec<MultiSiteTask> = Vec::new();
-        let mut cur_tid: Option<usize> = None;
-        let mut cur_name = BString::default();
-        let mut cur_per_bam_tids: Vec<Option<usize>> = Vec::new();
+        let mut cur_contig: Option<usize> = None;
         let mut cur_empty = false;
         let mut cur_targets: Vec<(usize, usize)> = Vec::new();
         let mut cur_chunks: Vec<Vec<Chunk>> = Vec::new();
         let mut cur_ranges: Vec<Option<(u64, u64)>> = Vec::new();
 
         let flush = |tasks: &mut Vec<MultiSiteTask>,
-                     cur_name: &BString,
-                     cur_per_bam_tids: &[Option<usize>],
+                     meta: &ContigMeta,
                      cur_targets: &mut Vec<(usize, usize)>,
-                     cur_chunks: &mut Vec<Vec<Chunk>>| {
+                     cur_chunks: &mut Vec<Vec<Chunk>>,
+                     cur_ranges: &[Option<(u64, u64)>]| {
             if cur_targets.is_empty() {
                 return;
             }
@@ -1141,17 +1178,31 @@ impl MultiBamReader {
             let max_target_end = targets.iter().map(|&(_, e)| e).max().unwrap_or(1);
             let mut per_bam = Vec::with_capacity(num_bams);
             let mut total_bytes = 0u64;
-            for (tid_opt, raw_c) in cur_per_bam_tids.iter().zip(cur_chunks.drain(..)) {
+            for ((&tid_opt, raw_c), &range_opt) in meta
+                .per_bam_tids
+                .iter()
+                .zip(cur_chunks.drain(..))
+                .zip(cur_ranges.iter())
+            {
                 let merged_c = merge_bgzf_chunks(raw_c, 0);
-                total_bytes += sum_chunk_comp_bytes(&merged_c);
+                if !merged_c.is_empty() {
+                    let raw_sum = sum_chunk_comp_bytes(&merged_c);
+                    let est_bam = match range_opt {
+                        Some((min_c, eff_end_c)) => {
+                            eff_end_c.saturating_sub(min_c).max(1).min(raw_sum)
+                        }
+                        None => raw_sum,
+                    };
+                    total_bytes += est_bam;
+                }
                 per_bam.push(PerBamWindow {
-                    reference_sequence_id: *tid_opt,
+                    reference_sequence_id: tid_opt,
                     bgzf_chunks: merged_c,
                 });
             }
             tasks.push(MultiSiteTask {
                 task_index: tasks.len(),
-                reference_name: cur_name.clone(),
+                reference_name: meta.reference_name.clone(),
                 targets,
                 max_target_end,
                 per_bam,
@@ -1164,8 +1215,8 @@ impl MultiBamReader {
             let under_cap = cfg
                 .max_targets_per_task
                 .is_none_or(|c| cur_targets.len().saturating_add(tile.targets.len()) <= c);
-            let can_merge = match cur_tid {
-                Some(t) if t == tile.primary_tid && cur_empty == tile_empty && under_cap => {
+            let can_merge = match cur_contig {
+                Some(c) if c == tile.contig_idx && cur_empty == tile_empty && under_cap => {
                     if tile_empty {
                         true
                     } else {
@@ -1201,18 +1252,16 @@ impl MultiBamReader {
             };
 
             if !can_merge {
-                if cur_tid.is_some() {
+                if let Some(prev_c) = cur_contig {
                     flush(
                         &mut tasks,
-                        &cur_name,
-                        &cur_per_bam_tids,
+                        &contig_meta[prev_c],
                         &mut cur_targets,
                         &mut cur_chunks,
+                        &cur_ranges,
                     );
                 }
-                cur_tid = Some(tile.primary_tid);
-                cur_name = tile.reference_name;
-                cur_per_bam_tids = tile.per_bam_tids;
+                cur_contig = Some(tile.contig_idx);
                 cur_empty = tile_empty;
                 cur_targets = tile.targets;
                 cur_chunks = tile.per_bam_chunks;
@@ -1230,13 +1279,13 @@ impl MultiBamReader {
             }
         }
 
-        if cur_tid.is_some() {
+        if let Some(prev_c) = cur_contig {
             flush(
                 &mut tasks,
-                &cur_name,
-                &cur_per_bam_tids,
+                &contig_meta[prev_c],
                 &mut cur_targets,
                 &mut cur_chunks,
+                &cur_ranges,
             );
         }
 
@@ -1268,6 +1317,7 @@ impl Drop for ReturnEngines<'_> {
 #[derive(Default)]
 struct BamPeekCursor {
     chunk_idx: usize,
+    chunk_hint_c: u64,
     chunk_started: bool,
     exhausted: bool,
     peeked: Option<(usize, usize)>,
@@ -1278,72 +1328,113 @@ impl BamPeekCursor {
     #[inline]
     fn reset(&mut self) {
         self.chunk_idx = 0;
+        self.chunk_hint_c = 0;
         self.chunk_started = false;
         self.exhausted = false;
         self.peeked = None;
     }
 
-    fn advance_peek(
+    #[inline(always)]
+    fn needs_pump(&self, cur_pos: usize) -> bool {
+        match self.peeked {
+            Some((as_, _)) => as_ <= cur_pos,
+            None => !self.exhausted,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pump_into_engine(
         &mut self,
         stream: &mut BlockStream,
         ref_id: Option<usize>,
         bgzf_chunks: &[Chunk],
-        start: usize,
-        end: usize,
+        cur_pos: usize,
+        max_end: usize,
+        max_depth: usize,
+        engine: &mut PileupEngine,
     ) -> io::Result<()> {
-        if self.exhausted || self.peeked.is_some() {
+        if let Some((as_, ae_)) = self.peeked {
+            if as_ > cur_pos {
+                return Ok(());
+            }
+            if ae_ >= cur_pos {
+                engine.push_from_raw_slice(
+                    self.peek_raw.as_bytes(),
+                    as_,
+                    ae_,
+                    cur_pos,
+                    max_depth,
+                )?;
+            }
+            self.peeked = None;
+        }
+        if self.exhausted {
             return Ok(());
         }
-        let Some(ref_id) = ref_id else {
+        let Some(tid) = ref_id else {
             self.exhausted = true;
             return Ok(());
         };
+
         while self.chunk_idx < bgzf_chunks.len() {
             let chunk = bgzf_chunks[self.chunk_idx];
-            let hint_c = chunk_readahead_hint(bgzf_chunks, self.chunk_idx);
-            while stream.next_raw_record_into(
+            if !self.chunk_started {
+                self.chunk_hint_c = chunk_readahead_hint(bgzf_chunks, self.chunk_idx);
+            }
+            let hint_c = self.chunk_hint_c;
+            let mut found_stop = false;
+            stream.scan_raw_bytes_resumable(
                 chunk.start(),
                 chunk.end(),
                 hint_c,
                 &mut self.chunk_started,
-                &mut self.peek_raw,
-            )? {
-                let raw = self.peek_raw.as_bytes();
-                let (rec_ref, align_start_opt) = parse_raw_ref_and_pos(raw)?;
-                let Some(rec_ref) = rec_ref else {
-                    self.exhausted = true;
-                    return Ok(());
-                };
-                if rec_ref < ref_id {
-                    continue;
-                }
-                if rec_ref > ref_id {
-                    self.exhausted = true;
-                    return Ok(());
-                }
-                let Some(align_start) = align_start_opt else {
-                    continue;
-                };
-                if align_start > end {
-                    self.exhausted = true;
-                    return Ok(());
-                }
-                let Some(span) = alignment_span_fast_raw(raw)? else {
-                    continue;
-                };
-                let align_end =
-                    align_start
-                        .checked_add(span.saturating_sub(1))
-                        .ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "alignment end position overflow",
-                            )
-                        })?;
-                if align_end < start {
-                    continue;
-                }
-                self.peeked = Some((align_start, align_end));
+                |raw| {
+                    let (rec_ref, align_start_opt) = parse_raw_ref_and_pos(raw)?;
+                    let Some(rec_ref) = rec_ref else {
+                        self.exhausted = true;
+                        found_stop = true;
+                        return Ok(ControlFlow::Break(()));
+                    };
+                    if rec_ref < tid {
+                        return Ok(ControlFlow::Continue(()));
+                    }
+                    if rec_ref > tid {
+                        self.exhausted = true;
+                        found_stop = true;
+                        return Ok(ControlFlow::Break(()));
+                    }
+                    let Some(align_start) = align_start_opt else {
+                        return Ok(ControlFlow::Continue(()));
+                    };
+                    if align_start > max_end {
+                        self.exhausted = true;
+                        found_stop = true;
+                        return Ok(ControlFlow::Break(()));
+                    }
+                    if align_start <= cur_pos {
+                        engine.try_push_raw_if_covering(raw, align_start, cur_pos, max_depth)?;
+                        return Ok(ControlFlow::Continue(()));
+                    }
+                    let Some(span) = alignment_span_fast_raw(raw)? else {
+                        return Ok(ControlFlow::Continue(()));
+                    };
+                    let align_end = align_start.checked_add(span - 1).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "alignment end position overflow",
+                        )
+                    })?;
+                    self.peek_raw.copy_from_validated_slice(raw);
+                    self.peeked = Some((align_start, align_end));
+                    found_stop = true;
+                    Ok(ControlFlow::Break(()))
+                },
+            )?;
+            if found_stop {
+                return Ok(());
+            }
+            if stream.is_cancelled() {
+                self.exhausted = true;
                 return Ok(());
             }
             self.chunk_idx += 1;
@@ -1377,24 +1468,16 @@ where
         let mut any_entries = false;
         for i in 0..num_bams {
             let engine = &mut engines[i];
-            let cursor = &mut cursors[i];
-            let ref_id = per_bam[i].reference_sequence_id;
-            let chunks = &per_bam[i].bgzf_chunks;
-            while let Some((as_, ae_)) = cursor.peeked {
-                if as_ > cur_pos {
-                    break;
-                }
-                if ae_ >= cur_pos {
-                    engine.push_from_raw_slice(
-                        cursor.peek_raw.as_bytes(),
-                        as_,
-                        ae_,
-                        cur_pos,
-                        config.max_depth,
-                    )?;
-                }
-                cursor.peeked = None;
-                cursor.advance_peek(&mut streams[i], ref_id, chunks, cur_pos, max_end)?;
+            if cursors[i].needs_pump(cur_pos) {
+                cursors[i].pump_into_engine(
+                    &mut streams[i],
+                    per_bam[i].reference_sequence_id,
+                    &per_bam[i].bgzf_chunks,
+                    cur_pos,
+                    max_end,
+                    config.max_depth,
+                    engine,
+                )?;
             }
             if engine.step_pos(cur_pos, config.min_base_quality)? {
                 any_entries = true;
@@ -1430,17 +1513,16 @@ where
     Ok(())
 }
 
-fn run_multi_pileup_window<T, Init, F>(
+fn run_multi_pileup_window_into<T, F>(
     task: &MultiWindowTask,
     streams: &mut [BlockStream],
     engines: &mut [PileupEngine],
     cursors: &mut [BamPeekCursor],
     config: PileupConfig,
-    init: &Init,
+    acc: &mut T,
     f: &F,
-) -> io::Result<T>
+) -> io::Result<()>
 where
-    Init: Fn() -> T,
     F: Fn(&mut T, &MultiWindowTask, MultiPileupColumn<'_>) -> io::Result<()>,
 {
     let num_bams = streams.len();
@@ -1448,16 +1530,8 @@ where
     for i in 0..num_bams {
         engines[i].clear_active();
         cursors[i].reset();
-        cursors[i].advance_peek(
-            &mut streams[i],
-            task.per_bam[i].reference_sequence_id,
-            &task.per_bam[i].bgzf_chunks,
-            start,
-            end,
-        )?;
     }
 
-    let mut acc = init();
     step_multi_pileup_interval(
         task.reference_name.as_ref(),
         &task.per_bam,
@@ -1468,46 +1542,37 @@ where
         end,
         end,
         config,
-        |col| f(&mut acc, task, col),
+        |col| f(acc, task, col),
     )?;
 
     for engine in engines.iter_mut() {
         engine.clear_active();
     }
 
-    Ok(acc)
+    Ok(())
 }
 
-fn run_multi_pileup_sites<T, Init, F>(
+fn run_multi_pileup_sites_into<T, F>(
     task: &MultiSiteTask,
     streams: &mut [BlockStream],
     engines: &mut [PileupEngine],
     cursors: &mut [BamPeekCursor],
     config: PileupConfig,
-    init: &Init,
+    acc: &mut T,
     f: &F,
-) -> io::Result<T>
+) -> io::Result<()>
 where
-    Init: Fn() -> T,
     F: Fn(&mut T, MultiPileupColumn<'_>) -> io::Result<()>,
 {
     let num_bams = streams.len();
-    let mut acc = init();
-    let Some(&(first_start, _)) = task.targets.first() else {
-        return Ok(acc);
-    };
+    if task.targets.is_empty() {
+        return Ok(());
+    }
     let max_end = task.max_target_end;
 
     for i in 0..num_bams {
         engines[i].clear_active();
         cursors[i].reset();
-        cursors[i].advance_peek(
-            &mut streams[i],
-            task.per_bam[i].reference_sequence_id,
-            &task.per_bam[i].bgzf_chunks,
-            first_start,
-            max_end,
-        )?;
     }
 
     for &(t_start, t_end) in &task.targets {
@@ -1526,7 +1591,7 @@ where
             t_end,
             max_end,
             config,
-            |col| f(&mut acc, col),
+            |col| f(acc, col),
         )?;
     }
 
@@ -1534,7 +1599,7 @@ where
         engine.clear_active();
     }
 
-    Ok(acc)
+    Ok(())
 }
 
 /// Synchronized per-base pileup column across all BAM samples in a [`MultiBamReader`] (`mpileup`).

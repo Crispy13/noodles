@@ -164,11 +164,34 @@ fn public_api_end_to_end_contract() -> io::Result<()> {
             for seg in col.segments() {
                 let raw_b = seg.raw_bytes();
                 let owned_raw = seg.to_raw_record();
+                let rec = seg.record();
                 assert_eq!(raw_b, owned_raw.as_bytes());
+                assert_eq!(seg.flags(), rec.flags());
+                assert_eq!(seg.mapping_quality(), rec.mapping_quality());
+                assert_eq!(
+                    seg.reference_sequence_id(),
+                    rec.reference_sequence_id().transpose()?
+                );
+                assert_eq!(seg.alignment_start(), rec.alignment_start().transpose()?);
+                assert_eq!(
+                    seg.mate_reference_sequence_id(),
+                    rec.mate_reference_sequence_id().transpose()?
+                );
+                assert_eq!(
+                    seg.mate_alignment_start(),
+                    rec.mate_alignment_start().transpose()?
+                );
+                assert_eq!(seg.template_length(), rec.template_length());
+                assert_eq!(seg.cigar_bytes(), rec.cigar().as_bytes());
+                assert_eq!(seg.aux_bytes(), rec.data().as_bytes());
+                assert_eq!(
+                    owned_raw.alignment_end_fast().transpose()?,
+                    rec.alignment_end_fast().transpose()?
+                );
                 seg.decode_sequence_into(&mut seq_bytes);
                 seg.decode_sequence_string_into(&mut seq_string);
                 assert_eq!(seq_bytes, seq_string.as_bytes());
-                let rec_name: &[u8] = seg.record().name().unwrap().as_ref();
+                let rec_name: &[u8] = rec.name().unwrap().as_ref();
                 assert_eq!(seg.raw_name_bytes(), rec_name);
                 assert_eq!(seg.quality_scores_bytes().len(), seq_bytes.len());
             }
@@ -212,6 +235,32 @@ fn public_api_end_to_end_contract() -> io::Result<()> {
         .into_iter()
         .sum();
     assert_eq!(fold_win_cols, win_site_cols);
+
+    let fetch_reg_hits: usize = reader
+        .par_fetch_regions(&sites, |_, rs| {
+            let mut n = 0usize;
+            rs.for_each_record(|_, _| {
+                n += 1;
+                Ok(())
+            })?;
+            Ok(n)
+        })?
+        .into_iter()
+        .sum();
+    let fetch_fold_hits: usize = reader
+        .par_fetch_regions_fold(
+            &sites,
+            || 0usize,
+            |n, _, rs| {
+                rs.for_each_record(|_, _| {
+                    *n += 1;
+                    Ok(())
+                })
+            },
+        )?
+        .into_iter()
+        .sum();
+    assert_eq!(fetch_fold_hits, fetch_reg_hits);
 
     let rtasks = reader.plan_regions(&sites)?;
     let stasks = reader.plan_sites(&sites)?;
@@ -295,6 +344,20 @@ fn public_api_end_to_end_contract() -> io::Result<()> {
         },
     )?;
     assert!(!multi_cols.is_empty());
+    let multi_win_fold_sum: usize = multi
+        .par_pileup_windows_fold(
+            Some(std::slice::from_ref(&reg)),
+            PileupConfig::default().with_min_base_quality(10),
+            || 0usize,
+            |cnt, _, col| {
+                assert_eq!(col.sample(0).aligned_depth(), col.sample(1).aligned_depth());
+                *cnt += 1;
+                Ok(())
+            },
+        )?
+        .into_iter()
+        .sum();
+    assert_eq!(multi_win_fold_sum, multi_cols.iter().sum::<usize>());
 
     let multi_site_cols: usize = multi
         .par_pileup_sites(
@@ -310,6 +373,20 @@ fn public_api_end_to_end_contract() -> io::Result<()> {
         .into_iter()
         .sum();
     assert_eq!(multi_site_cols, site_cols);
+    let multi_site_fold_sum: usize = multi
+        .par_pileup_sites_fold(
+            &sites,
+            PileupConfig::default().with_min_base_quality(10),
+            || 0usize,
+            |cnt, col| {
+                assert_eq!(col.sample(0).aligned_depth(), col.sample(1).aligned_depth());
+                *cnt += 1;
+                Ok(())
+            },
+        )?
+        .into_iter()
+        .sum();
+    assert_eq!(multi_site_fold_sum, site_cols);
 
     let unindexed = ParallelReader::from_path_unindexed(&fix.bam_path)?;
     let all_cnt: usize = unindexed

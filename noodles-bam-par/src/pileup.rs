@@ -4,9 +4,11 @@ use std::{cell::RefCell, io, iter::FusedIterator, ops::Range};
 
 use noodles_bam::RecordRef;
 use noodles_core::Position;
+use noodles_sam::alignment::record::{Flags, MappingQuality};
 
 use crate::{
     RawRecord,
+    aux::{AuxValueRef, find_aux_float, find_aux_int, find_aux_raw, find_aux_str},
     block_stream::BlockStream,
     ext::{
         BAM_BASE_LUT, alignment_span_fast_bytes, decode_bam_sequence_into,
@@ -225,6 +227,15 @@ impl DoubleEndedIterator for PileupSegments<'_> {
 
 impl FusedIterator for PileupSegments<'_> {}
 
+struct RawSectionOffsets<'a> {
+    raw: &'a [u8],
+    cigar_start: usize,
+    seq_start: usize,
+    qual_start: usize,
+    aux_start: usize,
+    l_seq: usize,
+}
+
 /// Single read overlapping a [`PileupColumn`].
 #[derive(Clone, Copy)]
 pub struct PileupSegment<'a> {
@@ -256,42 +267,176 @@ impl<'a> PileupSegment<'a> {
         raw.get(32..32 + l_read_name - 1).unwrap_or(&[])
     }
 
-    /// Returns the raw Phred base quality bytes (`0..=93` or `0xFF` missing) directly from the slab.
-    #[inline]
-    pub fn quality_scores_bytes(&self) -> &'a [u8] {
+    #[inline(always)]
+    fn raw_section_offsets(&self) -> Option<RawSectionOffsets<'a>> {
         let raw = self.raw_bytes();
         if raw.len() < 32 {
-            return &[];
+            return None;
         }
         let l_read_name = usize::from(raw[8]);
         let n_cigar_op = usize::from(u16::from_le_bytes([raw[12], raw[13]]));
         let l_seq = i32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]);
-        if l_seq <= 0 {
-            return &[];
+        if l_seq < 0 {
+            return None;
         }
         let l_seq = l_seq as usize;
-        let qual_start = 32 + l_read_name + n_cigar_op * 4 + l_seq.div_ceil(2);
-        raw.get(qual_start..qual_start + l_seq).unwrap_or(&[])
+        let cigar_start = 32 + l_read_name;
+        let seq_start = cigar_start + n_cigar_op * 4;
+        let qual_start = seq_start + l_seq.div_ceil(2);
+        let aux_start = qual_start + l_seq;
+        Some(RawSectionOffsets {
+            raw,
+            cigar_start,
+            seq_start,
+            qual_start,
+            aux_start,
+            l_seq,
+        })
+    }
+
+    /// Returns SAM [`Flags`] directly from the slab 32-byte BAM header.
+    #[inline(always)]
+    pub fn flags(&self) -> Flags {
+        let raw = self.raw_bytes();
+        if raw.len() < 32 {
+            return Flags::empty();
+        }
+        Flags::from(u16::from_le_bytes([raw[14], raw[15]]))
+    }
+
+    /// Returns mapping quality (`None` if missing `255`) directly from the slab 32-byte BAM header.
+    #[inline(always)]
+    pub fn mapping_quality(&self) -> Option<MappingQuality> {
+        self.raw_bytes()
+            .get(9)
+            .copied()
+            .and_then(MappingQuality::new)
+    }
+
+    /// Returns the BAM reference sequence ID (`tid`, `None` if unplaced `-1`) directly from the slab.
+    #[inline(always)]
+    pub fn reference_sequence_id(&self) -> Option<usize> {
+        let raw = self.raw_bytes();
+        if raw.len() < 32 {
+            return None;
+        }
+        let id = i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        (id >= 0).then_some(id as usize)
+    }
+
+    /// Returns the 1-based alignment start position directly from the slab 32-byte header.
+    #[inline(always)]
+    pub fn alignment_start(&self) -> Option<Position> {
+        let raw = self.raw_bytes();
+        if raw.len() < 32 {
+            return None;
+        }
+        let pos = i32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+        if pos < 0 {
+            return None;
+        }
+        (pos as usize).checked_add(1).and_then(Position::new)
+    }
+
+    /// Returns the mate BAM reference sequence ID (`None` if `-1`) directly from the slab.
+    #[inline(always)]
+    pub fn mate_reference_sequence_id(&self) -> Option<usize> {
+        let raw = self.raw_bytes();
+        if raw.len() < 32 {
+            return None;
+        }
+        let id = i32::from_le_bytes([raw[20], raw[21], raw[22], raw[23]]);
+        (id >= 0).then_some(id as usize)
+    }
+
+    /// Returns the 1-based mate alignment start position directly from the slab 32-byte header.
+    #[inline(always)]
+    pub fn mate_alignment_start(&self) -> Option<Position> {
+        let raw = self.raw_bytes();
+        if raw.len() < 32 {
+            return None;
+        }
+        let pos = i32::from_le_bytes([raw[24], raw[25], raw[26], raw[27]]);
+        if pos < 0 {
+            return None;
+        }
+        (pos as usize).checked_add(1).and_then(Position::new)
+    }
+
+    /// Returns the signed template length (`TLEN`) directly from the slab 32-byte header.
+    #[inline(always)]
+    pub fn template_length(&self) -> i32 {
+        let raw = self.raw_bytes();
+        if raw.len() < 32 {
+            return 0;
+        }
+        i32::from_le_bytes([raw[28], raw[29], raw[30], raw[31]])
+    }
+
+    /// Returns the raw little-endian BAM CIGAR op slice directly from the slab.
+    #[inline]
+    pub fn cigar_bytes(&self) -> &'a [u8] {
+        let Some(off) = self.raw_section_offsets() else {
+            return &[];
+        };
+        off.raw.get(off.cigar_start..off.seq_start).unwrap_or(&[])
+    }
+
+    /// Returns the raw BAM auxiliary tag data section directly from the slab.
+    #[inline]
+    pub fn aux_bytes(&self) -> &'a [u8] {
+        let Some(off) = self.raw_section_offsets() else {
+            return &[];
+        };
+        off.raw.get(off.aux_start..).unwrap_or(&[])
+    }
+
+    /// Zero-copy raw auxiliary tag lookup directly over the slab record's aux bytes.
+    #[inline]
+    pub fn aux_raw(&self, tag: [u8; 2]) -> io::Result<Option<AuxValueRef<'a>>> {
+        find_aux_raw(self.aux_bytes(), tag)
+    }
+
+    /// Zero-copy integer auxiliary tag lookup (`c/C/s/S/i/I` -> `i64`) directly from the slab.
+    #[inline]
+    pub fn aux_int(&self, tag: [u8; 2]) -> io::Result<Option<i64>> {
+        find_aux_int(self.aux_bytes(), tag)
+    }
+
+    /// Zero-copy string/hex auxiliary tag lookup (`Z`/`H`) directly from the slab.
+    #[inline]
+    pub fn aux_str(&self, tag: [u8; 2]) -> io::Result<Option<&'a [u8]>> {
+        find_aux_str(self.aux_bytes(), tag)
+    }
+
+    /// Zero-copy float auxiliary tag lookup (`f` -> `f32`) directly from the slab.
+    #[inline]
+    pub fn aux_float(&self, tag: [u8; 2]) -> io::Result<Option<f32>> {
+        find_aux_float(self.aux_bytes(), tag)
+    }
+
+    /// Returns the raw Phred base quality bytes (`0..=93` or `0xFF` missing) directly from the slab.
+    #[inline]
+    pub fn quality_scores_bytes(&self) -> &'a [u8] {
+        let Some(off) = self.raw_section_offsets() else {
+            return &[];
+        };
+        if off.l_seq == 0 {
+            return &[];
+        }
+        off.raw.get(off.qual_start..off.aux_start).unwrap_or(&[])
     }
 
     #[inline(always)]
     fn packed_sequence_slice(&self) -> (&'a [u8], usize) {
-        let raw = self.raw_bytes();
-        if raw.len() < 32 {
+        let Some(off) = self.raw_section_offsets() else {
+            return (&[], 0);
+        };
+        if off.l_seq == 0 {
             return (&[], 0);
         }
-        let l_read_name = usize::from(raw[8]);
-        let n_cigar_op = usize::from(u16::from_le_bytes([raw[12], raw[13]]));
-        let l_seq = i32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]);
-        if l_seq <= 0 {
-            return (&[], 0);
-        }
-        let l_seq = l_seq as usize;
-        let seq_start = 32 + l_read_name + n_cigar_op * 4;
-        let packed = raw
-            .get(seq_start..seq_start + l_seq.div_ceil(2))
-            .unwrap_or(&[]);
-        (packed, l_seq)
+        let packed = off.raw.get(off.seq_start..off.qual_start).unwrap_or(&[]);
+        (packed, off.l_seq)
     }
 
     /// Batch-decodes this read's full sequence as uppercase ASCII directly from the slab into `dst`.
@@ -628,19 +773,20 @@ impl ActiveCursor {
         // 2-branch fast path for interior M/=/X bases (neither head, tail, nor adjacent indel).
         if pos > self.op_ref_start && pos < self.op_ref_end && matches!(self.op_code, 0 | 7 | 8) {
             let qpos = (self.op_query_start + (pos - self.op_ref_start)) as usize;
-            let l_seq = self.l_seq as usize;
-            let qual = if qpos < l_seq {
-                raw_bytes[self.qual_start as usize + qpos]
+            let (base, qual) = if qpos < self.l_seq as usize {
+                let q = raw_bytes[self.qual_start as usize + qpos];
+                if min_base_quality > 0 && (q == 0xFF || q < min_base_quality) {
+                    return Ok(None);
+                }
+                (
+                    decode_bam_base_at(raw_bytes, self.seq_start as usize, qpos),
+                    q,
+                )
             } else {
-                0xFF
-            };
-            if min_base_quality > 0 && (qual == 0xFF || qual < min_base_quality) {
-                return Ok(None);
-            }
-            let base = if qpos < l_seq {
-                decode_bam_base_at(raw_bytes, self.seq_start as usize, qpos)
-            } else {
-                0
+                if min_base_quality > 0 {
+                    return Ok(None);
+                }
+                (0, 0xFF)
             };
             return Ok(Some(SegmentEntry {
                 raw_offset: self.raw_offset,
@@ -695,19 +841,20 @@ impl ActiveCursor {
         let qpos = (self.op_query_start + (pos - self.op_ref_start)) as usize;
         flags |= SEG_FLAG_HAS_QUERY_POS;
 
-        let l_seq = self.l_seq as usize;
-        let qual = if qpos < l_seq {
-            raw_bytes[self.qual_start as usize + qpos]
+        let (base, qual) = if qpos < self.l_seq as usize {
+            let q = raw_bytes[self.qual_start as usize + qpos];
+            if min_base_quality > 0 && (q == 0xFF || q < min_base_quality) {
+                return Ok(None);
+            }
+            (
+                decode_bam_base_at(raw_bytes, self.seq_start as usize, qpos),
+                q,
+            )
         } else {
-            0xFF
-        };
-        if min_base_quality > 0 && (qual == 0xFF || qual < min_base_quality) {
-            return Ok(None);
-        }
-        let base = if qpos < l_seq {
-            decode_bam_base_at(raw_bytes, self.seq_start as usize, qpos)
-        } else {
-            0
+            if min_base_quality > 0 {
+                return Ok(None);
+            }
+            (0, 0xFF)
         };
 
         Ok(Some(SegmentEntry {
@@ -1076,15 +1223,22 @@ impl PileupEngine {
     #[inline]
     pub(crate) fn step_pos(&mut self, pos: usize, min_base_quality: u8) -> io::Result<bool> {
         self.entries.clear();
+        if self.active.is_empty() {
+            return Ok(false);
+        }
+        self.entries.reserve(self.active.len());
+        let pos_u32 = pos as u32;
         let mut write_idx = 0usize;
         for read_idx in 0..self.active.len() {
-            if pos > self.active[read_idx].align_end as usize {
-                let framed_len = self.active[read_idx].raw_len as usize + 4;
-                self.live_bytes = self.live_bytes.saturating_sub(framed_len);
-                continue;
-            }
-            let maybe_entry =
-                self.active[read_idx].segment_at(&self.slab, pos as u32, min_base_quality)?;
+            let maybe_entry = {
+                let cur = &mut self.active[read_idx];
+                if pos_u32 > cur.align_end {
+                    let framed_len = cur.raw_len as usize + 4;
+                    self.live_bytes = self.live_bytes.saturating_sub(framed_len);
+                    continue;
+                }
+                cur.segment_at(&self.slab, pos_u32, min_base_quality)?
+            };
             if write_idx != read_idx {
                 self.active[write_idx] = self.active[read_idx];
             }
@@ -1258,7 +1412,7 @@ impl PileupEngine {
                 if *target_idx < targets.len() {
                     let next_start = targets[*target_idx].start.get();
                     *cur_pos = next_start;
-                    if engine.has_active() {
+                    if next_start >= limit_pos && engine.has_active() {
                         engine.prune_expired(next_start);
                     }
                 }

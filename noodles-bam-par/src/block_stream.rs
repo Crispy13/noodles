@@ -4,6 +4,7 @@ use std::{
     cell::RefCell,
     fs::File,
     io,
+    ops::ControlFlow,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -14,8 +15,9 @@ use libdeflater::{Crc, Decompressor};
 use noodles_bam::RecordRef;
 use noodles_bgzf::VirtualPosition;
 
+#[cfg(test)]
+use crate::RawRecord;
 use crate::{
-    RawRecord,
     filter::RecordFilter,
     progress::{CancelToken, Progress},
 };
@@ -402,6 +404,13 @@ enum LoadStatus {
     Cancelled,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ScanStop {
+    ReachedEnd,
+    Cancelled,
+    StoppedByCallback,
+}
+
 #[derive(Default)]
 struct CachedBlock {
     coffset: u64,
@@ -725,7 +734,7 @@ impl BlockStream {
     }
 
     #[inline(always)]
-    fn is_cancelled(&self) -> bool {
+    pub(crate) fn is_cancelled(&self) -> bool {
         self.cancel.as_ref().is_some_and(CancelToken::is_cancelled)
             || self
                 .call_cancel
@@ -734,7 +743,7 @@ impl BlockStream {
     }
 
     /// Streams matching BAM records in `[start, end)` passing both the raw validated slice
-    /// (for 1-copy [`RawRecord`] construction) and zero-copy [`RecordRef`].
+    /// (for 1-copy [`RawRecord`](crate::RawRecord) construction) and zero-copy [`RecordRef`].
     pub fn stream_raw_while<F>(
         &mut self,
         start: VirtualPosition,
@@ -782,49 +791,134 @@ impl BlockStream {
     where
         F: FnMut(&[u8]) -> io::Result<bool>,
     {
-        if start >= end {
-            return Ok(true);
-        }
-        if self.is_cancelled() {
-            return Ok(false);
-        }
-
-        let end_hint_c = end_hint_c.max(end.compressed()).min(self.file_len);
-        let start_c = start.compressed();
-        if !self.block_loaded || self.active_coffset() != start_c {
-            match self.load_block_at(start_c, end_hint_c, false) {
-                Ok(LoadStatus::Loaded) => {}
-                Ok(LoadStatus::Eof) => {
-                    self.flush_progress();
-                    return Ok(true);
-                }
-                Ok(LoadStatus::Cancelled) => {
-                    self.flush_progress();
-                    return Ok(false);
-                }
-                Err(e) => {
-                    self.flush_progress();
-                    return Err(e);
-                }
+        let mut started = false;
+        match self.scan_range_core(start, end, end_hint_c, &mut started, |raw| {
+            Ok(if f(raw)? {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(())
+            })
+        })? {
+            ScanStop::ReachedEnd => Ok(true),
+            ScanStop::Cancelled => Ok(false),
+            ScanStop::StoppedByCallback => {
+                self.flush_progress();
+                Ok(false)
             }
-        } else {
-            self.pending_cache_hits += 1;
-            self.cache_clock = self.cache_clock.wrapping_add(1);
-            self.cache[self.active_slot].last_used = self.cache_clock;
         }
+    }
 
-        let start_u = usize::from(start.uncompressed());
-        let first_uncomp_len = self.active_uncomp_len();
-        if start_u > first_uncomp_len {
-            self.flush_progress();
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "virtual position uncompressed offset {start_u} exceeds BGZF block length {first_uncomp_len}",
-                ),
-            ));
+    /// Streams raw validated BAM payloads in `[start, end)` across resumable pause points
+    /// (`!*started` positions to `start`; returning `ControlFlow::Break(())` leaves `self.uoffset`
+    /// positioned at the next unread record so a subsequent call with `*started == true` resumes).
+    ///
+    /// Returns `Ok(true)` if paused by `on_record`, or `Ok(false)` at `end`/EOF/cancel.
+    pub(crate) fn scan_raw_bytes_resumable<F>(
+        &mut self,
+        start: VirtualPosition,
+        end: VirtualPosition,
+        end_hint_c: u64,
+        started: &mut bool,
+        on_record: F,
+    ) -> io::Result<bool>
+    where
+        F: FnMut(&[u8]) -> io::Result<ControlFlow<()>>,
+    {
+        match self.scan_range_core(start, end, end_hint_c, started, on_record)? {
+            ScanStop::StoppedByCallback => Ok(true),
+            ScanStop::ReachedEnd | ScanStop::Cancelled => Ok(false),
         }
-        self.uoffset = start_u;
+    }
+
+    /// Pulls the next matching validated BAM record in `[start, end)` directly into `dst`,
+    /// positioning to `start` on the first call (`!*started`). Returns `Ok(false)` at `end`/EOF/cancel.
+    #[cfg(test)]
+    pub(crate) fn next_raw_record_into(
+        &mut self,
+        start: VirtualPosition,
+        end: VirtualPosition,
+        end_hint_c: u64,
+        started: &mut bool,
+        dst: &mut RawRecord,
+    ) -> io::Result<bool> {
+        let got = self.scan_raw_bytes_resumable(start, end, end_hint_c, started, |raw| {
+            dst.copy_from_validated_slice(raw);
+            Ok(ControlFlow::Break(()))
+        })?;
+        if got {
+            self.flush_progress();
+        }
+        Ok(got)
+    }
+
+    #[inline]
+    fn scan_range_core<F>(
+        &mut self,
+        start: VirtualPosition,
+        end: VirtualPosition,
+        end_hint_c: u64,
+        started: &mut bool,
+        mut on_record: F,
+    ) -> io::Result<ScanStop>
+    where
+        F: FnMut(&[u8]) -> io::Result<ControlFlow<()>>,
+    {
+        let end_hint_c = end_hint_c.max(end.compressed()).min(self.file_len);
+        if !*started {
+            *started = true;
+            if start >= end {
+                self.flush_progress();
+                return Ok(ScanStop::ReachedEnd);
+            }
+            if self.is_cancelled() {
+                self.flush_progress();
+                return Ok(ScanStop::Cancelled);
+            }
+            let start_c = start.compressed();
+            if !self.block_loaded || self.active_coffset() != start_c {
+                match self.load_block_at(start_c, end_hint_c, false) {
+                    Ok(LoadStatus::Loaded) => {}
+                    Ok(LoadStatus::Eof) => {
+                        self.flush_progress();
+                        return Ok(ScanStop::ReachedEnd);
+                    }
+                    Ok(LoadStatus::Cancelled) => {
+                        self.flush_progress();
+                        return Ok(ScanStop::Cancelled);
+                    }
+                    Err(e) => {
+                        self.flush_progress();
+                        return Err(e);
+                    }
+                }
+            } else {
+                self.pending_cache_hits += 1;
+                self.cache_clock = self.cache_clock.wrapping_add(1);
+                self.cache[self.active_slot].last_used = self.cache_clock;
+            }
+
+            let start_u = usize::from(start.uncompressed());
+            let first_uncomp_len = self.active_uncomp_len();
+            if start_u > first_uncomp_len {
+                self.flush_progress();
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "virtual position uncompressed offset {start_u} exceeds BGZF block length {first_uncomp_len}",
+                    ),
+                ));
+            }
+            self.uoffset = start_u;
+        } else {
+            if start >= end {
+                self.flush_progress();
+                return Ok(ScanStop::ReachedEnd);
+            }
+            if self.is_cancelled() {
+                self.flush_progress();
+                return Ok(ScanStop::Cancelled);
+            }
+        }
 
         let filter = self.filter;
         let check_filter = !filter.is_noop();
@@ -835,22 +929,22 @@ impl BlockStream {
             while self.uoffset == self.active_uncomp_len() {
                 if self.is_cancelled() {
                     self.flush_progress();
-                    return Ok(false);
+                    return Ok(ScanStop::Cancelled);
                 }
                 let next_c = self.active_next_coffset();
                 if (next_c > end_c || (next_c == end_c && end_u == 0)) || next_c >= self.file_len {
                     self.flush_progress();
-                    return Ok(true);
+                    return Ok(ScanStop::ReachedEnd);
                 }
                 match self.load_block_at(next_c, end_hint_c, true) {
                     Ok(LoadStatus::Loaded) => {}
                     Ok(LoadStatus::Eof) => {
                         self.flush_progress();
-                        return Ok(true);
+                        return Ok(ScanStop::ReachedEnd);
                     }
                     Ok(LoadStatus::Cancelled) => {
                         self.flush_progress();
-                        return Ok(false);
+                        return Ok(ScanStop::Cancelled);
                     }
                     Err(e) => {
                         self.flush_progress();
@@ -863,7 +957,7 @@ impl BlockStream {
             let uncomp_len = self.active_uncomp_len();
             if cur_coffset > end_c || (cur_coffset == end_c && self.uoffset >= end_u) {
                 self.flush_progress();
-                return Ok(true);
+                return Ok(ScanStop::ReachedEnd);
             }
 
             let block_end_u = if cur_coffset == end_c {
@@ -919,14 +1013,13 @@ impl BlockStream {
                     return Err(e);
                 }
                 blk_passed += 1;
-                match f(rec_slice) {
-                    Ok(true) => {}
-                    Ok(false) => {
+                match on_record(rec_slice) {
+                    Ok(ControlFlow::Continue(())) => {}
+                    Ok(ControlFlow::Break(())) => {
                         self.uoffset = u;
                         self.pending_passed += blk_passed;
                         self.pending_filtered += blk_filtered;
-                        self.flush_progress();
-                        return Ok(false);
+                        return Ok(ScanStop::StoppedByCallback);
                     }
                     Err(e) => {
                         self.uoffset = u;
@@ -950,7 +1043,7 @@ impl BlockStream {
                 Ok(true) => {}
                 Ok(false) => {
                     self.flush_progress();
-                    return Ok(false);
+                    return Ok(ScanStop::Cancelled);
                 }
                 Err(e) => {
                     self.flush_progress();
@@ -972,7 +1065,7 @@ impl BlockStream {
                 Ok(false) => {
                     self.spill_buf = spill;
                     self.flush_progress();
-                    return Ok(false);
+                    return Ok(ScanStop::Cancelled);
                 }
                 Err(e) => {
                     self.spill_buf = spill;
@@ -991,194 +1084,18 @@ impl BlockStream {
                 return Err(e);
             }
             self.pending_passed += 1;
-            let rec_res = f(&spill);
+            let rec_res = on_record(&spill);
             self.spill_buf = spill;
             match rec_res {
-                Ok(true) => {}
-                Ok(false) => {
-                    self.flush_progress();
-                    return Ok(false);
+                Ok(ControlFlow::Continue(())) => {}
+                Ok(ControlFlow::Break(())) => {
+                    return Ok(ScanStop::StoppedByCallback);
                 }
                 Err(e) => {
                     self.flush_progress();
                     return Err(e);
                 }
             }
-        }
-    }
-
-    /// Pulls the next matching validated BAM record in `[start, end)` directly into `dst`,
-    /// positioning to `start` on the first call (`!*started`). Returns `Ok(false)` at `end`/EOF/cancel.
-    pub(crate) fn next_raw_record_into(
-        &mut self,
-        start: VirtualPosition,
-        end: VirtualPosition,
-        end_hint_c: u64,
-        started: &mut bool,
-        dst: &mut RawRecord,
-    ) -> io::Result<bool> {
-        let end_hint_c = end_hint_c.max(end.compressed()).min(self.file_len);
-        if !*started {
-            *started = true;
-            if start >= end || self.is_cancelled() {
-                self.flush_progress();
-                return Ok(false);
-            }
-            let start_c = start.compressed();
-            if !self.block_loaded || self.active_coffset() != start_c {
-                match self.load_block_at(start_c, end_hint_c, false) {
-                    Ok(LoadStatus::Loaded) => {}
-                    Ok(LoadStatus::Eof | LoadStatus::Cancelled) => {
-                        self.flush_progress();
-                        return Ok(false);
-                    }
-                    Err(e) => {
-                        self.flush_progress();
-                        return Err(e);
-                    }
-                }
-            } else {
-                self.pending_cache_hits += 1;
-                self.cache_clock = self.cache_clock.wrapping_add(1);
-                self.cache[self.active_slot].last_used = self.cache_clock;
-            }
-            let start_u = usize::from(start.uncompressed());
-            let first_uncomp_len = self.active_uncomp_len();
-            if start_u > first_uncomp_len {
-                self.flush_progress();
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "virtual position uncompressed offset {start_u} exceeds BGZF block length {first_uncomp_len}",
-                    ),
-                ));
-            }
-            self.uoffset = start_u;
-        } else if start >= end || self.is_cancelled() {
-            self.flush_progress();
-            return Ok(false);
-        }
-
-        let filter = self.filter;
-        let check_filter = !filter.is_noop();
-        let end_c = end.compressed();
-        let end_u = usize::from(end.uncompressed());
-
-        loop {
-            while self.uoffset == self.active_uncomp_len() {
-                if self.is_cancelled() {
-                    self.flush_progress();
-                    return Ok(false);
-                }
-                let next_c = self.active_next_coffset();
-                if (next_c > end_c || (next_c == end_c && end_u == 0)) || next_c >= self.file_len {
-                    self.flush_progress();
-                    return Ok(false);
-                }
-                match self.load_block_at(next_c, end_hint_c, true) {
-                    Ok(LoadStatus::Loaded) => {}
-                    Ok(LoadStatus::Eof | LoadStatus::Cancelled) => {
-                        self.flush_progress();
-                        return Ok(false);
-                    }
-                    Err(e) => {
-                        self.flush_progress();
-                        return Err(e);
-                    }
-                }
-            }
-
-            let cur_coffset = self.active_coffset();
-            let uncomp_len = self.active_uncomp_len();
-            if cur_coffset > end_c || (cur_coffset == end_c && self.uoffset >= end_u) {
-                self.flush_progress();
-                return Ok(false);
-            }
-
-            let u = self.uoffset;
-            let uncomp_slice = &self.cache[self.active_slot].data[..uncomp_len];
-            if uncomp_len - u >= 4 {
-                let bs = u32::from_le_bytes([
-                    uncomp_slice[u],
-                    uncomp_slice[u + 1],
-                    uncomp_slice[u + 2],
-                    uncomp_slice[u + 3],
-                ]) as usize;
-                let rec_start = u + 4;
-                if bs <= uncomp_len - rec_start {
-                    self.uoffset = rec_start + bs;
-                    let rec_slice = &uncomp_slice[rec_start..rec_start + bs];
-                    if rec_slice.len() < MIN_BAM_RECORD_SIZE {
-                        let rec_len = rec_slice.len();
-                        self.flush_progress();
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("BAM record length {rec_len} smaller than 32-byte header"),
-                        ));
-                    }
-                    if check_filter && !filter.matches_raw_head_unchecked_len(rec_slice) {
-                        self.pending_filtered += 1;
-                        continue;
-                    }
-                    if let Err(e) = validate_bam_record_bounds_ge32(rec_slice) {
-                        self.flush_progress();
-                        return Err(e);
-                    }
-                    dst.copy_from_validated_slice(rec_slice);
-                    self.pending_passed += 1;
-                    return Ok(true);
-                }
-            }
-
-            let mut bs_buf = [0u8; 4];
-            match self.read_exact_across_blocks(&mut bs_buf, end_hint_c) {
-                Ok(true) => {}
-                Ok(false) => {
-                    self.flush_progress();
-                    return Ok(false);
-                }
-                Err(e) => {
-                    self.flush_progress();
-                    return Err(e);
-                }
-            }
-            let bs = u32::from_le_bytes(bs_buf) as usize;
-            if !(MIN_BAM_RECORD_SIZE..=MAX_SANE_BAM_RECORD_SIZE).contains(&bs) {
-                self.flush_progress();
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("invalid BAM record block_size {bs}"),
-                ));
-            }
-            let mut spill = std::mem::take(&mut self.spill_buf);
-            spill.resize(bs, 0);
-            match self.read_exact_across_blocks(&mut spill, end_hint_c) {
-                Ok(true) => {}
-                Ok(false) => {
-                    self.spill_buf = spill;
-                    self.flush_progress();
-                    return Ok(false);
-                }
-                Err(e) => {
-                    self.spill_buf = spill;
-                    self.flush_progress();
-                    return Err(e);
-                }
-            }
-            if check_filter && !filter.matches_raw_head(&spill) {
-                self.spill_buf = spill;
-                self.pending_filtered += 1;
-                continue;
-            }
-            if let Err(e) = validate_bam_record_bounds_ge32(&spill) {
-                self.spill_buf = spill;
-                self.flush_progress();
-                return Err(e);
-            }
-            dst.copy_from_validated_slice(&spill);
-            self.spill_buf = spill;
-            self.pending_passed += 1;
-            return Ok(true);
         }
     }
 

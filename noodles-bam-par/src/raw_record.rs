@@ -10,7 +10,13 @@ use noodles_sam::{
     alignment::record::{Flags, MappingQuality},
 };
 
-use crate::block_stream::validate_bam_record_bounds;
+use crate::{
+    RecordRefExt,
+    aux::{AuxValueRef, find_aux_float, find_aux_int, find_aux_raw, find_aux_str},
+    block_stream::validate_bam_record_bounds,
+    ext::{alignment_span_fast_raw, decode_bam_sequence_into, decode_bam_sequence_string_into},
+    filter::RecordFilter,
+};
 
 static FALLBACK_EMPTY_RECORD: [u8; 34] = [
     0xff, 0xff, 0xff, 0xff, // ref_id = -1
@@ -60,6 +66,42 @@ static FALLBACK_EMPTY_RECORD: [u8; 34] = [
 pub struct RawRecord(Vec<u8>);
 
 impl RawRecord {
+    #[inline(always)]
+    fn raw_aux_slice(&self) -> &[u8] {
+        if self.0.len() < 32 {
+            return &[];
+        }
+        let l_read_name = usize::from(self.0[8]);
+        let n_cigar_op = usize::from(u16::from_le_bytes([self.0[12], self.0[13]]));
+        let l_seq = i32::from_le_bytes([self.0[16], self.0[17], self.0[18], self.0[19]]);
+        if l_seq < 0 {
+            return &[];
+        }
+        let l_seq = l_seq as usize;
+        let aux_start = 32 + l_read_name + n_cigar_op * 4 + l_seq.div_ceil(2) + l_seq;
+        self.0.get(aux_start..).unwrap_or(&[])
+    }
+
+    #[inline(always)]
+    fn raw_packed_sequence(&self) -> (&[u8], usize) {
+        if self.0.len() < 32 {
+            return (&[], 0);
+        }
+        let l_read_name = usize::from(self.0[8]);
+        let n_cigar_op = usize::from(u16::from_le_bytes([self.0[12], self.0[13]]));
+        let l_seq = i32::from_le_bytes([self.0[16], self.0[17], self.0[18], self.0[19]]);
+        if l_seq <= 0 {
+            return (&[], 0);
+        }
+        let l_seq = l_seq as usize;
+        let seq_start = 32 + l_read_name + n_cigar_op * 4;
+        let packed = self
+            .0
+            .get(seq_start..seq_start + l_seq.div_ceil(2))
+            .unwrap_or(&[]);
+        (packed, l_seq)
+    }
+
     /// Validates and clones raw BAM record bytes into an owned [`RawRecord`].
     pub fn from_raw_bytes(bytes: &[u8]) -> io::Result<Self> {
         validate_bam_record_bounds(bytes)?;
@@ -184,5 +226,60 @@ impl sam::alignment::Record for RawRecord {
 
     fn data(&self) -> Box<dyn sam::alignment::record::Data<'_> + '_> {
         Box::new(self.as_record_ref().data())
+    }
+}
+
+impl RecordRefExt for RawRecord {
+    #[inline]
+    fn alignment_span_fast(&self) -> io::Result<Option<usize>> {
+        if self.0.len() < 32 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "BAM record shorter than 32 bytes",
+            ));
+        }
+        alignment_span_fast_raw(&self.0)
+    }
+
+    #[inline]
+    fn alignment_end_fast(&self) -> Option<io::Result<Position>> {
+        self.as_record_ref().alignment_end_fast()
+    }
+
+    #[inline(always)]
+    fn matches_filter(&self, filter: RecordFilter) -> bool {
+        filter.matches_raw_head(&self.0)
+    }
+
+    #[inline]
+    fn aux_raw(&self, tag: [u8; 2]) -> io::Result<Option<AuxValueRef<'_>>> {
+        find_aux_raw(self.raw_aux_slice(), tag)
+    }
+
+    #[inline]
+    fn aux_int(&self, tag: [u8; 2]) -> io::Result<Option<i64>> {
+        find_aux_int(self.raw_aux_slice(), tag)
+    }
+
+    #[inline]
+    fn aux_str(&self, tag: [u8; 2]) -> io::Result<Option<&[u8]>> {
+        find_aux_str(self.raw_aux_slice(), tag)
+    }
+
+    #[inline]
+    fn aux_float(&self, tag: [u8; 2]) -> io::Result<Option<f32>> {
+        find_aux_float(self.raw_aux_slice(), tag)
+    }
+
+    #[inline]
+    fn decode_sequence_into(&self, dst: &mut Vec<u8>) {
+        let (packed, l_seq) = self.raw_packed_sequence();
+        decode_bam_sequence_into(packed, l_seq, dst);
+    }
+
+    #[inline]
+    fn decode_sequence_string_into(&self, dst: &mut String) {
+        let (packed, l_seq) = self.raw_packed_sequence();
+        decode_bam_sequence_string_into(packed, l_seq, dst);
     }
 }

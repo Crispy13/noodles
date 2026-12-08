@@ -1430,6 +1430,54 @@ impl ParallelReader {
         Ok(results.into_iter().map(|(_, v)| v).collect())
     }
 
+    /// Like [`Self::par_fetch_regions`], keeping **one** reusable accumulator `T` per Rayon
+    /// worker thread across all [`RegionTask`]s claimed by that thread (returned in worker order).
+    ///
+    /// Initializing once per thread (`<= n_threads` accumulators total instead of one per region
+    /// task) avoids per-task heap allocations and cross-thread drops when collecting alignments or
+    /// variant counts across thousands of targets.
+    pub fn par_fetch_regions_fold<T, Init, F>(
+        &self,
+        regions: &[Region],
+        init: Init,
+        f: F,
+    ) -> io::Result<Vec<T>>
+    where
+        T: Send,
+        Init: Fn() -> T + Sync,
+        F: Fn(&mut T, &RegionTask, &mut RegionRecordStream<'_>) -> io::Result<()> + Sync,
+    {
+        let index = self.require_index()?;
+        if self.cancel_token.is_cancelled() || regions.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.source.advise_random();
+        let (tasks, single_prefix) = self.install(|| {
+            plan_regions_with_filter(
+                &self.header,
+                index,
+                regions,
+                self.plan_config,
+                self.excludes_unmapped(),
+                self.adaptive_min_tasks(),
+            )
+        })?;
+        let call_cancel = CancelToken::new();
+        self.run_pooled_workers(
+            tasks.len(),
+            single_prefix,
+            &init,
+            false,
+            &call_cancel,
+            |acc, _, stream, i| {
+                let task = &tasks[i];
+                let mut rs = RegionRecordStream { stream, task };
+                f(acc, task, &mut rs)
+            },
+            std::convert::identity,
+        )
+    }
+
     /// Dispatches byte-balanced `(emit_interval, fetch_interval)` windows across `regions`
     /// (or the entire genome when `None`) with zero-allocation [`crate::RecordRefExt::alignment_end_fast`].
     ///
