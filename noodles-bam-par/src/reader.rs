@@ -45,6 +45,7 @@ pub struct ParallelReaderBuilder {
     allow_unindexed: bool,
     ignore_index: bool,
     threads: Option<usize>,
+    thread_pool: Option<Arc<rayon::ThreadPool>>,
     verify_crc: bool,
     io_mode: IoMode,
     filter: RecordFilter,
@@ -63,6 +64,7 @@ impl ParallelReaderBuilder {
             allow_unindexed: false,
             ignore_index: false,
             threads: None,
+            thread_pool: None,
             verify_crc: true,
             io_mode: IoMode::Pread,
             filter: RecordFilter::all(),
@@ -106,9 +108,22 @@ impl ParallelReaderBuilder {
         self
     }
 
-    /// Sets the number of Rayon worker threads (uses the global pool if unset).
+    /// Sets the number of Rayon worker threads by creating a dedicated thread pool for this reader
+    /// (uses the global or enclosing caller pool if unset).
+    ///
+    /// Note: when processing many BAMs concurrently inside one caller pool, omit `.threads(...)` or
+    /// share one pool via [`Self::thread_pool`] instead of creating one pool per BAM.
     pub fn threads(mut self, threads: usize) -> Self {
         self.threads = Some(threads.max(1));
+        self.thread_pool = None;
+        self
+    }
+
+    /// Attaches a caller-managed shared [`rayon::ThreadPool`] to this reader so planning and
+    /// execution share workers across multiple BAMs without spawning per-reader OS thread pools.
+    pub fn thread_pool(mut self, pool: Arc<rayon::ThreadPool>) -> Self {
+        self.thread_pool = Some(pool);
+        self.threads = None;
         self
     }
 
@@ -194,14 +209,17 @@ impl ParallelReaderBuilder {
 
         let source = BlockSource::open(file, file_len, self.io_mode)?;
 
-        let pool = match self.threads {
-            Some(n) => Some(
-                rayon::ThreadPoolBuilder::new()
-                    .num_threads(n)
-                    .build()
-                    .map_err(|e| io::Error::other(format!("rayon thread pool error: {e}")))?,
-            ),
-            None => None,
+        let pool = match self.thread_pool {
+            Some(pool) => Some(pool),
+            None => match self.threads {
+                Some(n) => Some(Arc::new(
+                    rayon::ThreadPoolBuilder::new()
+                        .num_threads(n)
+                        .build()
+                        .map_err(|e| io::Error::other(format!("rayon thread pool error: {e}")))?,
+                )),
+                None => None,
+            },
         };
 
         Ok(ParallelReader {
@@ -319,7 +337,7 @@ pub struct ParallelReader {
     pileup_config: PileupConfig,
     cancel_token: CancelToken,
     progress: Option<Arc<Progress>>,
-    pool: Option<rayon::ThreadPool>,
+    pool: Option<Arc<rayon::ThreadPool>>,
     stream_pool: Mutex<Vec<BlockStream>>,
     pileup_pool: Mutex<Vec<PileupEngine>>,
 }
@@ -437,7 +455,7 @@ impl ParallelReader {
 
     #[inline]
     pub(crate) fn pool_ref(&self) -> Option<&rayon::ThreadPool> {
-        self.pool.as_ref()
+        self.pool.as_deref()
     }
 
     #[inline]
@@ -537,20 +555,84 @@ impl ParallelReader {
         }
     }
 
+    fn pool_num_threads(&self) -> usize {
+        self.pool
+            .as_deref()
+            .map_or_else(
+                rayon::current_num_threads,
+                rayon::ThreadPool::current_num_threads,
+            )
+            .max(1)
+    }
+
+    fn adaptive_min_tasks(&self) -> Option<usize> {
+        let t = self.pool_num_threads();
+        (t > 1).then_some(t.saturating_mul(4))
+    }
+
+    /// Inspects how [`Self::par_fetch_regions`] plans `regions` with this reader's active
+    /// [`PlanConfig`], [`RecordFilter`], and Rayon thread count (pass result to [`crate::PlanStats::from_region_tasks`]).
+    pub fn plan_regions(&self, regions: &[Region]) -> io::Result<Vec<RegionTask>> {
+        let index = self.require_index()?;
+        let (tasks, _) = self.install(|| {
+            plan_regions_with_filter(
+                &self.header,
+                index,
+                regions,
+                self.plan_config,
+                self.excludes_unmapped(),
+                self.adaptive_min_tasks(),
+            )
+        })?;
+        Ok(tasks)
+    }
+
+    /// Inspects how [`Self::par_pileup_sites`] plans `sites` with this reader's active
+    /// [`PlanConfig`], [`RecordFilter`], and Rayon thread count (pass result to [`crate::PlanStats::from_region_tasks`]).
+    pub fn plan_sites(&self, sites: &[Region]) -> io::Result<Vec<RegionTask>> {
+        let index = self.require_index()?;
+        let (tasks, _) = self.install(|| {
+            plan_regions_for_sites_with_filter(
+                &self.header,
+                index,
+                sites,
+                self.plan_config,
+                self.excludes_unmapped(),
+                self.adaptive_min_tasks(),
+            )
+        })?;
+        Ok(tasks)
+    }
+
+    /// Inspects how [`Self::par_windows`] / [`Self::par_pileup_windows`] plans `regions` with this
+    /// reader's active [`PlanConfig`] and [`RecordFilter`] (pass result to [`crate::PlanStats::from_window_tasks`]).
+    pub fn plan_windows(&self, regions: Option<&[Region]>) -> io::Result<Vec<WindowTask>> {
+        let index = self.require_index()?;
+        let (windows, _) = self.install(|| {
+            plan_windows_all(
+                &self.header,
+                index,
+                regions,
+                self.plan_config,
+                !self.pileup_config.skip_empty,
+                self.excludes_unmapped(),
+            )
+        })?;
+        Ok(windows)
+    }
+
     fn worker_count(&self, len: usize) -> usize {
         if len == 0 {
             return 0;
         }
-        let max_t = self.pool.as_ref().map_or_else(
-            rayon::current_num_threads,
-            rayon::ThreadPool::current_num_threads,
-        );
-        max_t.min(len).max(1)
+        self.pool_num_threads().min(len).max(1)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_pooled_tasks<T, Init, Work, RunTask>(
         &self,
         len: usize,
+        single_prefix: usize,
         init: &Init,
         with_engine: bool,
         call_cancel: &CancelToken,
@@ -571,7 +653,7 @@ impl ParallelReader {
             return Ok(Vec::new());
         }
         let n_workers = self.worker_count(len);
-        let stride = if len > n_workers.saturating_mul(8) {
+        let tail_stride = if len > n_workers.saturating_mul(32) && len > 512 {
             4
         } else {
             1
@@ -590,11 +672,18 @@ impl ParallelReader {
                         if self.cancel_token.is_cancelled() || call_cancel.is_cancelled() {
                             break;
                         }
-                        let start = next_idx.fetch_add(stride, Ordering::Relaxed);
+                        let step = if tail_stride > 1
+                            && next_idx.load(Ordering::Relaxed) >= single_prefix
+                        {
+                            tail_stride
+                        } else {
+                            1
+                        };
+                        let start = next_idx.fetch_add(step, Ordering::Relaxed);
                         if start >= len {
                             break;
                         }
-                        let end = start.saturating_add(stride).min(len);
+                        let end = start.saturating_add(step).min(len);
                         for idx in start..end {
                             if call_cancel.is_cancelled() {
                                 break;
@@ -675,6 +764,7 @@ impl ParallelReader {
         let chunks = self.plan_whole_file_chunks(&self.cancel_token)?;
         let call_cancel = CancelToken::new();
         let mut results = self.run_pooled_tasks(
+            chunks.len(),
             chunks.len(),
             &init,
             false,
@@ -890,7 +980,7 @@ impl ParallelReader {
         let mut out = vec![0u32; total_len];
 
         self.source.advise_sequential();
-        let mut windows = self.install(|| {
+        let (mut windows, _) = self.install(|| {
             plan_windows_all(
                 &self.header,
                 index,
@@ -1088,7 +1178,7 @@ impl ParallelReader {
             return Ok(Vec::new());
         }
         self.source.advise_sequential();
-        let windows = self.install(|| {
+        let (windows, single_prefix) = self.install(|| {
             plan_windows_all(
                 &self.header,
                 index,
@@ -1101,6 +1191,7 @@ impl ParallelReader {
         let call_cancel = CancelToken::new();
         let mut results = self.run_pooled_tasks(
             windows.len(),
+            single_prefix,
             &init,
             true,
             &call_cancel,
@@ -1123,6 +1214,11 @@ impl ParallelReader {
     /// Overlapping or duplicate input intervals in `sites` are merged into strictly disjoint spans
     /// so every covered coordinate is visited at most once, and results are returned in
     /// deterministic genomic order.
+    ///
+    /// Note that records rejected by the reader's pushed-down [`RecordFilter`] never enter
+    /// `PileupEngine`, so with `config.skip_empty = true` (default) a site covered only by
+    /// filtered-out reads emits no [`PileupColumn`]. Keep only `Flags::UNMAPPED` on [`RecordFilter`]
+    /// if empty columns must be preserved for sites covered solely by filtered reads.
     ///
     /// # Performance
     ///
@@ -1147,18 +1243,20 @@ impl ParallelReader {
             return Ok(Vec::new());
         }
         self.source.advise_random();
-        let tasks = self.install(|| {
+        let (tasks, single_prefix) = self.install(|| {
             plan_regions_for_sites_with_filter(
                 &self.header,
                 index,
                 sites,
                 self.plan_config,
                 self.excludes_unmapped(),
+                self.adaptive_min_tasks(),
             )
         })?;
         let call_cancel = CancelToken::new();
         let mut results = self.run_pooled_tasks(
             tasks.len(),
+            single_prefix,
             &init,
             true,
             &call_cancel,
@@ -1196,7 +1294,7 @@ impl ParallelReader {
         let call_cancel = CancelToken::new();
 
         run_ordered_bounded(
-            self.pool.as_ref(),
+            self.pool.as_deref(),
             &chunks,
             max_in_flight,
             &call_cancel,
@@ -1251,18 +1349,20 @@ impl ParallelReader {
     {
         let index = self.require_index()?;
         self.source.advise_random();
-        let tasks = self.install(|| {
+        let (tasks, single_prefix) = self.install(|| {
             plan_regions_with_filter(
                 &self.header,
                 index,
                 regions,
                 self.plan_config,
                 self.excludes_unmapped(),
+                self.adaptive_min_tasks(),
             )
         })?;
         let call_cancel = CancelToken::new();
         let mut results = self.run_pooled_tasks(
             tasks.len(),
+            single_prefix,
             &init,
             false,
             &call_cancel,
@@ -1310,7 +1410,7 @@ impl ParallelReader {
             return Ok(Vec::new());
         }
         self.source.advise_sequential();
-        let windows = self.install(|| {
+        let (windows, single_prefix) = self.install(|| {
             plan_windows_all(
                 &self.header,
                 index,
@@ -1323,6 +1423,7 @@ impl ParallelReader {
         let call_cancel = CancelToken::new();
         let mut results = self.run_pooled_tasks(
             windows.len(),
+            single_prefix,
             &init,
             false,
             &call_cancel,
@@ -1362,7 +1463,7 @@ impl ParallelReader {
             return Ok(());
         }
         self.source.advise_sequential();
-        let mut windows = self.install(|| {
+        let (mut windows, _) = self.install(|| {
             plan_windows_all(
                 &self.header,
                 index,
@@ -1376,7 +1477,7 @@ impl ParallelReader {
         let call_cancel = CancelToken::new();
 
         run_ordered_bounded(
-            self.pool.as_ref(),
+            self.pool.as_deref(),
             &windows,
             max_in_flight,
             &call_cancel,
@@ -1444,6 +1545,7 @@ impl ParallelReader {
 
         let call_cancel = CancelToken::new();
         let mut results = self.run_pooled_tasks(
+            chunks.len(),
             chunks.len(),
             &init,
             false,

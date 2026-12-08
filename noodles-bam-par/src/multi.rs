@@ -472,11 +472,6 @@ impl MultiBamReader {
 
         let batch_cancel = CancelToken::new();
         let n_workers = self.worker_count(windows.len());
-        let stride = if windows.len() > n_workers.saturating_mul(8) {
-            4
-        } else {
-            1
-        };
         let next_idx = AtomicUsize::new(0);
 
         let run = || {
@@ -504,25 +499,20 @@ impl MultiBamReader {
                         {
                             break;
                         }
-                        let start = next_idx.fetch_add(stride, Ordering::Relaxed);
-                        if start >= windows.len() {
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if idx >= windows.len() {
                             break;
                         }
-                        let end = start.saturating_add(stride).min(windows.len());
-                        for task in &windows[start..end] {
-                            if batch_cancel.is_cancelled() {
-                                break;
-                            }
-                            let mut mws = MultiWindowStreams {
-                                streams: stream_guard.streams,
-                                task,
-                            };
-                            match f(&mut state, task, &mut mws) {
-                                Ok(val) => local.push((task.window_index, val)),
-                                Err(e) => {
-                                    batch_cancel.cancel();
-                                    return Err(e);
-                                }
+                        let task = &windows[idx];
+                        let mut mws = MultiWindowStreams {
+                            streams: stream_guard.streams,
+                            task,
+                        };
+                        match f(&mut state, task, &mut mws) {
+                            Ok(val) => local.push((task.window_index, val)),
+                            Err(e) => {
+                                batch_cancel.cancel();
+                                return Err(e);
                             }
                         }
                     }
@@ -649,11 +639,6 @@ impl MultiBamReader {
         let num_bams = self.readers.len();
         let batch_cancel = CancelToken::new();
         let n_workers = self.worker_count(windows.len());
-        let stride = if windows.len() > n_workers.saturating_mul(8) {
-            4
-        } else {
-            1
-        };
         let next_idx = AtomicUsize::new(0);
 
         let run = || {
@@ -694,30 +679,25 @@ impl MultiBamReader {
                         {
                             break;
                         }
-                        let w_start = next_idx.fetch_add(stride, Ordering::Relaxed);
-                        if w_start >= windows.len() {
+                        let w_idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if w_idx >= windows.len() {
                             break;
                         }
-                        let w_end = w_start.saturating_add(stride).min(windows.len());
-                        for task in &windows[w_start..w_end] {
-                            if batch_cancel.is_cancelled() {
-                                break;
-                            }
-                            let res = run_multi_pileup_window(
-                                task,
-                                stream_guard.streams,
-                                engine_guard.engines,
-                                &mut cursors,
-                                config,
-                                &init,
-                                &f,
-                            );
-                            match res {
-                                Ok(val) => local.push((task.window_index, val)),
-                                Err(e) => {
-                                    batch_cancel.cancel();
-                                    return Err(e);
-                                }
+                        let task = &windows[w_idx];
+                        let res = run_multi_pileup_window(
+                            task,
+                            stream_guard.streams,
+                            engine_guard.engines,
+                            &mut cursors,
+                            config,
+                            &init,
+                            &f,
+                        );
+                        match res {
+                            Ok(val) => local.push((task.window_index, val)),
+                            Err(e) => {
+                                batch_cancel.cancel();
+                                return Err(e);
                             }
                         }
                     }

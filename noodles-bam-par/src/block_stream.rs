@@ -959,6 +959,9 @@ impl BlockStream {
             && self.cache[self.active_slot].valid
             && self.cache[self.active_slot].coffset == coffset
         {
+            if let Some(p) = &self.progress {
+                p.add_cache_hit();
+            }
             self.cache_clock = self.cache_clock.wrapping_add(1);
             self.cache[self.active_slot].last_used = self.cache_clock;
             self.uoffset = 0;
@@ -967,6 +970,9 @@ impl BlockStream {
 
         for idx in 0..BLOCK_CACHE_SLOTS {
             if self.cache[idx].valid && self.cache[idx].coffset == coffset {
+                if let Some(p) = &self.progress {
+                    p.add_cache_hit();
+                }
                 self.cache_clock = self.cache_clock.wrapping_add(1);
                 self.cache[idx].last_used = self.cache_clock;
                 self.active_slot = idx;
@@ -1020,7 +1026,7 @@ impl BlockStream {
         };
 
         if let Some(p) = &self.progress {
-            p.add_block(block_total as u64, 0, 0);
+            p.add_block(block_total as u64, isize as u64, 0, 0);
         }
 
         self.cache_clock = self.cache_clock.wrapping_add(1);

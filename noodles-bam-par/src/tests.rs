@@ -3,7 +3,10 @@ use std::{
     io::{self, Cursor},
     num::NonZero,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use noodles_bam::{
@@ -40,7 +43,8 @@ use noodles_sam::{
 
 use crate::{
     AuxValueRef, BlockStream, CancelToken, Indel, IoMode, MultiBamReader, ParallelReader,
-    PileupConfig, PlanConfig, Progress, RawRecord, RecordFilter, RecordRefExt,
+    PileupConfig, PlanConfig, PlanStats, Progress, RawRecord, RecordFilter, RecordRefExt,
+    plan_regions_for_sites,
 };
 
 static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -4439,22 +4443,32 @@ fn test_block_stream_4slot_lru_cache_and_next_raw_record_into() -> io::Result<()
         };
 
     // Prime 4 cache slots `[b0, b1, b2, b3]` -> 4 block reads.
-    let before = progress.snapshot().blocks_inflated;
+    let before = progress.snapshot();
     let ref0 = read_block_records(&mut stream, vpos_per_block[0].1)?;
     let ref1 = read_block_records(&mut stream, vpos_per_block[1].1)?;
     let _ref2 = read_block_records(&mut stream, vpos_per_block[2].1)?;
     let _ref3 = read_block_records(&mut stream, vpos_per_block[3].1)?;
-    let after_four = progress.snapshot().blocks_inflated;
-    assert_eq!(after_four - before, 4);
+    let after_four = progress.snapshot();
+    assert_eq!(after_four.blocks_inflated - before.blocks_inflated, 4);
+    assert!(after_four.uncomp_bytes_inflated > before.uncomp_bytes_inflated);
 
-    // Revisit `b0` and `b1` — both reside in the 4-slot LRU cache -> 0 new block reads!
+    // Revisit `b0` and `b1` — both reside in the 4-slot LRU cache -> 0 new block reads, +2 cache hits!
     assert_eq!(read_block_records(&mut stream, vpos_per_block[0].1)?, ref0);
     assert_eq!(read_block_records(&mut stream, vpos_per_block[1].1)?, ref1);
-    assert_eq!(progress.snapshot().blocks_inflated, after_four);
+    let after_revisit = progress.snapshot();
+    assert_eq!(after_revisit.blocks_inflated, after_four.blocks_inflated);
+    assert_eq!(
+        after_revisit.uncomp_bytes_inflated,
+        after_four.uncomp_bytes_inflated
+    );
+    assert_eq!(after_revisit.cache_hits - after_four.cache_hits, 2);
 
     // Reading `b4` evicts `b2` (oldest), incrementing `blocks_inflated` by 1.
     let _ref4 = read_block_records(&mut stream, vpos_per_block[4].1)?;
-    assert_eq!(progress.snapshot().blocks_inflated, after_four + 1);
+    assert_eq!(
+        progress.snapshot().blocks_inflated,
+        after_four.blocks_inflated + 1
+    );
 
     // Compare `next_raw_record_into` across the full file against `stream_raw_while_with_hint`.
     let mut expected_raws = Vec::new();
@@ -4728,6 +4742,301 @@ fn test_custom_thread_pool_and_unmapped_pooling() -> io::Result<()> {
         .into_iter()
         .sum();
     assert_eq!(unmapped_all, expected_unmapped);
+
+    Ok(())
+}
+
+#[test]
+fn test_shared_thread_pool_multi_bam_concurrent_and_nested_stealing() -> io::Result<()> {
+    use rayon::prelude::*;
+
+    let header = make_coord_sorted_header();
+    let bases = *b"ACGT";
+
+    let mut fixtures = Vec::new();
+    let mut all_recs = Vec::new();
+    for sample_idx in 0..4usize {
+        let mut recs = Vec::new();
+        for i in 0..80usize {
+            let pos = 1_000 + (i * 5) + sample_idx;
+            let seq: Vec<u8> = (0..40).map(|j| bases[(j + sample_idx + i) & 3]).collect();
+            let qual = vec![30u8; 40];
+            recs.push(
+                RecordBuf::builder()
+                    .set_name(format!("sp_{sample_idx}_{i:03}"))
+                    .set_flags(Flags::PROPERLY_SEGMENTED | Flags::SEGMENTED)
+                    .set_reference_sequence_id(0)
+                    .set_alignment_start(Position::try_from(pos).unwrap())
+                    .set_mapping_quality(MappingQuality::new(60).unwrap())
+                    .set_cigar([Op::new(Kind::Match, 40)].into_iter().collect())
+                    .set_sequence(Sequence::from(seq))
+                    .set_quality_scores(QualityScores::from(qual))
+                    .build(),
+            );
+        }
+        all_recs.push(recs);
+        fixtures.push(TempBamFixture::create(
+            &header,
+            &all_recs[sample_idx],
+            true,
+        )?);
+    }
+
+    let sites: Vec<Region> = (0..40)
+        .map(|i| {
+            let p = 1_010 + i * 7;
+            format!("chr1:{p}-{p}").parse().unwrap()
+        })
+        .collect();
+    let site_coords: Vec<usize> = (0..40).map(|i| 1_010 + i * 7).collect();
+    let filter = RecordFilter::all()
+        .exclude_flags(Flags::UNMAPPED | Flags::SECONDARY | Flags::SUPPLEMENTARY)
+        .proper_pair();
+    let pcfg = PileupConfig::default().with_max_depth(8_000);
+
+    let shared_pool = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap(),
+    );
+
+    // Both explicit `.thread_pool(Arc::clone(&shared_pool))` and omitted-`.threads()` inherit the shared 2T pool.
+    let explicit_readers: Vec<ParallelReader> = fixtures
+        .iter()
+        .map(|f| {
+            ParallelReader::builder(&f.bam_path)
+                .filter(filter)
+                .thread_pool(Arc::clone(&shared_pool))
+                .build()
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+
+    let inherited_readers: Vec<ParallelReader> = fixtures
+        .iter()
+        .map(|f| ParallelReader::builder(&f.bam_path).filter(filter).build())
+        .collect::<io::Result<Vec<_>>>()?;
+
+    type CohortSites = Vec<Vec<(usize, Vec<OracleSegment>)>>;
+    let observed_threads = AtomicUsize::new(0);
+    let collect_cohort = |readers: &[ParallelReader]| -> io::Result<CohortSites> {
+        shared_pool.install(|| {
+            readers
+                .par_iter()
+                .map(|r| {
+                    observed_threads.fetch_max(rayon::current_num_threads(), Ordering::Relaxed);
+                    let parts = r.par_pileup_sites(&sites, pcfg, Vec::new, |local, col| {
+                        observed_threads.fetch_max(rayon::current_num_threads(), Ordering::Relaxed);
+                        local.push((col.pos(), collect_col_segments(&col)));
+                        Ok(())
+                    })?;
+                    Ok(parts.into_iter().flatten().collect())
+                })
+                .collect()
+        })
+    };
+
+    let explicit_out = collect_cohort(&explicit_readers)?;
+    let inherited_out = collect_cohort(&inherited_readers)?;
+    assert_eq!(observed_threads.load(Ordering::Relaxed), 2);
+    assert_eq!(explicit_out, inherited_out);
+
+    for (sample_idx, got) in explicit_out.iter().enumerate() {
+        let oracle = oracle_pileup_window(&all_recs[sample_idx], 1_000, 1_500, pcfg);
+        let expected: Vec<(usize, Vec<OracleSegment>)> = site_coords
+            .iter()
+            .filter_map(|p| oracle.get(p).cloned().map(|s| (*p, s)))
+            .collect();
+        assert_eq!(got, &expected, "cohort sample {sample_idx} parity");
+    }
+
+    Ok(())
+}
+
+#[test]
+fn test_plan_stats_site_density_scheduling_and_max_targets_cap() -> io::Result<()> {
+    let mut rng = TestRng::new(0x5566_7788_99AA_BBCC);
+    let header = make_coord_sorted_header();
+    let bases = *b"ACGT";
+
+    // Build two genomic loci across multiple BGZF blocks:
+    // - Dense locus around chr1:1,000..4,000 (small bytes, many target sites)
+    // - Heavy locus around chr1:40,000..75,000 (more compressed bytes, few targets)
+    let mut records = Vec::new();
+    for i in 0..900usize {
+        let pos = if i < 150 {
+            1_000 + (i * 15)
+        } else {
+            40_000 + ((i - 150) * 45)
+        };
+        let seq: Vec<u8> = (0..180).map(|_| bases[rng.gen_range(4)]).collect();
+        let qual: Vec<u8> = (0..180).map(|_| (rng.gen_range(35) + 5) as u8).collect();
+        records.push(
+            RecordBuf::builder()
+                .set_name(format!("ps_{i:04}"))
+                .set_flags(Flags::empty())
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::try_from(pos).unwrap())
+                .set_mapping_quality(MappingQuality::new(60).unwrap())
+                .set_cigar([Op::new(Kind::Match, 180)].into_iter().collect())
+                .set_sequence(Sequence::from(seq))
+                .set_quality_scores(QualityScores::from(qual))
+                .build(),
+        );
+    }
+
+    let fix = TempBamFixture::create(&header, &records, true)?;
+
+    // Empty PlanStats checks.
+    assert_eq!(PlanStats::from_region_tasks(&[]), PlanStats::default());
+    assert_eq!(PlanStats::from_window_tasks(&[]), PlanStats::default());
+
+    let mut dense_sites: Vec<Region> = (0..300usize)
+        .map(|i| {
+            let p = 1_005 + i * 8;
+            format!("chr1:{p}-{p}").parse().unwrap()
+        })
+        .collect();
+    dense_sites.push("chr1:40050-40050".parse().unwrap());
+    dense_sites.push("chr1:70050-70050".parse().unwrap());
+
+    let cfg_capped = PlanConfig::default().with_max_targets_per_task(40);
+    let par_4t = ParallelReader::builder(&fix.bam_path)
+        .threads(4)
+        .plan_config(cfg_capped)
+        .build()?;
+
+    let direct_tasks = plan_regions_for_sites(
+        par_4t.header(),
+        par_4t.index().unwrap(),
+        &dense_sites,
+        cfg_capped,
+    )?;
+    let direct_stats = PlanStats::from_region_tasks(&direct_tasks);
+    assert_eq!(direct_stats.task_count, direct_tasks.len());
+    assert_eq!(direct_stats.target_count, dense_sites.len());
+    assert!(direct_stats.max_targets_per_task <= 40);
+    assert!(direct_stats.min_task_comp_bytes <= direct_stats.median_task_comp_bytes);
+    assert!(direct_stats.median_task_comp_bytes <= direct_stats.max_task_comp_bytes);
+
+    let reader_sites = par_4t.plan_sites(&dense_sites)?;
+    let reader_regions = par_4t.plan_regions(&dense_sites)?;
+    let reader_windows = par_4t.plan_windows(Some(&dense_sites))?;
+    assert!(!reader_sites.is_empty());
+    assert!(!reader_regions.is_empty());
+    assert!(!reader_windows.is_empty());
+    let win_stats = PlanStats::from_window_tasks(&reader_windows);
+    assert_eq!(win_stats.task_count, reader_windows.len());
+    assert_eq!(win_stats.max_targets_per_task, 1);
+
+    // Site-density scheduling weight gives dense clusters higher priority than single-target
+    // tasks of identical byte cost.
+    let dense_task = reader_sites.iter().max_by_key(|t| t.targets.len()).unwrap();
+    let single_task = reader_sites.iter().min_by_key(|t| t.targets.len()).unwrap();
+    assert!(
+        crate::planner::region_task_sched_weight(dense_task) - dense_task.estimated_comp_bytes
+            > crate::planner::region_task_sched_weight(single_task)
+                - single_task.estimated_comp_bytes
+    );
+
+    Ok(())
+}
+
+#[test]
+fn test_lpt_single_stride_heavy_tasks_and_progress_telemetry() -> io::Result<()> {
+    let mut rng = TestRng::new(0x0102_0304_0506_0708);
+    let header = make_coord_sorted_header();
+    let bases = *b"ACGT";
+
+    // Generate enough records across chr1:1,000..150,000 with mixed flags (some duplicate/filtered)
+    // and > 600 discrete single-target tasks so `len > 512 && len > n_workers * 32` is exercised.
+    let mut records = Vec::new();
+    for i in 0..1_200usize {
+        let pos = 1_000 + i * 120;
+        let seq: Vec<u8> = (0..120).map(|_| bases[rng.gen_range(4)]).collect();
+        let qual = vec![30u8; 120];
+        let flags = if i % 4 == 0 {
+            Flags::DUPLICATE
+        } else {
+            Flags::empty()
+        };
+        records.push(
+            RecordBuf::builder()
+                .set_name(format!("lpt_{i:04}"))
+                .set_flags(flags)
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::try_from(pos).unwrap())
+                .set_mapping_quality(MappingQuality::new(60).unwrap())
+                .set_cigar([Op::new(Kind::Match, 120)].into_iter().collect())
+                .set_sequence(Sequence::from(seq))
+                .set_quality_scores(QualityScores::from(qual))
+                .build(),
+        );
+    }
+
+    let fix = TempBamFixture::create(&header, &records, true)?;
+    let progress = Progress::new();
+    let cfg = PlanConfig::default()
+        .with_target_chunk_bytes(1)
+        .with_merge_gap_bytes(0)
+        .with_max_targets_per_task(1);
+    let filter = RecordFilter::mapped_primary();
+
+    let par = ParallelReader::builder(&fix.bam_path)
+        .threads(4)
+        .filter(filter)
+        .plan_config(cfg)
+        .progress(progress.clone())
+        .build()?;
+
+    let sites: Vec<Region> = (0..600usize)
+        .map(|i| {
+            let p = 1_050 + i * 240;
+            format!("chr1:{p}-{p}").parse().unwrap()
+        })
+        .collect();
+    let tasks = par.plan_sites(&sites)?;
+    assert!(
+        tasks.len() > 512,
+        "expected >512 tasks to cover long tail stride path, got {}",
+        tasks.len()
+    );
+
+    let pcfg = PileupConfig::default().with_max_depth(8_000);
+    let site_cols: Vec<(usize, usize)> = par
+        .par_pileup_sites(&sites, pcfg, Vec::new, |local, col| {
+            local.push((col.pos(), col.aligned_depth()));
+            Ok(())
+        })?
+        .into_iter()
+        .flatten()
+        .collect();
+
+    let snap = progress.snapshot();
+    assert!(snap.comp_bytes_done > 0);
+    assert!(snap.uncomp_bytes_inflated > 0);
+    assert!(snap.blocks_inflated > 0);
+    assert!(snap.cache_hits > 0);
+    assert!(snap.records_passed > 0);
+    assert!(snap.records_filtered > 0);
+
+    // Check exact pileup parity against unfiltered-vs-filtered oracle.
+    let kept_recs: Vec<RecordBuf> = records
+        .iter()
+        .filter(|r| !r.flags().is_duplicate())
+        .cloned()
+        .collect();
+    let oracle = oracle_pileup_window(&kept_recs, 1_000, 150_000, pcfg);
+    let expected: Vec<(usize, usize)> = (0..600usize)
+        .filter_map(|i| {
+            let p = 1_050 + i * 240;
+            oracle.get(&p).map(|segs| {
+                let aligned = segs.iter().filter(|s| !s.is_del && !s.is_refskip).count();
+                (p, aligned)
+            })
+        })
+        .collect();
+    assert_eq!(site_cols, expected);
 
     Ok(())
 }

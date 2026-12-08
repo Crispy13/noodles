@@ -16,22 +16,19 @@
 //! | One large region (`pysam`-style column pileup) | [`ParallelReader::pileup`] / [`ParallelReader::par_pileup`] | Byte-balanced windows, 64B `ActiveCursor` slab & 16B `SegmentEntry` |
 //! | One large region (coverage depth only) | [`ParallelReader::par_depth`] | Single dense `Vec<u32>`, no active-read buffering |
 //! | Many BED intervals or batched VCF sites (counting bases/REF/ALT, skipping gaps) | [`ParallelReader::par_fetch_regions`] | Byte-coalesced BGZF sweep, zero-copy `RecordRef`, skips gap bases |
-//! | Clustered VCF sites needing [`PileupColumn`] without manual batching | [`ParallelReader::par_pileup_sites`] | Same-16kb-bin dedup, skips non-hitting copies, jumps gap bases |
+//! | Clustered VCF sites needing [`PileupColumn`] or full per-read materialization | [`ParallelReader::par_pileup_sites`] | Incremental 64B `ActiveCursor` CIGAR walk, same-bin dedup, jumps gap bases |
 //! | Many batched regions needing full [`PileupColumn`] | [`ParallelReader::pileup_regions`] / [`ParallelReader::par_pileup_windows`] | One parallel pass over all batches (never loop `par_pileup`) |
+//! | Many independent BAMs over the same sites (N-BAM cohort) | [`ParallelReaderBuilder::thread_pool`] + `readers.par_iter()` | One shared pool across all BAMs with cross-BAM work-stealing |
 //! | Paired Tumor/Normal or cohort `mpileup` | [`MultiBamReader::par_pileup`] / [`MultiBamReader::par_pileup_windows`] | Joint compressed-byte windows, `O(depth)` lockstep streaming |
 //!
 //! # Performance Checklist (Avoid Common Traps)
 //!
-//! 1. **Build [`ParallelReader`] once and reuse it** — `open`/`build` parses `.bai`/`.csi` from disk, reusing the reader keeps worker [`BlockStream`] & `PileupEngine` pools warm across queries, and `.threads(N)` isolates both index planning and execution onto the reader's private Rayon pool.
+//! 1. **Build [`ParallelReader`] once and share ONE pool across N-BAM cohorts** — `open`/`build` parses `.bai`/`.csi` from disk, and reusing the reader keeps worker [`BlockStream`] & `PileupEngine` pools warm. Note that `.threads(N)` allocates a **private** Rayon pool per reader; for many concurrent BAMs, omit `.threads(N)` or pass a shared [`ParallelReaderBuilder::thread_pool`], sort BAMs largest-first, and run `readers.par_iter()` inside that single pool so idle workers work-steal across BAMs.
 //! 2. **Never call `par_pileup(&batch)` or `par_query(&batch)` inside a loop** — small `<16 kb`
 //!    batches get no intra-batch parallelism and waste scheduling overhead. Pass the entire
-//!    `&[Region]` slice once to [`ParallelReader::par_fetch_regions`],
-//!    [`ParallelReader::par_pileup_sites`], or [`ParallelReader::par_pileup_windows`].
-//! 3. **Prefer [`ParallelReader::par_pileup_sites`] or [`ParallelReader::par_fetch_regions`]** when
-//!    skipping non-target gap coordinates (`101`, `102`) — both automatically deduplicate
-//!    same-16kb-bin index queries and trim trailing parent-bin chunks via `[min_off, max_off]`,
-//!    making even unbatched 1-bp site slices fast (optional `2–10 kb` pre-batching still maximizes
-//!    zero-copy throughput on `par_fetch_regions`).
+//!    `&[Region]` slice once to [`ParallelReader::par_pileup_sites`],
+//!    [`ParallelReader::par_fetch_regions`], or [`ParallelReader::par_pileup_windows`].
+//! 3. **Pick `par_pileup_sites` for clustered materialization, `par_fetch_regions` for counting, and push flags into [`RecordFilter`]** — [`ParallelReader::par_pileup_sites`] walks CIGAR incrementally once per read and emits reads per site contiguously, whereas [`ParallelReader::par_fetch_regions`] avoids `RawRecord` copies for counting/aggregation. Exclude `SECONDARY | SUPPLEMENTARY` / chain `.proper_pair()` via [`ParallelReaderBuilder::filter`] when `max_depth` is finite, and inspect coalescing/inflation with [`ParallelReader::plan_sites`] + [`PlanStats`] + [`Progress::snapshot`].
 //! 4. **Keep BGZF CRC32 enabled (`verify_crc(true)`, the default)** in production to preserve
 //!    end-to-end decompression integrity checks.
 //!
@@ -245,8 +242,8 @@ pub use self::{
     multi::{MultiBamReader, MultiPileupColumn, MultiWindowStreams, MultiWindowTask, PerBamWindow},
     pileup::{Indel, PileupColumn, PileupConfig, PileupSegment, PileupSegments},
     planner::{
-        ByteChunk, PlanConfig, RegionTask, TargetRegion, WindowTask, merge_bgzf_chunks,
-        plan_regions, plan_whole_file, plan_windows,
+        ByteChunk, PlanConfig, PlanStats, RegionTask, TargetRegion, WindowTask, merge_bgzf_chunks,
+        plan_regions, plan_regions_for_sites, plan_whole_file, plan_windows,
     },
     progress::{CancelToken, Progress, ProgressSnapshot},
     raw_record::RawRecord,

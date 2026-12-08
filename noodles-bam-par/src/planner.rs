@@ -34,6 +34,8 @@ pub struct PlanConfig {
     pub halo_bp: usize,
     /// Optional maximum genomic span (in bp) for any single emitted window (`plan_windows` / `MultiBamReader`).
     pub max_window_bp: Option<usize>,
+    /// Optional cap on the number of targets coalesced into any single [`RegionTask`] (default: `None`).
+    pub max_targets_per_task: Option<usize>,
 }
 
 impl Default for PlanConfig {
@@ -43,6 +45,7 @@ impl Default for PlanConfig {
             merge_gap_bytes: 512 * 1024,
             halo_bp: 0,
             max_window_bp: None,
+            max_targets_per_task: None,
         }
     }
 }
@@ -70,6 +73,98 @@ impl PlanConfig {
     pub fn with_max_window_bp(mut self, max_bp: usize) -> Self {
         self.max_window_bp = Some(max_bp.max(1));
         self
+    }
+
+    /// Caps the maximum number of targets merged into a single [`RegionTask`] (default: `None`).
+    pub fn with_max_targets_per_task(mut self, max_targets: usize) -> Self {
+        self.max_targets_per_task = Some(max_targets.max(1));
+        self
+    }
+}
+
+/// Summary statistics for planned [`RegionTask`] or [`WindowTask`] batches.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PlanStats {
+    /// Number of planned Rayon tasks.
+    pub task_count: usize,
+    /// Total target regions or windows across all tasks.
+    pub target_count: usize,
+    /// Total merged BGZF chunk spans across all tasks.
+    pub bgzf_chunk_count: usize,
+    /// Sum of `estimated_comp_bytes` across all tasks.
+    pub total_estimated_comp_bytes: u64,
+    /// Minimum per-task `estimated_comp_bytes` (`0` if empty).
+    pub min_task_comp_bytes: u64,
+    /// Median per-task `estimated_comp_bytes` (`0` if empty).
+    pub median_task_comp_bytes: u64,
+    /// Maximum per-task `estimated_comp_bytes` (`0` if empty).
+    pub max_task_comp_bytes: u64,
+    /// Maximum targets/windows packed into any single task (`0` if empty).
+    pub max_targets_per_task: usize,
+}
+
+impl PlanStats {
+    /// Summarizes a slice of planned [`RegionTask`]s.
+    pub fn from_region_tasks(tasks: &[RegionTask]) -> Self {
+        if tasks.is_empty() {
+            return Self::default();
+        }
+        let mut target_count = 0usize;
+        let mut bgzf_chunk_count = 0usize;
+        let mut max_targets = 0usize;
+        let mut bytes = Vec::with_capacity(tasks.len());
+        for t in tasks {
+            let nt = t.targets.len();
+            target_count += nt;
+            bgzf_chunk_count += t.bgzf_chunks.len();
+            max_targets = max_targets.max(nt);
+            bytes.push(t.estimated_comp_bytes);
+        }
+        Self::from_collected(
+            tasks.len(),
+            target_count,
+            bgzf_chunk_count,
+            max_targets,
+            bytes,
+        )
+    }
+
+    /// Summarizes a slice of planned [`WindowTask`]s.
+    pub fn from_window_tasks(tasks: &[WindowTask]) -> Self {
+        if tasks.is_empty() {
+            return Self::default();
+        }
+        let mut bgzf_chunk_count = 0usize;
+        let mut bytes = Vec::with_capacity(tasks.len());
+        for w in tasks {
+            bgzf_chunk_count += w.bgzf_chunks.len();
+            bytes.push(w.estimated_comp_bytes);
+        }
+        Self::from_collected(tasks.len(), tasks.len(), bgzf_chunk_count, 1, bytes)
+    }
+
+    fn from_collected(
+        task_count: usize,
+        target_count: usize,
+        bgzf_chunk_count: usize,
+        max_targets_per_task: usize,
+        mut bytes: Vec<u64>,
+    ) -> Self {
+        bytes.sort_unstable();
+        let total_estimated_comp_bytes = bytes.iter().copied().fold(0u64, u64::saturating_add);
+        let min_task_comp_bytes = bytes[0];
+        let median_task_comp_bytes = bytes[bytes.len() / 2];
+        let max_task_comp_bytes = bytes[bytes.len() - 1];
+        Self {
+            task_count,
+            target_count,
+            bgzf_chunk_count,
+            total_estimated_comp_bytes,
+            min_task_comp_bytes,
+            median_task_comp_bytes,
+            max_task_comp_bytes,
+            max_targets_per_task,
+        }
     }
 }
 
@@ -613,19 +708,25 @@ pub(crate) fn effective_compressed_end(
 }
 
 #[inline]
+pub(crate) fn region_task_sched_weight(t: &RegionTask) -> u64 {
+    t.estimated_comp_bytes
+        .saturating_add((t.targets.len() as u64).saturating_mul(4096))
+}
+
+#[inline]
 fn schedule_tasks_hybrid<T>(
     tasks: &mut [T],
     target_bytes: u64,
     est_bytes: impl Fn(&T) -> u64,
     seq_idx: impl Fn(&T) -> usize,
-) {
+) -> usize {
     if tasks.len() <= 256 {
         tasks.sort_by(|a, b| {
             est_bytes(b)
                 .cmp(&est_bytes(a))
                 .then_with(|| seq_idx(a).cmp(&seq_idx(b)))
         });
-        return;
+        return tasks.len();
     }
     let heavy_thresh = (target_bytes / 2).max(1);
     tasks.sort_by(|a, b| {
@@ -640,6 +741,10 @@ fn schedule_tasks_hybrid<T>(
             (false, false) => seq_idx(a).cmp(&seq_idx(b)),
         }
     });
+    tasks
+        .iter()
+        .take_while(|t| est_bytes(t) >= heavy_thresh)
+        .count()
 }
 
 #[inline]
@@ -735,13 +840,48 @@ fn coalesce_raw_tiles(
     mut tiles: Vec<RawTile>,
     cfg: PlanConfig,
     target_bytes: u64,
-) -> Vec<RegionTask> {
+    min_parallel_tasks: Option<usize>,
+) -> (Vec<RegionTask>, usize) {
     tiles.sort_by(|a, b| {
         a.ref_id
             .cmp(&b.ref_id)
             .then_with(|| a.start.cmp(&b.start))
             .then_with(|| a.end.cmp(&b.end))
     });
+
+    let mut total_est_bytes = 0u64;
+    let mut span_ref: Option<usize> = None;
+    let mut span_end_c = 0u64;
+    for tile in &tiles {
+        let start_c = tile.min_c;
+        let end_c = tile.eff_end_c.max(start_c);
+        if span_ref == Some(tile.ref_id) {
+            if start_c <= span_end_c.saturating_add(cfg.merge_gap_bytes) {
+                if end_c > span_end_c {
+                    total_est_bytes = total_est_bytes.saturating_add(end_c - span_end_c);
+                    span_end_c = end_c;
+                }
+            } else {
+                total_est_bytes = total_est_bytes.saturating_add(end_c - start_c);
+                span_end_c = end_c;
+            }
+        } else {
+            total_est_bytes = total_est_bytes.saturating_add(end_c - start_c);
+            span_ref = Some(tile.ref_id);
+            span_end_c = end_c;
+        }
+    }
+
+    let eff_target = match min_parallel_tasks {
+        Some(min_tasks)
+            if min_tasks > 1
+                && cfg.target_chunk_bytes <= PlanConfig::default().target_chunk_bytes
+                && total_est_bytes > 0 =>
+        {
+            target_bytes.min((total_est_bytes / min_tasks as u64).max(256 * 1024))
+        }
+        _ => target_bytes,
+    };
 
     let mut tasks = Vec::new();
     let mut cur_tiles: Vec<TargetRegion> = Vec::new();
@@ -783,13 +923,16 @@ fn coalesce_raw_tiles(
     };
 
     for tile in tiles {
+        let under_target_cap = cfg
+            .max_targets_per_task
+            .is_none_or(|cap| cur_tiles.len().saturating_add(tile.targets.len()) <= cap);
         let can_merge = match cur_ref {
-            Some(r) if r == tile.ref_id => {
+            Some(r) if r == tile.ref_id && under_target_cap => {
                 let close_in_file = tile.min_c <= cur_eff_end_c.saturating_add(cfg.merge_gap_bytes);
                 let new_end_c = cur_eff_end_c.max(tile.eff_end_c);
                 let combined_span = new_end_c.saturating_sub(cur_min_c);
                 let adds_no_bytes = tile.min_c >= cur_min_c && tile.eff_end_c <= cur_eff_end_c;
-                close_in_file && (adds_no_bytes || combined_span <= target_bytes)
+                close_in_file && (adds_no_bytes || combined_span <= eff_target)
             }
             _ => false,
         };
@@ -832,26 +975,36 @@ fn coalesce_raw_tiles(
         );
     }
 
-    schedule_tasks_hybrid(
-        &mut tasks,
-        target_bytes,
-        |t| t.estimated_comp_bytes,
-        |t| t.task_index,
-    );
-    tasks
+    let single_prefix =
+        schedule_tasks_hybrid(&mut tasks, eff_target, region_task_sched_weight, |t| {
+            t.task_index
+        });
+    (tasks, single_prefix)
 }
 
 /// Resolves, hotspot-splits, and BGZF-coalesces arbitrary BED/genomic regions into [`RegionTask`]s.
 ///
-/// Works identically with `.bai` or `.csi` (`noodles_bam::Index`). Returned tasks are sorted
-/// descending by `estimated_comp_bytes` (LPT scheduling).
+/// Works identically with `.bai` or `.csi` (`noodles_bam::Index`). Returned tasks are ordered by
+/// heavy site-density-weighted LPT first, then genomic order.
 pub fn plan_regions(
     header: &sam::Header,
     index: &BamIndex,
     regions: &[Region],
     cfg: PlanConfig,
 ) -> io::Result<Vec<RegionTask>> {
-    plan_regions_with_filter(header, index, regions, cfg, false)
+    plan_regions_with_filter(header, index, regions, cfg, false, None).map(|(tasks, _)| tasks)
+}
+
+/// Plans strictly disjoint site spans coalesced into byte-bounded [`RegionTask`]s for site-jumping
+/// pileup ([`ParallelReader::par_pileup_sites`](crate::ParallelReader::par_pileup_sites)).
+pub fn plan_regions_for_sites(
+    header: &sam::Header,
+    index: &BamIndex,
+    sites: &[Region],
+    cfg: PlanConfig,
+) -> io::Result<Vec<RegionTask>> {
+    plan_regions_for_sites_with_filter(header, index, sites, cfg, false, None)
+        .map(|(tasks, _)| tasks)
 }
 
 enum TileWork {
@@ -934,15 +1087,52 @@ fn build_tile_work_items(
     work
 }
 
+fn push_single_bin_tiles(
+    index: &BamIndex,
+    ref_id: usize,
+    bounds: (Position, Position),
+    targets: Vec<TargetRegion>,
+    max_targets_per_task: Option<usize>,
+    exclude_unmapped: bool,
+) -> io::Result<Vec<RawTile>> {
+    let (min_start, max_end) = bounds;
+    let chunks = query_index_fast(index, ref_id, min_start, max_end, exclude_unmapped)?;
+    if chunks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(cap) = max_targets_per_task.filter(|&cap| targets.len() > cap) else {
+        let mut local = Vec::with_capacity(1);
+        if let Some(tile) =
+            make_raw_tile_from_chunks(index, ref_id, min_start, max_end, targets, chunks)
+        {
+            local.push(tile);
+        }
+        return Ok(local);
+    };
+    let n_tiles = targets.len().div_ceil(cap);
+    let mut local = Vec::with_capacity(n_tiles);
+    for slice in targets.chunks(cap) {
+        let s = slice.first().map(|t| t.start).unwrap_or(min_start);
+        let e = slice.iter().map(|t| t.end).max().unwrap_or(max_end);
+        if let Some(tile) =
+            make_raw_tile_from_chunks(index, ref_id, s, e, slice.to_vec(), chunks.clone())
+        {
+            local.push(tile);
+        }
+    }
+    Ok(local)
+}
+
 pub(crate) fn plan_regions_with_filter(
     header: &sam::Header,
     index: &BamIndex,
     regions: &[Region],
     cfg: PlanConfig,
     exclude_unmapped: bool,
-) -> io::Result<Vec<RegionTask>> {
+    min_parallel_tasks: Option<usize>,
+) -> io::Result<(Vec<RegionTask>, usize)> {
     if regions.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     }
 
     let mut resolved: Vec<(usize, Position, Position, usize)> = if regions.len() >= 256 {
@@ -989,16 +1179,14 @@ pub(crate) fn plan_regions_with_filter(
                 min_start,
                 max_end,
                 targets,
-            } => {
-                let chunks = query_index_fast(index, ref_id, min_start, max_end, exclude_unmapped)?;
-                let mut local = Vec::with_capacity(1);
-                if let Some(tile) =
-                    make_raw_tile_from_chunks(index, ref_id, min_start, max_end, targets, chunks)
-                {
-                    local.push(tile);
-                }
-                Ok(local)
-            }
+            } => push_single_bin_tiles(
+                index,
+                ref_id,
+                (min_start, max_end),
+                targets,
+                cfg.max_targets_per_task,
+                exclude_unmapped,
+            ),
             TileWork::MultiBin {
                 ref_id,
                 start,
@@ -1035,7 +1223,12 @@ pub(crate) fn plan_regions_with_filter(
         out
     };
 
-    Ok(coalesce_raw_tiles(tiles, cfg, target_bytes))
+    Ok(coalesce_raw_tiles(
+        tiles,
+        cfg,
+        target_bytes,
+        min_parallel_tasks,
+    ))
 }
 
 /// Plans strictly disjoint site spans coalesced into byte-bounded [`RegionTask`]s for site-jumping pileup.
@@ -1045,9 +1238,10 @@ pub(crate) fn plan_regions_for_sites_with_filter(
     sites: &[Region],
     cfg: PlanConfig,
     exclude_unmapped: bool,
-) -> io::Result<Vec<RegionTask>> {
+    min_parallel_tasks: Option<usize>,
+) -> io::Result<(Vec<RegionTask>, usize)> {
     if sites.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     }
     let mut resolved: Vec<(usize, Position, Position)> = if sites.len() >= 256 {
         sites
@@ -1105,16 +1299,14 @@ pub(crate) fn plan_regions_for_sites_with_filter(
                 min_start,
                 max_end,
                 targets,
-            } => {
-                let chunks = query_index_fast(index, ref_id, min_start, max_end, exclude_unmapped)?;
-                let mut local = Vec::with_capacity(1);
-                if let Some(tile) =
-                    make_raw_tile_from_chunks(index, ref_id, min_start, max_end, targets, chunks)
-                {
-                    local.push(tile);
-                }
-                Ok(local)
-            }
+            } => push_single_bin_tiles(
+                index,
+                ref_id,
+                (min_start, max_end),
+                targets,
+                cfg.max_targets_per_task,
+                exclude_unmapped,
+            ),
             TileWork::MultiBin {
                 ref_id, start, end, ..
             } => {
@@ -1159,20 +1351,25 @@ pub(crate) fn plan_regions_for_sites_with_filter(
         out
     };
 
-    Ok(coalesce_raw_tiles(tiles, cfg, target_bytes))
+    Ok(coalesce_raw_tiles(
+        tiles,
+        cfg,
+        target_bytes,
+        min_parallel_tasks,
+    ))
 }
 
 /// Splits `regions` (or all contigs in `header` when `None`) into `.bai`/`.csi` byte-balanced
 /// pileup/analysis windows with disjoint `emit_interval`s and optional `±halo_bp` padding.
 ///
-/// Returned tasks are ordered descending by `estimated_comp_bytes` (LPT scheduling).
+/// Returned tasks are ordered by heavy LPT first, then genomic order.
 pub fn plan_windows(
     header: &sam::Header,
     index: &BamIndex,
     regions: Option<&[Region]>,
     cfg: PlanConfig,
 ) -> io::Result<Vec<WindowTask>> {
-    plan_windows_all(header, index, regions, cfg, false, false)
+    plan_windows_all(header, index, regions, cfg, false, false).map(|(windows, _)| windows)
 }
 
 pub(crate) fn plan_windows_all(
@@ -1182,7 +1379,7 @@ pub(crate) fn plan_windows_all(
     cfg: PlanConfig,
     include_empty: bool,
     exclude_unmapped: bool,
-) -> io::Result<Vec<WindowTask>> {
+) -> io::Result<(Vec<WindowTask>, usize)> {
     let mut resolved: Vec<(usize, Position, Position, usize)> = match regions {
         Some(regs) => {
             if regs.len() >= 256 {
@@ -1220,7 +1417,7 @@ pub(crate) fn plan_windows_all(
     };
 
     if resolved.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     }
 
     resolved.sort_by(|a, b| {
@@ -1334,14 +1531,14 @@ pub(crate) fn plan_windows_all(
         w.window_index = idx;
     }
 
-    schedule_tasks_hybrid(
+    let single_prefix = schedule_tasks_hybrid(
         &mut windows,
         target_bytes,
         |w| w.estimated_comp_bytes,
         |w| w.window_index,
     );
 
-    Ok(windows)
+    Ok((windows, single_prefix))
 }
 
 #[inline]

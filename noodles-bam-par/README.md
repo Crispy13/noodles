@@ -17,15 +17,16 @@
 | One large region (`pysam`-style column pileup) | `pileup` / `par_pileup` | Byte-balanced windows, 16B `SegmentEntry` |
 | One large region (coverage depth only) | `par_depth` | Single dense `Vec<u32>`, no active-read buffering |
 | Many BED intervals or batched VCF sites (counting bases/REF/ALT, skipping gaps) | `par_fetch_regions` | Byte-coalesced BGZF sweep, zero-copy `RecordRef`, skips gap bases |
-| Clustered VCF sites needing `PileupColumn` without manual batching | `par_pileup_sites` | Coalesces nearby sites, skips reads outside targets, jumps gap bases |
+| Clustered VCF sites needing `PileupColumn` or full per-read materialization | `par_pileup_sites` | Incremental 64B `ActiveCursor` CIGAR walk, same-bin dedup, jumps gap bases |
 | Many batched regions needing full `PileupColumn` | `pileup_regions` / `par_pileup_windows` | One parallel pass over all batches (never loop `par_pileup`) |
+| Many independent BAMs over the same sites (N-BAM cohort) | `thread_pool(pool)` + `readers.par_iter()` | One shared Rayon pool across all BAMs with cross-BAM work-stealing |
 | Paired Tumor/Normal or cohort `mpileup` | `MultiBamReader::par_pileup*` | Joint compressed-byte window balance across BAMs |
 
 > [!TIP]
-> **Avoid These 3 Common Slow Patterns:**
-> 1. **Don't rebuild `ParallelReader` per query** (`open`/`build` parses `.bai`/`.csi` from disk) → **Do** construct once and reuse it (reusing pooled `BlockStream` & `PileupEngine` buffers).
-> 2. **Don't loop `reader.par_pileup(&batch)` or `reader.par_query(&batch)`** (`<16 kb` batches re-allocate buffers and get 0 intra-batch parallelism) → **Do** pass the full `&[Region]` slice once to `par_fetch_regions`, `par_pileup_sites`, or `par_pileup_windows`.
-> 3. **Prefer `par_pileup_sites` or `par_fetch_regions` when skipping gap bases (`101`, `102`)** → On batched/sparse VCF sites, pre-batch (`2–10 kb`) + `par_fetch_regions` avoids `RawRecord` copies, while `par_pileup_sites` auto-coalesces unbatched sites and jumps gap bases (keep BGZF CRC32 ON: `verify_crc(true)` default).
+> **Avoid These Common Slow Patterns:**
+> 1. **Don't rebuild `ParallelReader` per query, and share ONE pool across N-BAM cohorts** — `open`/`build` parses `.bai`/`.csi` from disk and reusing readers keeps `BlockStream`/`PileupEngine` pools warm. Note that `.threads(N)` spawns a private pool per reader; for N concurrent BAMs, omit `.threads(N)` or pass `.thread_pool(Arc::clone(&pool))`, sort BAMs largest-first, and run `readers.par_iter()` inside that single pool.
+> 2. **Don't loop `reader.par_pileup(&batch)` or `reader.par_query(&batch)`** (`<16 kb` batches re-allocate buffers and get 0 intra-batch parallelism) → **Do** pass the full `&[Region]` slice once to `par_pileup_sites`, `par_fetch_regions`, or `par_pileup_windows`.
+> 3. **Pick `par_pileup_sites` for clustered materialization and `par_fetch_regions` for counting**, push `SECONDARY | SUPPLEMENTARY` / `.proper_pair()` filters into `RecordFilter`, keep CRC32 ON (`verify_crc(true)` default), and inspect coalescing/inflation with `reader.plan_sites(&sites)` + `PlanStats` + `Progress::snapshot()`.
 
 ## Usage
 
