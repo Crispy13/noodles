@@ -6914,3 +6914,398 @@ fn test_multi_bam_par_pileup_sites_parity_and_edge_cases() -> io::Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn test_decode_sequence_pair_lut_and_segment_raw_accessors() -> io::Result<()> {
+    let header = make_coord_sorted_header();
+    // Cover empty sequence, odd/even lengths, and all 16 BAM 4-bit IUPAC nibble codes.
+    let iupac_all: Vec<u8> = b"=ACMGRSVTWYHKDBN".to_vec();
+    let odd_seq: Vec<u8> = b"ACGTN=ACMGRSVTWYH".to_vec(); // 17 bases (odd)
+    let even_seq: Vec<u8> = [iupac_all.clone(), iupac_all.clone()].concat(); // 32 bases (even)
+
+    let recs = vec![
+        RecordBuf::builder()
+            .set_name("empty_seq")
+            .set_flags(Flags::empty())
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::try_from(100).unwrap())
+            .set_mapping_quality(MappingQuality::new(42).unwrap())
+            .set_cigar([Op::new(Kind::Match, 5)].into_iter().collect())
+            .build(),
+        RecordBuf::builder()
+            .set_name("odd_read_17")
+            .set_flags(Flags::empty())
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::try_from(100).unwrap())
+            .set_mapping_quality(MappingQuality::new(55).unwrap())
+            .set_cigar([Op::new(Kind::Match, odd_seq.len())].into_iter().collect())
+            .set_sequence(Sequence::from(odd_seq.clone()))
+            .set_quality_scores(QualityScores::from(vec![31u8; odd_seq.len()]))
+            .build(),
+        RecordBuf::builder()
+            .set_name("iupac_32")
+            .set_flags(Flags::empty())
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::try_from(100).unwrap())
+            .set_mapping_quality(MappingQuality::new(60).unwrap())
+            .set_cigar([Op::new(Kind::Match, even_seq.len())].into_iter().collect())
+            .set_sequence(Sequence::from(even_seq.clone()))
+            .set_quality_scores(QualityScores::from(
+                (0..even_seq.len())
+                    .map(|k| 10 + k as u8)
+                    .collect::<Vec<_>>(),
+            ))
+            .build(),
+    ];
+
+    let fix = TempBamFixture::create(&header, &recs, true)?;
+    let reader = ParallelReader::builder(&fix.bam_path).threads(1).build()?;
+
+    let reg: Region = "chr1:100-100".parse().unwrap();
+    let mut seen: Vec<(String, String)> = reader
+        .pileup(&reg)
+        .map(|col| {
+            let mut seq_buf = vec![b'X'; 99];
+            let mut seq_str = String::from("dirty_initial_capacity");
+            let mut local = Vec::new();
+            for seg in col.segments() {
+                let rec = seg.record();
+                let upstream_seq: Vec<u8> = rec.sequence().iter().collect();
+                let mut rec_buf = Vec::new();
+                let mut rec_str = String::new();
+                rec.decode_sequence_into(&mut rec_buf);
+                rec.decode_sequence_string_into(&mut rec_str);
+                assert_eq!(rec_buf, upstream_seq);
+                assert_eq!(rec_str.as_bytes(), upstream_seq.as_slice());
+
+                seg.decode_sequence_into(&mut seq_buf);
+                seg.decode_sequence_string_into(&mut seq_str);
+                assert_eq!(seq_buf, upstream_seq);
+                assert_eq!(seq_str.as_bytes(), upstream_seq.as_slice());
+
+                let rec_name: &[u8] = rec.name().map_or(&[][..], |n| n.as_ref());
+                assert_eq!(seg.raw_name_bytes(), rec_name);
+                assert_eq!(seg.quality_scores_bytes(), rec.quality_scores().as_ref());
+                local.push((
+                    std::str::from_utf8(seg.raw_name_bytes())
+                        .unwrap()
+                        .to_string(),
+                    seq_str.clone(),
+                ));
+            }
+            Ok(local)
+        })?
+        .into_iter()
+        .flatten()
+        .collect();
+    seen.sort();
+    assert_eq!(
+        seen,
+        vec![
+            ("empty_seq".to_string(), String::new()),
+            ("iupac_32".to_string(), String::from_utf8(even_seq).unwrap()),
+            (
+                "odd_read_17".to_string(),
+                String::from_utf8(odd_seq).unwrap()
+            ),
+        ]
+    );
+
+    Ok(())
+}
+
+#[test]
+fn test_par_pileup_sites_fold_and_windows_fold_parity() -> io::Result<()> {
+    let header = make_coord_sorted_header();
+    let recs = make_synthetic_records(false);
+    let sites: Vec<Region> = (0..18usize)
+        .map(|k| {
+            format!("chr1:{}-{}", 500 + k * 4_500, 505 + k * 4_500)
+                .parse()
+                .unwrap()
+        })
+        .chain(std::iter::once("chr2:200-220".parse().unwrap()))
+        .collect();
+
+    for use_bai in [true, false] {
+        let fix = if use_bai {
+            TempBamFixture::create(&header, &recs, true)?
+        } else {
+            TempBamFixture::create_with_csi(&header, &recs)?.0
+        };
+        for mode in [IoMode::Pread, IoMode::Mmap] {
+            for skip_empty in [true, false] {
+                let pcfg = PileupConfig::default()
+                    .with_min_base_quality(12)
+                    .with_skip_empty(skip_empty);
+                let r = ParallelReader::builder(&fix.bam_path)
+                    .threads(4)
+                    .io_mode(mode)
+                    .filter(RecordFilter::mapped_primary())
+                    .plan_config(PlanConfig::default().with_target_chunk_bytes(1024))
+                    .build()?;
+
+                let mut exp_sites: Vec<(usize, usize)> = r
+                    .par_pileup_sites(&sites, pcfg, Vec::new, |v, col| {
+                        v.push((col.pos(), col.aligned_depth()));
+                        Ok(())
+                    })?
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                let mut got_sites: Vec<(usize, usize)> = r
+                    .par_pileup_sites_fold(&sites, pcfg, Vec::new, |v, col| {
+                        v.push((col.pos(), col.aligned_depth()));
+                        Ok(())
+                    })?
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                exp_sites.sort_unstable();
+                got_sites.sort_unstable();
+                assert_eq!(got_sites, exp_sites);
+
+                let reg: Region = "chr1:1-100000".parse().unwrap();
+                let mut exp_win: Vec<(usize, usize)> = r
+                    .par_pileup_windows(
+                        Some(std::slice::from_ref(&reg)),
+                        pcfg,
+                        Vec::new,
+                        |v, _, col| {
+                            v.push((col.pos(), col.aligned_depth()));
+                            Ok(())
+                        },
+                    )?
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                let mut got_win: Vec<(usize, usize)> = r
+                    .par_pileup_windows_fold(
+                        Some(std::slice::from_ref(&reg)),
+                        pcfg,
+                        Vec::new,
+                        |v, _, col| {
+                            v.push((col.pos(), col.aligned_depth()));
+                            Ok(())
+                        },
+                    )?
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                exp_win.sort_unstable();
+                got_win.sort_unstable();
+                assert_eq!(got_win, exp_win);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[test]
+fn test_tls_stream_buffers_cache_hits_and_cross_bam_isolation() -> io::Result<()> {
+    let header = make_coord_sorted_header();
+    let recs_a: Vec<RecordBuf> = (0..60usize)
+        .map(|i| {
+            RecordBuf::builder()
+                .set_name(format!("bamA_{i:03}"))
+                .set_flags(Flags::empty())
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::try_from(1_000 + i * 20).unwrap())
+                .set_mapping_quality(MappingQuality::new(60).unwrap())
+                .set_cigar([Op::new(Kind::Match, 20)].into_iter().collect())
+                .set_sequence(Sequence::from(vec![b'A'; 20]))
+                .set_quality_scores(QualityScores::from(vec![30u8; 20]))
+                .build()
+        })
+        .collect();
+    let recs_b: Vec<RecordBuf> = (0..60usize)
+        .map(|i| {
+            RecordBuf::builder()
+                .set_name(format!("bamB_{i:03}"))
+                .set_flags(Flags::empty())
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::try_from(1_000 + i * 20).unwrap())
+                .set_mapping_quality(MappingQuality::new(60).unwrap())
+                .set_cigar([Op::new(Kind::Match, 20)].into_iter().collect())
+                .set_sequence(Sequence::from(vec![b'T'; 20]))
+                .set_quality_scores(QualityScores::from(vec![30u8; 20]))
+                .build()
+        })
+        .collect();
+
+    let fix_a = TempBamFixture::create(&header, &recs_a, true)?;
+    let fix_b = TempBamFixture::create(&header, &recs_b, true)?;
+
+    let pool_a = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap(),
+    );
+    pool_a.install(crate::block_stream::clear_local_stream_buffers);
+    let prog_a = Progress::new();
+    let ra = ParallelReader::builder(&fix_a.bam_path)
+        .thread_pool(Arc::clone(&pool_a))
+        .progress(prog_a.clone())
+        .build()?;
+    let rb = ParallelReader::builder(&fix_b.bam_path)
+        .threads(1)
+        .io_mode(IoMode::Mmap)
+        .build()?;
+
+    let reg: Region = "chr1:1000-2500".parse().unwrap();
+    // 1. Checkout BAM A (Pread), read & drop -> buffers return to the worker thread's TLS.
+    let n_a1 = ra.par_query_fold(
+        &reg,
+        || 0usize,
+        |c, rec| {
+            let name: &[u8] = rec.name().unwrap().as_ref();
+            assert!(name.starts_with(b"bamA_"));
+            *c += 1;
+            Ok(())
+        },
+    )?;
+    assert_eq!(n_a1.into_iter().sum::<usize>(), 60);
+    assert!(pool_a.install(crate::block_stream::local_stream_buffer_count) >= 1);
+
+    // 2. Alternate to BAM B (Mmap) on another single-thread pool -> tests TLS Mmap/Pread isolation
+    //    AND reuse within rb across multiple calls.
+    let n_b = rb.par_query_fold(
+        &reg,
+        || 0usize,
+        |c, rec| {
+            let name: &[u8] = rec.name().unwrap().as_ref();
+            assert!(name.starts_with(b"bamB_"));
+            *c += 1;
+            Ok(())
+        },
+    )?;
+    assert_eq!(n_b.into_iter().sum::<usize>(), 60);
+
+    // 3. Shared thread pool alternating A -> B -> A on the exact same worker thread!
+    let shared_pool = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap(),
+    );
+    let ra_s = ParallelReader::builder(&fix_a.bam_path)
+        .thread_pool(Arc::clone(&shared_pool))
+        .build()?;
+    let rb_s = ParallelReader::builder(&fix_b.bam_path)
+        .thread_pool(Arc::clone(&shared_pool))
+        .io_mode(IoMode::Mmap)
+        .build()?;
+    shared_pool.install(crate::block_stream::clear_local_stream_buffers);
+
+    assert_eq!(
+        ra_s.par_query_fold(
+            &reg,
+            || 0usize,
+            |c, r| {
+                let name: &[u8] = r.name().unwrap().as_ref();
+                assert!(name.starts_with(b"bamA_"));
+                *c += 1;
+                Ok(())
+            }
+        )?
+        .into_iter()
+        .sum::<usize>(),
+        60
+    );
+    assert_eq!(
+        rb_s.par_query_fold(
+            &reg,
+            || 0usize,
+            |c, r| {
+                let name: &[u8] = r.name().unwrap().as_ref();
+                assert!(name.starts_with(b"bamB_"));
+                *c += 1;
+                Ok(())
+            }
+        )?
+        .into_iter()
+        .sum::<usize>(),
+        60
+    );
+    drop(rb_s);
+    assert_eq!(
+        ra_s.par_query_fold(
+            &reg,
+            || 0usize,
+            |c, r| {
+                let name: &[u8] = r.name().unwrap().as_ref();
+                assert!(name.starts_with(b"bamA_"));
+                *c += 1;
+                Ok(())
+            }
+        )?
+        .into_iter()
+        .sum::<usize>(),
+        60
+    );
+    assert!(shared_pool.install(crate::block_stream::local_stream_buffer_count) >= 1);
+    assert!(prog_a.snapshot().blocks_inflated > 0);
+    shared_pool.install(crate::block_stream::clear_local_stream_buffers);
+    pool_a.install(crate::block_stream::clear_local_stream_buffers);
+
+    Ok(())
+}
+
+#[test]
+fn test_multi_bam_six_sample_parallel_site_planner_parity() -> io::Result<()> {
+    let header = make_coord_sorted_header();
+    let mut fixtures = Vec::new();
+    let mut readers = Vec::new();
+    for s in 0..6usize {
+        let mut recs = Vec::new();
+        for tid in 0..2usize {
+            for i in 0..30usize {
+                recs.push(
+                    RecordBuf::builder()
+                        .set_name(format!("s{s}_c{tid}_{i:02}"))
+                        .set_flags(Flags::empty())
+                        .set_reference_sequence_id(tid)
+                        .set_alignment_start(Position::try_from(1_000 + i * 30).unwrap())
+                        .set_mapping_quality(MappingQuality::new(50).unwrap())
+                        .set_cigar([Op::new(Kind::Match, 25)].into_iter().collect())
+                        .set_sequence(Sequence::from(vec![b'C'; 25]))
+                        .set_quality_scores(QualityScores::from(vec![30u8; 25]))
+                        .build(),
+                );
+            }
+        }
+        recs.sort_by_key(|r| {
+            (
+                r.reference_sequence_id().unwrap(),
+                r.alignment_start().unwrap().get(),
+            )
+        });
+        let fix = TempBamFixture::create(&header, &recs, true)?;
+        let r = ParallelReader::builder(&fix.bam_path).threads(2).build()?;
+        fixtures.push(fix);
+        readers.push(r);
+    }
+
+    let sites: Vec<Region> = vec![
+        "chr1:1010-1010".parse().unwrap(),
+        "chr1:1310-1310".parse().unwrap(),
+        "chr2:1010-1010".parse().unwrap(),
+        "chr2:1310-1310".parse().unwrap(),
+    ];
+    let multi = MultiBamReader::new(readers)?;
+    let got: Vec<(String, usize, usize)> = multi
+        .par_pileup_sites(&sites, PileupConfig::default(), Vec::new, |v, col| {
+            let sum_d: usize = (0..6).map(|b| col.sample(b).aligned_depth()).sum();
+            v.push((col.reference_name().to_string(), col.pos(), sum_d));
+            Ok(())
+        })?
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(got.len(), 4);
+    assert!(got.iter().all(|(_, _, d)| *d == 6));
+
+    Ok(())
+}

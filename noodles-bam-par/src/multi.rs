@@ -486,21 +486,15 @@ impl MultiBamReader {
                         return Ok(Vec::new());
                     }
                     let mut streams = Vec::with_capacity(self.readers.len());
-                    let stream_guard = ReturnStreams {
-                        readers: &self.readers,
-                        streams: &mut streams,
-                    };
-                    for r in stream_guard.readers {
-                        stream_guard
-                            .streams
-                            .push(r.checkout_stream_raw(Some(&batch_cancel))?);
+                    for r in &self.readers {
+                        streams.push(r.checkout_stream(Some(&batch_cancel))?);
                     }
                     let mut state = init();
                     let mut local = Vec::new();
                     loop {
                         let task = &windows[idx];
                         let mut mws = MultiWindowStreams {
-                            streams: stream_guard.streams,
+                            streams: &mut streams,
                             task,
                         };
                         match f(&mut state, task, &mut mws) {
@@ -511,10 +505,7 @@ impl MultiBamReader {
                             }
                         }
                         if batch_cancel.is_cancelled()
-                            || stream_guard
-                                .readers
-                                .iter()
-                                .any(|r| r.cancel_token().is_cancelled())
+                            || self.readers.iter().any(|r| r.cancel_token().is_cancelled())
                         {
                             break;
                         }
@@ -576,21 +567,12 @@ impl MultiBamReader {
             || {
                 let mut streams = Vec::with_capacity(self.readers.len());
                 for r in &self.readers {
-                    streams.push(r.checkout_stream_raw(Some(&batch_cancel))?);
+                    streams.push(r.checkout_stream(Some(&batch_cancel))?);
                 }
-                Ok((
-                    init(),
-                    ReturnOwnedStreams {
-                        readers: &self.readers,
-                        streams,
-                    },
-                ))
+                Ok((init(), streams))
             },
-            |(state, owned), task| {
-                let mut mws = MultiWindowStreams {
-                    streams: &mut owned.streams,
-                    task,
-                };
+            |(state, streams), task| {
+                let mut mws = MultiWindowStreams { streams, task };
                 producer(state, task, &mut mws)
             },
             consumer,
@@ -671,14 +653,8 @@ impl MultiBamReader {
                         return Ok(Vec::new());
                     }
                     let mut streams = Vec::with_capacity(num_bams);
-                    let stream_guard = ReturnStreams {
-                        readers: &self.readers,
-                        streams: &mut streams,
-                    };
-                    for r in stream_guard.readers {
-                        stream_guard
-                            .streams
-                            .push(r.checkout_stream_raw(Some(&batch_cancel))?);
+                    for r in &self.readers {
+                        streams.push(r.checkout_stream(Some(&batch_cancel))?);
                     }
                     let mut engines = Vec::with_capacity(num_bams);
                     let engine_guard = ReturnEngines {
@@ -697,7 +673,7 @@ impl MultiBamReader {
                         let task = &windows[w_idx];
                         let res = run_multi_pileup_window(
                             task,
-                            stream_guard.streams,
+                            &mut streams,
                             engine_guard.engines,
                             &mut cursors,
                             config,
@@ -712,10 +688,7 @@ impl MultiBamReader {
                             }
                         }
                         if batch_cancel.is_cancelled()
-                            || stream_guard
-                                .readers
-                                .iter()
-                                .any(|r| r.cancel_token().is_cancelled())
+                            || self.readers.iter().any(|r| r.cancel_token().is_cancelled())
                         {
                             break;
                         }
@@ -748,9 +721,15 @@ impl MultiBamReader {
     /// lockstep across all attached BAMs, coalescing nearby sites sharing BGZF blocks and jumping
     /// over gap coordinates without stepping intervening bases.
     ///
-    /// Returns per-task accumulators sorted in deterministic genomic order. Unlike
-    /// [`Self::par_pileup_windows`], callers can pass raw 1-bp VCF coordinates directly without
-    /// manual batching.
+    /// Returns per-task accumulators sorted in deterministic genomic order.
+    ///
+    /// # When to Use
+    ///
+    /// Intended for synchronized Tumor/Normal or joint multi-sample calling where all BAMs must
+    /// be stepped in lockstep at shared loci (note `col.sample(b)` returns a zero-depth column for
+    /// samples lacking coverage at a site). For independent N-BAM cohorts processed separately,
+    /// prefer [`ParallelReader::par_pileup_sites_fold`](crate::ParallelReader::par_pileup_sites_fold)
+    /// across `readers.par_iter()` inside one shared `rayon::ThreadPool`.
     pub fn par_pileup_sites<T, Init, F>(
         &self,
         sites: &[Region],
@@ -798,14 +777,8 @@ impl MultiBamReader {
                         return Ok(Vec::new());
                     }
                     let mut streams = Vec::with_capacity(num_bams);
-                    let stream_guard = ReturnStreams {
-                        readers: &self.readers,
-                        streams: &mut streams,
-                    };
-                    for r in stream_guard.readers {
-                        stream_guard
-                            .streams
-                            .push(r.checkout_stream_raw(Some(&batch_cancel))?);
+                    for r in &self.readers {
+                        streams.push(r.checkout_stream(Some(&batch_cancel))?);
                     }
                     let mut engines = Vec::with_capacity(num_bams);
                     let engine_guard = ReturnEngines {
@@ -824,7 +797,7 @@ impl MultiBamReader {
                         let task = &tasks[w_idx];
                         let res = run_multi_pileup_sites(
                             task,
-                            stream_guard.streams,
+                            &mut streams,
                             engine_guard.engines,
                             &mut cursors,
                             config,
@@ -839,10 +812,7 @@ impl MultiBamReader {
                             }
                         }
                         if batch_cancel.is_cancelled()
-                            || stream_guard
-                                .readers
-                                .iter()
-                                .any(|r| r.cancel_token().is_cancelled())
+                            || self.readers.iter().any(|r| r.cancel_token().is_cancelled())
                         {
                             break;
                         }
@@ -950,7 +920,6 @@ impl MultiBamReader {
             est_bytes: u64,
         }
 
-        let mut raw_tiles: Vec<RawMultiTile> = Vec::new();
         let push_raw_tile = |tiles: &mut Vec<RawMultiTile>,
                              primary_tid: usize,
                              reference_name: &BString,
@@ -1002,12 +971,13 @@ impl MultiBamReader {
             Ok(())
         };
 
-        for ContigSites {
-            primary_tid,
-            reference_name: contig_name,
-            intervals,
-        } in by_contig
-        {
+        let build_contig_tiles = |ContigSites {
+                                      primary_tid,
+                                      reference_name: contig_name,
+                                      intervals,
+                                  }: ContigSites|
+         -> io::Result<Vec<RawMultiTile>> {
+            let mut local_tiles = Vec::new();
             let per_bam_tids: Vec<Option<usize>> = self
                 .readers
                 .iter()
@@ -1050,7 +1020,7 @@ impl MultiBamReader {
                             let qs = pos_or_err(slice.first().map(|t| t.0).unwrap_or(1))?;
                             let qe = pos_or_err(slice.iter().map(|t| t.1).max().unwrap_or(1))?;
                             push_raw_tile(
-                                &mut raw_tiles,
+                                &mut local_tiles,
                                 primary_tid,
                                 &contig_name,
                                 &per_bam_tids,
@@ -1061,7 +1031,7 @@ impl MultiBamReader {
                         }
                     } else {
                         push_raw_tile(
-                            &mut raw_tiles,
+                            &mut local_tiles,
                             primary_tid,
                             &contig_name,
                             &per_bam_tids,
@@ -1100,7 +1070,7 @@ impl MultiBamReader {
                     )?;
                     for (ss, se) in subs {
                         push_raw_tile(
-                            &mut raw_tiles,
+                            &mut local_tiles,
                             primary_tid,
                             &contig_name,
                             &per_bam_tids,
@@ -1111,7 +1081,28 @@ impl MultiBamReader {
                     }
                 }
             }
-        }
+            Ok(local_tiles)
+        };
+
+        let raw_tiles: Vec<RawMultiTile> = if by_contig.len() >= 2 && num_bams >= 2 {
+            let run = || {
+                by_contig
+                    .into_par_iter()
+                    .map(build_contig_tiles)
+                    .collect::<io::Result<Vec<_>>>()
+            };
+            let per_contig = match self.readers.iter().find_map(ParallelReader::pool_ref) {
+                Some(pool) => pool.install(run),
+                None => run(),
+            }?;
+            per_contig.into_iter().flatten().collect()
+        } else {
+            let mut out = Vec::new();
+            for cs in by_contig {
+                out.extend(build_contig_tiles(cs)?);
+            }
+            out
+        };
 
         if raw_tiles.is_empty() {
             return Ok(Vec::new());
@@ -1260,32 +1251,6 @@ struct MultiSiteTask {
     max_target_end: usize,
     per_bam: Vec<PerBamWindow>,
     estimated_comp_bytes: u64,
-}
-
-struct ReturnStreams<'a, 'b> {
-    readers: &'a [ParallelReader],
-    streams: &'b mut Vec<BlockStream>,
-}
-
-impl Drop for ReturnStreams<'_, '_> {
-    fn drop(&mut self) {
-        for (reader, stream) in self.readers.iter().zip(self.streams.drain(..)) {
-            reader.release_stream(stream);
-        }
-    }
-}
-
-struct ReturnOwnedStreams<'a> {
-    readers: &'a [ParallelReader],
-    streams: Vec<BlockStream>,
-}
-
-impl Drop for ReturnOwnedStreams<'_> {
-    fn drop(&mut self) {
-        for (reader, stream) in self.readers.iter().zip(self.streams.drain(..)) {
-            reader.release_stream(stream);
-        }
-    }
 }
 
 struct ReturnEngines<'b> {

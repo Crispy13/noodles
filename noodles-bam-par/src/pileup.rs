@@ -8,13 +8,14 @@ use noodles_core::Position;
 use crate::{
     RawRecord,
     block_stream::BlockStream,
-    ext::alignment_span_fast_bytes,
+    ext::{
+        BAM_BASE_LUT, alignment_span_fast_bytes, decode_bam_sequence_into,
+        decode_bam_sequence_string_into,
+    },
     planner::{RegionTask, TargetRegion, WindowTask},
     raw_record::RawRecord as RawRecordExt,
     reader::stream_task_raw_bytes,
 };
-
-const BAM_BASE_LUT: [u8; 16] = *b"=ACMGRSVTWYHKDBN";
 
 const SEG_FLAG_DEL: u8 = 1 << 0;
 const SEG_FLAG_REFSKIP: u8 = 1 << 1;
@@ -30,7 +31,7 @@ const INDEL_DEL: u8 = 2;
 
 const SLAB_COMPACT_THRESHOLD: usize = 256 * 1024;
 const SLAB_MAX_RETAINED_CAP: usize = 16 * 1024 * 1024;
-const MAX_THREAD_LOCAL_ENGINES: usize = 4;
+const MAX_THREAD_LOCAL_ENGINES: usize = 32;
 
 #[inline(always)]
 fn slab_slice(slab: &[u8], raw_offset: u32) -> &[u8] {
@@ -242,6 +243,70 @@ impl<'a> PileupSegment<'a> {
     #[inline(always)]
     pub fn raw_bytes(&self) -> &'a [u8] {
         slab_slice(self.slab, self.entry.raw_offset)
+    }
+
+    /// Returns the raw zero-copy read name bytes without the trailing NUL directly from the slab.
+    #[inline]
+    pub fn raw_name_bytes(&self) -> &'a [u8] {
+        let raw = self.raw_bytes();
+        let l_read_name = usize::from(raw.get(8).copied().unwrap_or(0));
+        if l_read_name == 0 {
+            return &[];
+        }
+        raw.get(32..32 + l_read_name - 1).unwrap_or(&[])
+    }
+
+    /// Returns the raw Phred base quality bytes (`0..=93` or `0xFF` missing) directly from the slab.
+    #[inline]
+    pub fn quality_scores_bytes(&self) -> &'a [u8] {
+        let raw = self.raw_bytes();
+        if raw.len() < 32 {
+            return &[];
+        }
+        let l_read_name = usize::from(raw[8]);
+        let n_cigar_op = usize::from(u16::from_le_bytes([raw[12], raw[13]]));
+        let l_seq = i32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]);
+        if l_seq <= 0 {
+            return &[];
+        }
+        let l_seq = l_seq as usize;
+        let qual_start = 32 + l_read_name + n_cigar_op * 4 + l_seq.div_ceil(2);
+        raw.get(qual_start..qual_start + l_seq).unwrap_or(&[])
+    }
+
+    #[inline(always)]
+    fn packed_sequence_slice(&self) -> (&'a [u8], usize) {
+        let raw = self.raw_bytes();
+        if raw.len() < 32 {
+            return (&[], 0);
+        }
+        let l_read_name = usize::from(raw[8]);
+        let n_cigar_op = usize::from(u16::from_le_bytes([raw[12], raw[13]]));
+        let l_seq = i32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]);
+        if l_seq <= 0 {
+            return (&[], 0);
+        }
+        let l_seq = l_seq as usize;
+        let seq_start = 32 + l_read_name + n_cigar_op * 4;
+        let packed = raw
+            .get(seq_start..seq_start + l_seq.div_ceil(2))
+            .unwrap_or(&[]);
+        (packed, l_seq)
+    }
+
+    /// Batch-decodes this read's full sequence as uppercase ASCII directly from the slab into `dst`.
+    #[inline]
+    pub fn decode_sequence_into(&self, dst: &mut Vec<u8>) {
+        let (packed, l_seq) = self.packed_sequence_slice();
+        decode_bam_sequence_into(packed, l_seq, dst);
+    }
+
+    /// Batch-decodes this read's full sequence into an existing `String` buffer directly from the
+    /// slab without reallocation once warmed up.
+    #[inline]
+    pub fn decode_sequence_string_into(&self, dst: &mut String) {
+        let (packed, l_seq) = self.packed_sequence_slice();
+        decode_bam_sequence_string_into(packed, l_seq, dst);
     }
 
     /// Copies this read's validated binary record bytes into an owned [`RawRecord`].

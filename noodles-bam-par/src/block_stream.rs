@@ -1,6 +1,14 @@
 //! Zero-copy per-worker BGZF block streamer (`Pread` and optional Unix `Mmap`).
 
-use std::{fs::File, io, sync::Arc};
+use std::{
+    cell::RefCell,
+    fs::File,
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use libdeflater::{Crc, Decompressor};
 use noodles_bam::RecordRef;
@@ -19,6 +27,9 @@ pub(crate) const MIN_BAM_RECORD_SIZE: usize = 32;
 pub(crate) const MAX_SANE_BAM_RECORD_SIZE: usize = 512 * 1024 * 1024;
 const BLOCK_CACHE_SLOTS: usize = 4;
 const PROGRESS_FLUSH_BLOCKS: u64 = 16;
+const MAX_THREAD_LOCAL_STREAMS: usize = 32;
+
+static NEXT_SOURCE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Compressed file I/O strategy used by [`BlockStream`] and [`ParallelReader`](crate::ParallelReader).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -122,11 +133,13 @@ impl Drop for MappedFile {
 #[derive(Clone, Debug)]
 pub(crate) enum BlockSource {
     File {
+        source_id: u64,
         file: Arc<File>,
         file_len: u64,
     },
     #[cfg(unix)]
     Mmap {
+        source_id: u64,
         mapped: Arc<MappedFile>,
         file_len: u64,
     },
@@ -134,19 +147,41 @@ pub(crate) enum BlockSource {
 
 impl BlockSource {
     pub(crate) fn open(file: Arc<File>, file_len: u64, mode: IoMode) -> io::Result<Self> {
+        let source_id = NEXT_SOURCE_ID.fetch_add(1, Ordering::Relaxed);
         match mode {
-            IoMode::Pread => Ok(Self::File { file, file_len }),
+            IoMode::Pread => Ok(Self::File {
+                source_id,
+                file,
+                file_len,
+            }),
             IoMode::Mmap => {
                 #[cfg(unix)]
                 {
                     let mapped = Arc::new(MappedFile::new(&file, file_len)?);
-                    Ok(Self::Mmap { mapped, file_len })
+                    Ok(Self::Mmap {
+                        source_id,
+                        mapped,
+                        file_len,
+                    })
                 }
                 #[cfg(not(unix))]
                 {
-                    Ok(Self::File { file, file_len })
+                    Ok(Self::File {
+                        source_id,
+                        file,
+                        file_len,
+                    })
                 }
             }
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn id(&self) -> u64 {
+        match self {
+            Self::File { source_id, .. } => *source_id,
+            #[cfg(unix)]
+            Self::Mmap { source_id, .. } => *source_id,
         }
     }
 
@@ -402,12 +437,86 @@ pub struct BlockStream {
     uoffset: usize,
     block_loaded: bool,
     spill_buf: Vec<u8>,
-    decompressor: Decompressor,
+    decompressor: Option<Decompressor>,
+    return_to_tls: bool,
+}
+
+struct StreamBuffers {
+    source_id: u64,
+    comp_buf: Vec<u8>,
+    comp_file_pos: u64,
+    comp_valid: usize,
+    cache: [CachedBlock; BLOCK_CACHE_SLOTS],
+    active_slot: usize,
+    cache_clock: u64,
+    block_loaded: bool,
+    spill_buf: Vec<u8>,
+    decompressor: Option<Decompressor>,
+}
+
+thread_local! {
+    static LOCAL_STREAM_BUFFERS: RefCell<Vec<StreamBuffers>> = const { RefCell::new(Vec::new()) };
+}
+
+fn checkout_local_stream_buffers(source_id: u64) -> Option<StreamBuffers> {
+    LOCAL_STREAM_BUFFERS
+        .try_with(|cell| {
+            cell.try_borrow_mut().ok().and_then(|mut v| {
+                if let Some(pos) = v.iter().rposition(|b| b.source_id == source_id) {
+                    Some(v.swap_remove(pos))
+                } else {
+                    v.pop()
+                }
+            })
+        })
+        .ok()
+        .flatten()
+}
+
+fn return_local_stream_buffers(bufs: StreamBuffers) {
+    let _ = LOCAL_STREAM_BUFFERS.try_with(|cell| {
+        if let Ok(mut v) = cell.try_borrow_mut()
+            && v.len() < MAX_THREAD_LOCAL_STREAMS
+        {
+            v.push(bufs);
+        }
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn clear_local_stream_buffers() {
+    let _ = LOCAL_STREAM_BUFFERS.try_with(|cell| {
+        if let Ok(mut v) = cell.try_borrow_mut() {
+            v.clear();
+        }
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn local_stream_buffer_count() -> usize {
+    LOCAL_STREAM_BUFFERS
+        .try_with(|cell| cell.try_borrow().map_or(0, |v| v.len()))
+        .unwrap_or(0)
 }
 
 impl Drop for BlockStream {
     fn drop(&mut self) {
         self.flush_progress();
+        if self.return_to_tls {
+            let bufs = StreamBuffers {
+                source_id: self.source.id(),
+                comp_buf: std::mem::take(&mut self.comp_buf),
+                comp_file_pos: self.comp_file_pos,
+                comp_valid: self.comp_valid,
+                cache: std::mem::take(&mut self.cache),
+                active_slot: self.active_slot,
+                cache_clock: self.cache_clock,
+                block_loaded: self.block_loaded,
+                spill_buf: std::mem::take(&mut self.spill_buf),
+                decompressor: self.decompressor.take(),
+            };
+            return_local_stream_buffers(bufs);
+        }
     }
 }
 
@@ -473,7 +582,83 @@ impl BlockStream {
             uoffset: 0,
             block_loaded: false,
             spill_buf: Vec::with_capacity(4096),
-            decompressor: Decompressor::new(),
+            decompressor: Some(Decompressor::new()),
+            return_to_tls: false,
+        })
+    }
+
+    pub(crate) fn checkout_from_tls(
+        source: BlockSource,
+        verify_crc: bool,
+        filter: RecordFilter,
+        cancel: Option<CancelToken>,
+        call_cancel: Option<CancelToken>,
+        progress: Option<Arc<Progress>>,
+    ) -> io::Result<Self> {
+        let file_len = source.file_len();
+        let src_id = source.id();
+        let mut bufs = match checkout_local_stream_buffers(src_id) {
+            Some(mut b) => {
+                if b.source_id != src_id {
+                    b.source_id = src_id;
+                    b.comp_file_pos = 0;
+                    b.comp_valid = 0;
+                    b.active_slot = 0;
+                    b.block_loaded = false;
+                    for slot in &mut b.cache {
+                        slot.valid = false;
+                    }
+                }
+                if !source.is_mmap() && b.comp_buf.len() < COMP_READAHEAD_BYTES {
+                    b.comp_buf.resize(COMP_READAHEAD_BYTES, 0);
+                }
+                b
+            }
+            None => StreamBuffers {
+                source_id: src_id,
+                comp_buf: if source.is_mmap() {
+                    Vec::new()
+                } else {
+                    vec![0u8; COMP_READAHEAD_BYTES]
+                },
+                comp_file_pos: 0,
+                comp_valid: 0,
+                cache: Default::default(),
+                active_slot: 0,
+                cache_clock: 0,
+                block_loaded: false,
+                spill_buf: Vec::with_capacity(4096),
+                decompressor: Some(Decompressor::new()),
+            },
+        };
+        if bufs.decompressor.is_none() {
+            bufs.decompressor = Some(Decompressor::new());
+        }
+        Ok(Self {
+            source,
+            file_len,
+            verify_crc,
+            filter,
+            cancel,
+            call_cancel,
+            progress,
+            pending_comp_bytes: 0,
+            pending_uncomp_bytes: 0,
+            pending_blocks: 0,
+            pending_cache_hits: 0,
+            pending_passed: 0,
+            pending_filtered: 0,
+            comp_buf: bufs.comp_buf,
+            comp_file_pos: bufs.comp_file_pos,
+            comp_valid: bufs.comp_valid,
+            cache: bufs.cache,
+            active_slot: bufs.active_slot,
+            cache_clock: bufs.cache_clock,
+            uoffset: 0,
+            block_loaded: bufs.block_loaded,
+            spill_buf: bufs.spill_buf,
+            decompressor: bufs.decompressor,
+            return_to_tls: true,
         })
     }
 
@@ -500,11 +685,6 @@ impl BlockStream {
     /// Attaches a cooperative [`CancelToken`].
     pub fn set_cancel(&mut self, cancel: Option<CancelToken>) {
         self.cancel = cancel;
-    }
-
-    #[inline]
-    pub(crate) fn set_call_cancel(&mut self, cancel: Option<CancelToken>) {
-        self.call_cancel = cancel;
     }
 
     /// Attaches a shared [`Progress`] counter updated once per BGZF block.
@@ -1126,6 +1306,13 @@ impl BlockStream {
             self.cache[victim].data.resize(MAX_BGZF_BLOCK_SIZE, 0);
         }
 
+        if !self.source.is_mmap() {
+            if self.comp_buf.len() < COMP_READAHEAD_BYTES {
+                self.comp_buf.resize(COMP_READAHEAD_BYTES, 0);
+            }
+            self.ensure_comp_window(coffset, end_hint_c)?;
+        }
+        let decomp = self.decompressor.get_or_insert_with(Decompressor::new);
         let (block_total, isize) = match &self.source {
             #[cfg(unix)]
             BlockSource::Mmap { mapped, .. } => {
@@ -1133,19 +1320,18 @@ impl BlockStream {
                 inflate_bgzf_slice(
                     slice,
                     coffset,
-                    &mut self.decompressor,
+                    decomp,
                     &mut self.cache[victim].data,
                     self.verify_crc,
                 )?
             }
             BlockSource::File { .. } => {
-                self.ensure_comp_window(coffset, end_hint_c)?;
                 let buf_off = (coffset - self.comp_file_pos) as usize;
                 let slice = &self.comp_buf[buf_off..self.comp_valid];
                 inflate_bgzf_slice(
                     slice,
                     coffset,
-                    &mut self.decompressor,
+                    decomp,
                     &mut self.cache[victim].data,
                     self.verify_crc,
                 )?

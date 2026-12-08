@@ -6,7 +6,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -36,8 +36,6 @@ use crate::{
     progress::{CancelToken, Progress},
     sync::plan_unindexed_range,
 };
-
-const MAX_POOLED_WORKERS: usize = 32;
 
 /// Builder for configuring a [`ParallelReader`].
 #[derive(Debug)]
@@ -238,29 +236,7 @@ impl ParallelReaderBuilder {
             cancel_token: self.cancel_token.unwrap_or_default(),
             progress: self.progress,
             pool,
-            stream_pool: Mutex::new(Vec::new()),
         })
-    }
-}
-
-pub(crate) struct PooledStream<'a> {
-    pool: &'a Mutex<Vec<BlockStream>>,
-    default_filter: RecordFilter,
-    stream: Option<BlockStream>,
-}
-
-impl PooledStream<'_> {
-    #[inline]
-    pub(crate) fn get_mut(&mut self) -> &mut BlockStream {
-        self.stream.as_mut().expect("pooled stream present")
-    }
-}
-
-impl Drop for PooledStream<'_> {
-    fn drop(&mut self) {
-        if let Some(stream) = self.stream.take() {
-            ParallelReader::return_stream_raw(self.pool, self.default_filter, stream);
-        }
     }
 }
 
@@ -319,7 +295,6 @@ pub struct ParallelReader {
     cancel_token: CancelToken,
     progress: Option<Arc<Progress>>,
     pool: Option<Arc<rayon::ThreadPool>>,
-    stream_pool: Mutex<Vec<BlockStream>>,
 }
 
 impl fmt::Debug for ParallelReader {
@@ -443,6 +418,7 @@ impl ParallelReader {
         (self.filter.exclude_flags & Flags::UNMAPPED.bits()) != 0
     }
 
+    #[cfg(test)]
     pub(crate) fn make_worker_stream(
         &self,
         call_cancel: Option<&CancelToken>,
@@ -457,53 +433,18 @@ impl ParallelReader {
         )
     }
 
-    pub(crate) fn checkout_stream_raw(
-        &self,
-        call_cancel: Option<&CancelToken>,
-    ) -> io::Result<BlockStream> {
-        let popped = self
-            .stream_pool
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop();
-        match popped {
-            Some(mut s) => {
-                s.set_call_cancel(call_cancel.cloned());
-                s.set_filter(self.filter);
-                Ok(s)
-            }
-            None => self.make_worker_stream(call_cancel),
-        }
-    }
-
-    pub(crate) fn return_stream_raw(
-        pool: &Mutex<Vec<BlockStream>>,
-        default_filter: RecordFilter,
-        mut stream: BlockStream,
-    ) {
-        stream.flush_progress();
-        stream.set_call_cancel(None);
-        stream.set_filter(default_filter);
-        let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.len() < MAX_POOLED_WORKERS {
-            guard.push(stream);
-        }
-    }
-
-    pub(crate) fn release_stream(&self, stream: BlockStream) {
-        Self::return_stream_raw(&self.stream_pool, self.filter, stream);
-    }
-
     pub(crate) fn checkout_stream(
         &self,
         call_cancel: Option<&CancelToken>,
-    ) -> io::Result<PooledStream<'_>> {
-        let stream = self.checkout_stream_raw(call_cancel)?;
-        Ok(PooledStream {
-            pool: &self.stream_pool,
-            default_filter: self.filter,
-            stream: Some(stream),
-        })
+    ) -> io::Result<BlockStream> {
+        BlockStream::checkout_from_tls(
+            self.source.clone(),
+            self.verify_crc,
+            self.filter,
+            Some(self.cancel_token.clone()),
+            call_cancel.cloned(),
+            self.progress.clone(),
+        )
     }
 
     fn pool_num_threads(&self) -> usize {
@@ -581,7 +522,7 @@ impl ParallelReader {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run_pooled_tasks<T, Init, Work, RunTask>(
+    fn run_pooled_workers<W, R, Init, RunTask, Finish>(
         &self,
         len: usize,
         single_prefix: usize,
@@ -589,17 +530,14 @@ impl ParallelReader {
         with_engine: bool,
         call_cancel: &CancelToken,
         run_task: RunTask,
-    ) -> io::Result<Vec<(usize, T)>>
+        finish: Finish,
+    ) -> io::Result<Vec<R>>
     where
-        T: Send,
-        Init: Fn() -> Work + Sync,
-        RunTask: Fn(
-                &mut Work,
-                Option<&mut PileupEngine>,
-                &mut BlockStream,
-                usize,
-            ) -> io::Result<(usize, T)>
-            + Sync,
+        R: Send,
+        Init: Fn() -> W + Sync,
+        RunTask:
+            Fn(&mut W, Option<&mut PileupEngine>, &mut BlockStream, usize) -> io::Result<()> + Sync,
+        Finish: Fn(W) -> R + Sync,
     {
         if len == 0 {
             return Ok(Vec::new());
@@ -624,34 +562,29 @@ impl ParallelReader {
         let per_worker = self.install(|| {
             (0..n_workers)
                 .into_par_iter()
-                .map(|_| -> io::Result<Vec<(usize, T)>> {
+                .map(|_| -> io::Result<Option<R>> {
                     if self.cancel_token.is_cancelled() || call_cancel.is_cancelled() {
-                        return Ok(Vec::new());
+                        return Ok(None);
                     }
                     let Some((mut start, mut end)) = claim_slice() else {
-                        return Ok(Vec::new());
+                        return Ok(None);
                     };
-                    let mut stream_guard = self.checkout_stream(Some(call_cancel))?;
+                    let mut stream = self.checkout_stream(Some(call_cancel))?;
                     let mut engine_guard = with_engine.then(checkout_local_pileup_engine);
                     let mut state = init();
-                    let mut local = Vec::new();
                     loop {
                         for idx in start..end {
                             if call_cancel.is_cancelled() {
                                 break;
                             }
-                            let res = run_task(
+                            if let Err(e) = run_task(
                                 &mut state,
                                 engine_guard.as_mut().map(LocalPileupEngine::get_mut),
-                                stream_guard.get_mut(),
+                                &mut stream,
                                 idx,
-                            );
-                            match res {
-                                Ok(item) => local.push(item),
-                                Err(e) => {
-                                    call_cancel.cancel();
-                                    return Err(e);
-                                }
+                            ) {
+                                call_cancel.cancel();
+                                return Err(e);
                             }
                         }
                         if self.cancel_token.is_cancelled() || call_cancel.is_cancelled() {
@@ -662,10 +595,48 @@ impl ParallelReader {
                         };
                         (start, end) = next_slice;
                     }
-                    Ok(local)
+                    Ok(Some(finish(state)))
                 })
                 .collect::<io::Result<Vec<_>>>()
         })?;
+
+        Ok(per_worker.into_iter().flatten().collect())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_pooled_tasks<T, Init, Work, RunTask>(
+        &self,
+        len: usize,
+        single_prefix: usize,
+        init: &Init,
+        with_engine: bool,
+        call_cancel: &CancelToken,
+        run_task: RunTask,
+    ) -> io::Result<Vec<(usize, T)>>
+    where
+        T: Send,
+        Init: Fn() -> Work + Sync,
+        RunTask: Fn(
+                &mut Work,
+                Option<&mut PileupEngine>,
+                &mut BlockStream,
+                usize,
+            ) -> io::Result<(usize, T)>
+            + Sync,
+    {
+        let per_worker = self.run_pooled_workers(
+            len,
+            single_prefix,
+            &|| (init(), Vec::new()),
+            with_engine,
+            call_cancel,
+            |(state, local), engine, stream, idx| {
+                let item = run_task(state, engine, stream, idx)?;
+                local.push(item);
+                Ok(())
+            },
+            |(_, local)| local,
+        )?;
 
         let total: usize = per_worker.iter().map(Vec::len).sum();
         let mut out = Vec::with_capacity(total);
@@ -995,7 +966,7 @@ impl ParallelReader {
         let call_cancel = CancelToken::new();
         self.install(|| {
             work.into_par_iter().with_max_len(1).try_for_each_init(
-                || Option::<PooledStream<'_>>::None,
+                || Option::<BlockStream>::None,
                 |stream_opt, (task, slice)| -> io::Result<()> {
                     if self.cancel_token.is_cancelled() || call_cancel.is_cancelled() {
                         return Ok(());
@@ -1003,10 +974,7 @@ impl ParallelReader {
                     if stream_opt.is_none() {
                         *stream_opt = Some(self.checkout_stream(Some(&call_cancel))?);
                     }
-                    let stream = stream_opt
-                        .as_mut()
-                        .expect("checked-out stream present")
-                        .get_mut();
+                    let stream = stream_opt.as_mut().expect("checked-out stream present");
                     let (win_start, win_end) = task.emit_range();
                     let fetch_end_bp = task.fetch_interval.end().map_or(win_end, |p| p.get());
                     if let Err(e) = stream_task_raw_bytes(
@@ -1191,6 +1159,55 @@ impl ParallelReader {
         Ok(results.into_iter().map(|(_, v)| v).collect())
     }
 
+    /// Like [`Self::par_pileup_windows`], keeping **one** reusable accumulator `T` per Rayon
+    /// worker thread across all windows processed by that thread (returned in worker order).
+    ///
+    /// Initializing once per thread (`<= n_threads` accumulators total instead of one per window)
+    /// lets callers reuse heap buffers inside `T` across windows and eliminates per-task cross-thread
+    /// allocations and drops.
+    pub fn par_pileup_windows_fold<T, Init, F>(
+        &self,
+        regions: Option<&[Region]>,
+        config: PileupConfig,
+        init: Init,
+        f: F,
+    ) -> io::Result<Vec<T>>
+    where
+        T: Send,
+        Init: Fn() -> T + Sync,
+        F: Fn(&mut T, &WindowTask, PileupColumn<'_>) -> io::Result<()> + Sync,
+    {
+        let index = self.require_index()?;
+        if self.cancel_token.is_cancelled() {
+            return Ok(Vec::new());
+        }
+        self.source.advise_sequential();
+        let (windows, single_prefix) = self.install(|| {
+            plan_windows_all(
+                &self.header,
+                index,
+                regions,
+                self.plan_config,
+                !config.skip_empty,
+                self.excludes_unmapped(),
+            )
+        })?;
+        let call_cancel = CancelToken::new();
+        self.run_pooled_workers(
+            windows.len(),
+            single_prefix,
+            &init,
+            true,
+            &call_cancel,
+            |acc, engine_opt, stream, i| {
+                let task = &windows[i];
+                let engine = engine_opt.expect("pileup engine pooled");
+                engine.run_window(task, stream, config, |col| f(acc, task, col))
+            },
+            std::convert::identity,
+        )
+    }
+
     /// Streams per-base [`PileupColumn`]s only at the requested target `sites` in parallel,
     /// coalescing nearby sites via [`crate::plan_regions`] and jumping directly across gap coordinates.
     ///
@@ -1257,6 +1274,57 @@ impl ParallelReader {
         Ok(results.into_iter().map(|(_, v)| v).collect())
     }
 
+    /// Like [`Self::par_pileup_sites`], keeping **one** reusable accumulator `T` per Rayon worker
+    /// thread across all site tasks claimed by that thread (returned in worker order).
+    ///
+    /// Ideal for high-thread N-BAM cohorts or downstream reductions (maps/reducers) that reuse
+    /// per-worker scratch buffers (e.g., `Vec<u8>` sequence buffers for
+    /// [`crate::PileupSegment::decode_sequence_into`]) without allocating and dropping one output
+    /// `Vec` per task across threads.
+    pub fn par_pileup_sites_fold<T, Init, F>(
+        &self,
+        sites: &[Region],
+        config: PileupConfig,
+        init: Init,
+        f: F,
+    ) -> io::Result<Vec<T>>
+    where
+        T: Send,
+        Init: Fn() -> T + Sync,
+        F: Fn(&mut T, PileupColumn<'_>) -> io::Result<()> + Sync,
+    {
+        let index = self.require_index()?;
+        if self.cancel_token.is_cancelled() || sites.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.source.advise_random();
+        let (tasks, single_prefix) = self.install(|| {
+            plan_regions_for_sites_with_filter(
+                &self.header,
+                index,
+                sites,
+                self.plan_config,
+                self.excludes_unmapped(),
+                !config.skip_empty,
+                self.adaptive_min_tasks(),
+            )
+        })?;
+        let call_cancel = CancelToken::new();
+        self.run_pooled_workers(
+            tasks.len(),
+            single_prefix,
+            &init,
+            true,
+            &call_cancel,
+            |acc, engine_opt, stream, i| {
+                let task = &tasks[i];
+                let engine = engine_opt.expect("pileup engine pooled");
+                engine.run_region_task_sites(task, stream, config, |col| f(acc, col))
+            },
+            std::convert::identity,
+        )
+    }
+
     /// Streams whole-file chunks in parallel and delivers outputs to `consumer(chunk_idx, item)`
     /// in **strict file order** while buffering at most `max_in_flight` results.
     pub fn par_chunks_ordered<S, T, Init, Prod, Cons>(
@@ -1287,9 +1355,9 @@ impl ParallelReader {
                 self.checkout_stream(Some(&call_cancel))
                     .map(|stream| (init(), stream))
             },
-            |(state, stream_guard), chunk| {
+            |(state, stream), chunk| {
                 let mut cs = ChunkStream {
-                    stream: stream_guard.get_mut(),
+                    stream,
                     chunk: *chunk,
                 };
                 producer(state, &mut cs)
@@ -1470,11 +1538,8 @@ impl ParallelReader {
                 self.checkout_stream(Some(&call_cancel))
                     .map(|stream| (init(), stream))
             },
-            |(state, stream_guard), task| {
-                let mut ws = WindowRecordStream {
-                    stream: stream_guard.get_mut(),
-                    task,
-                };
+            |(state, stream), task| {
+                let mut ws = WindowRecordStream { stream, task };
                 producer(state, task, &mut ws)
             },
             consumer,

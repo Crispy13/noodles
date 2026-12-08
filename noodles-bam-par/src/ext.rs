@@ -174,6 +174,50 @@ pub(crate) unsafe fn alignment_span_avx2(bytes: &[u8]) -> io::Result<Option<usiz
     Ok(if span == 0 { None } else { Some(span) })
 }
 
+pub(crate) const BAM_BASE_LUT: [u8; 16] = *b"=ACMGRSVTWYHKDBN";
+
+const BAM_BASE_PAIR_LUT: [[u8; 2]; 256] = {
+    let mut lut = [[0u8; 2]; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        lut[b] = [BAM_BASE_LUT[b >> 4], BAM_BASE_LUT[b & 0x0F]];
+        b += 1;
+    }
+    lut
+};
+
+/// Batch-decodes `base_count` BAM 4-bit packed bases into `dst` (replaced length = `base_count`)
+/// using a compile-time 2-base lookup table (`0` unsafe, `0` per-base heap allocations).
+#[inline]
+pub(crate) fn decode_bam_sequence_into(packed: &[u8], base_count: usize, dst: &mut Vec<u8>) {
+    dst.clear();
+    if base_count == 0 {
+        return;
+    }
+    let full_bytes = base_count / 2;
+    let needed_bytes = base_count.div_ceil(2);
+    if packed.len() < needed_bytes {
+        return;
+    }
+    dst.resize(base_count, 0);
+    let (pairs, rem) = dst.as_chunks_mut::<2>();
+    for (out_pair, &byte) in pairs.iter_mut().zip(&packed[..full_bytes]) {
+        *out_pair = BAM_BASE_PAIR_LUT[usize::from(byte)];
+    }
+    if let Some(last) = rem.first_mut() {
+        *last = BAM_BASE_LUT[usize::from(packed[full_bytes] >> 4)];
+    }
+}
+
+/// Batch-decodes `base_count` BAM 4-bit packed bases into an existing `String` buffer without
+/// reallocation once warmed up.
+#[inline]
+pub(crate) fn decode_bam_sequence_string_into(packed: &[u8], base_count: usize, dst: &mut String) {
+    let mut bytes = std::mem::take(dst).into_bytes();
+    decode_bam_sequence_into(packed, base_count, &mut bytes);
+    *dst = String::from_utf8(bytes).expect("BAM_BASE_LUT emits valid ASCII");
+}
+
 /// High-performance zero-allocation extensions on [`RecordRef`].
 ///
 /// Upstream `sam::alignment::Record::alignment_end` delegates through
@@ -224,6 +268,13 @@ pub trait RecordRefExt {
 
     /// Zero-copy float auxiliary tag lookup (`f` -> `f32`).
     fn aux_float(&self, tag: [u8; 2]) -> io::Result<Option<f32>>;
+
+    /// Batch-decodes the record sequence as uppercase ASCII into `dst` without iterator overhead.
+    fn decode_sequence_into(&self, dst: &mut Vec<u8>);
+
+    /// Batch-decodes the record sequence into an existing `String` without iterator overhead or
+    /// reallocation once warmed up.
+    fn decode_sequence_string_into(&self, dst: &mut String);
 }
 
 impl RecordRefExt for RecordRef<'_> {
@@ -277,5 +328,17 @@ impl RecordRefExt for RecordRef<'_> {
     #[inline]
     fn aux_float(&self, tag: [u8; 2]) -> io::Result<Option<f32>> {
         find_aux_float(self.data().as_bytes(), tag)
+    }
+
+    #[inline]
+    fn decode_sequence_into(&self, dst: &mut Vec<u8>) {
+        let seq = self.sequence();
+        decode_bam_sequence_into(seq.as_bytes(), seq.len(), dst);
+    }
+
+    #[inline]
+    fn decode_sequence_string_into(&self, dst: &mut String) {
+        let seq = self.sequence();
+        decode_bam_sequence_string_into(seq.as_bytes(), seq.len(), dst);
     }
 }

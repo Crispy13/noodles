@@ -159,10 +159,18 @@ fn public_api_end_to_end_contract() -> io::Result<()> {
 
     let site_cols: usize = reader
         .par_pileup_sites(&sites, reader.pileup_config(), Vec::new, |v, col| {
+            let mut seq_bytes = Vec::new();
+            let mut seq_string = String::new();
             for seg in col.segments() {
                 let raw_b = seg.raw_bytes();
                 let owned_raw = seg.to_raw_record();
                 assert_eq!(raw_b, owned_raw.as_bytes());
+                seg.decode_sequence_into(&mut seq_bytes);
+                seg.decode_sequence_string_into(&mut seq_string);
+                assert_eq!(seq_bytes, seq_string.as_bytes());
+                let rec_name: &[u8] = seg.record().name().unwrap().as_ref();
+                assert_eq!(seg.raw_name_bytes(), rec_name);
+                assert_eq!(seg.quality_scores_bytes().len(), seq_bytes.len());
             }
             v.push((col.pos(), col.aligned_depth()));
             Ok(())
@@ -176,6 +184,34 @@ fn public_api_end_to_end_contract() -> io::Result<()> {
         .map(|col| Ok((col.pos(), col.aligned_depth())))?
         .len();
     assert_eq!(site_cols, win_site_cols);
+
+    let fold_site_cols: usize = reader
+        .par_pileup_sites_fold(
+            &sites,
+            reader.pileup_config(),
+            || 0usize,
+            |cnt, _| {
+                *cnt += 1;
+                Ok(())
+            },
+        )?
+        .into_iter()
+        .sum();
+    assert_eq!(fold_site_cols, site_cols);
+
+    let fold_win_cols: usize = reader
+        .par_pileup_windows_fold(
+            Some(&sites),
+            reader.pileup_config(),
+            || 0usize,
+            |cnt, _, _| {
+                *cnt += 1;
+                Ok(())
+            },
+        )?
+        .into_iter()
+        .sum();
+    assert_eq!(fold_win_cols, win_site_cols);
 
     let rtasks = reader.plan_regions(&sites)?;
     let stasks = reader.plan_sites(&sites)?;

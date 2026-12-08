@@ -17,16 +17,16 @@
 | One large region (`pysam`-style column pileup) | `pileup` / `par_pileup` | Byte-balanced windows, 16B `SegmentEntry`, zero-copy `PileupSegment::raw_bytes` |
 | One large region (coverage depth only) | `par_depth` | Single dense `Vec<u32>` via in-place difference array (`O(N_reads + L)`), no active-read buffering |
 | Many BED intervals or batched VCF sites (counting bases/REF/ALT, skipping gaps) | `par_fetch_regions` | Byte-coalesced BGZF sweep, zero-copy `RecordRef`, skips gap bases |
-| Clustered VCF sites needing `PileupColumn` or full per-read materialization | `par_pileup_sites` | Incremental 64B `ActiveCursor` CIGAR walk, same-bin dedup, jumps gap bases |
-| Many batched regions needing full `PileupColumn` | `pileup_regions` / `par_pileup_windows` | One parallel pass over all batches (never loop `par_pileup`) |
-| Many independent BAMs over the same sites (N-BAM cohort) | `thread_pool(pool)` + `readers.par_iter()` | One shared Rayon pool across all BAMs with cross-BAM work-stealing |
-| Paired Tumor/Normal or cohort `mpileup` | `MultiBamReader::par_pileup` / `par_pileup_windows` / `par_pileup_sites` | Joint compressed-byte window balance across BAMs & site jumping |
+| Clustered VCF sites needing `PileupColumn` or full per-read materialization | `par_pileup_sites` / `par_pileup_sites_fold` | Incremental 64B `ActiveCursor` CIGAR walk, same-bin dedup, jumps gap bases, worker-scoped fold |
+| Many batched regions needing full `PileupColumn` | `pileup_regions` / `par_pileup_windows` / `par_pileup_windows_fold` | One parallel pass over all batches (never loop `par_pileup`) |
+| Many independent BAMs over the same sites (N-BAM cohort) | `thread_pool(pool)` + `readers.par_iter()` + `par_pileup_sites_fold` | One shared Rayon pool across all BAMs with TLS buffer reuse & cross-BAM work-stealing |
+| Paired Tumor/Normal or joint multi-sample `mpileup` | `MultiBamReader::par_pileup` / `par_pileup_windows` / `par_pileup_sites` | Joint compressed-byte window balance across BAMs & synchronized lockstep emission |
 
 > [!TIP]
 > **Avoid These Common Slow Patterns:**
-> 1. **Don't rebuild `ParallelReader` per query, and share ONE pool across N-BAM cohorts** — `open`/`build` parses `.bai`/`.csi` from disk and reusing readers keeps `BlockStream`/`PileupEngine` pools warm. Note that `.threads(N)` spawns a private pool per reader; for N concurrent BAMs, omit `.threads(N)` or pass `.thread_pool(Arc::clone(&pool))`, sort BAMs largest-first, and run `readers.par_iter()` inside that single pool.
-> 2. **Don't loop `reader.par_pileup(&batch)` or `reader.par_query(&batch)`** (`<16 kb` batches re-allocate buffers and get 0 intra-batch parallelism) → **Do** pass the full `&[Region]` slice once to `par_pileup_sites`, `par_fetch_regions`, or `par_pileup_windows`.
-> 3. **Pick `par_pileup_sites` for clustered materialization and `par_fetch_regions` for counting**, push `SECONDARY | SUPPLEMENTARY` / `.proper_pair()` filters into `RecordFilter`, keep CRC32 ON (`verify_crc(true)` default), and inspect coalescing/inflation with `reader.plan_sites(&sites)` + `PlanStats` + `Progress::snapshot()`.
+> 1. **Don't rebuild `ParallelReader` per query, and share ONE pool across N-BAM cohorts** — `open`/`build` parses `.bai`/`.csi` from disk and reusing readers keeps thread-local `BlockStream`/`PileupEngine` buffers warm without extra per-reader pool memory. Note that `.threads(N)` spawns a private pool per reader; for N concurrent BAMs, omit `.threads(N)` or pass `.thread_pool(Arc::clone(&pool))`, sort BAMs largest-first, and run `readers.par_iter()` inside that single pool so idle workers work-steal across BAMs.
+> 2. **Don't loop `reader.par_pileup(&batch)` or `reader.par_query(&batch)`** (`<16 kb` batches re-allocate buffers and get 0 intra-batch parallelism) → **Do** pass the entire `&[Region]` slice once to `par_pileup_sites_fold`, `par_pileup_sites`, `par_fetch_regions`, or `par_pileup_windows`.
+> 3. **Reuse worker scratch (`par_pileup_sites_fold` + `decode_sequence_into`) & consider `mimalloc` at `16T–24T+`** — For full per-read materialization across millions of reads, prefer `par_pileup_sites_fold` + `PileupSegment::decode_sequence_into` / `raw_name_bytes` over `rec.sequence().iter().collect::<String>()` + per-task `Vec`s, keep CRC32 ON (`verify_crc(true)` default), and for binaries allocating millions of owned `String`/`Vec`s across `16–24+` threads, setting `mimalloc` as `#[global_allocator]` eliminates glibc arena-growth page faults.
 
 ## Usage
 
