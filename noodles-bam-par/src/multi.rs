@@ -16,7 +16,10 @@ use crate::{
     block_stream::BlockStream,
     ext::alignment_span_fast_raw,
     ordered::run_ordered_bounded,
-    pileup::{PileupColumn, PileupConfig, PileupEngine},
+    pileup::{
+        PileupColumn, PileupConfig, PileupEngine, checkout_local_pileup_engine_raw,
+        return_local_pileup_engine,
+    },
     planner::{
         collect_bin_compressed_points, index_shift, pos_or_err, push_capped_range,
         query_index_fast, resolve_closed_region, sum_chunk_comp_bytes,
@@ -478,6 +481,15 @@ impl MultiBamReader {
             (0..n_workers)
                 .into_par_iter()
                 .map(|_| -> io::Result<Vec<(usize, T)>> {
+                    if batch_cancel.is_cancelled()
+                        || self.readers.iter().any(|r| r.cancel_token().is_cancelled())
+                    {
+                        return Ok(Vec::new());
+                    }
+                    let mut idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= windows.len() {
+                        return Ok(Vec::new());
+                    }
                     let mut streams = Vec::with_capacity(self.readers.len());
                     let stream_guard = ReturnStreams {
                         readers: &self.readers,
@@ -491,18 +503,6 @@ impl MultiBamReader {
                     let mut state = init();
                     let mut local = Vec::new();
                     loop {
-                        if batch_cancel.is_cancelled()
-                            || stream_guard
-                                .readers
-                                .iter()
-                                .any(|r| r.cancel_token().is_cancelled())
-                        {
-                            break;
-                        }
-                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                        if idx >= windows.len() {
-                            break;
-                        }
                         let task = &windows[idx];
                         let mut mws = MultiWindowStreams {
                             streams: stream_guard.streams,
@@ -514,6 +514,18 @@ impl MultiBamReader {
                                 batch_cancel.cancel();
                                 return Err(e);
                             }
+                        }
+                        if batch_cancel.is_cancelled()
+                            || stream_guard
+                                .readers
+                                .iter()
+                                .any(|r| r.cancel_token().is_cancelled())
+                        {
+                            break;
+                        }
+                        idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if idx >= windows.len() {
+                            break;
                         }
                     }
                     Ok(local)
@@ -569,12 +581,21 @@ impl MultiBamReader {
             || {
                 let mut streams = Vec::with_capacity(self.readers.len());
                 for r in &self.readers {
-                    streams.push(r.make_worker_stream(Some(&batch_cancel))?);
+                    streams.push(r.checkout_stream_raw(Some(&batch_cancel))?);
                 }
-                Ok((init(), streams))
+                Ok((
+                    init(),
+                    ReturnOwnedStreams {
+                        readers: &self.readers,
+                        streams,
+                    },
+                ))
             },
-            |(state, streams), task| {
-                let mut mws = MultiWindowStreams { streams, task };
+            |(state, owned), task| {
+                let mut mws = MultiWindowStreams {
+                    streams: &mut owned.streams,
+                    task,
+                };
                 producer(state, task, &mut mws)
             },
             consumer,
@@ -645,6 +666,15 @@ impl MultiBamReader {
             (0..n_workers)
                 .into_par_iter()
                 .map(|_| -> io::Result<Vec<(usize, T)>> {
+                    if batch_cancel.is_cancelled()
+                        || self.readers.iter().any(|r| r.cancel_token().is_cancelled())
+                    {
+                        return Ok(Vec::new());
+                    }
+                    let mut w_idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if w_idx >= windows.len() {
+                        return Ok(Vec::new());
+                    }
                     let mut streams = Vec::with_capacity(num_bams);
                     let stream_guard = ReturnStreams {
                         readers: &self.readers,
@@ -657,32 +687,18 @@ impl MultiBamReader {
                     }
                     let mut engines = Vec::with_capacity(num_bams);
                     let engine_guard = ReturnEngines {
-                        readers: &self.readers,
                         engines: &mut engines,
                     };
-                    for _ in engine_guard.readers {
-                        engine_guard.engines.push(
-                            stream_guard.readers[engine_guard.engines.len()]
-                                .checkout_pileup_engine_raw(),
-                        );
+                    for _ in 0..num_bams {
+                        engine_guard
+                            .engines
+                            .push(checkout_local_pileup_engine_raw());
                     }
                     let mut cursors: Vec<BamPeekCursor> =
                         (0..num_bams).map(|_| BamPeekCursor::default()).collect();
                     let mut local = Vec::new();
 
                     loop {
-                        if batch_cancel.is_cancelled()
-                            || stream_guard
-                                .readers
-                                .iter()
-                                .any(|r| r.cancel_token().is_cancelled())
-                        {
-                            break;
-                        }
-                        let w_idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                        if w_idx >= windows.len() {
-                            break;
-                        }
                         let task = &windows[w_idx];
                         let res = run_multi_pileup_window(
                             task,
@@ -699,6 +715,18 @@ impl MultiBamReader {
                                 batch_cancel.cancel();
                                 return Err(e);
                             }
+                        }
+                        if batch_cancel.is_cancelled()
+                            || stream_guard
+                                .readers
+                                .iter()
+                                .any(|r| r.cancel_token().is_cancelled())
+                        {
+                            break;
+                        }
+                        w_idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if w_idx >= windows.len() {
+                            break;
                         }
                     }
 
@@ -735,15 +763,27 @@ impl Drop for ReturnStreams<'_, '_> {
     }
 }
 
-struct ReturnEngines<'a, 'b> {
+struct ReturnOwnedStreams<'a> {
     readers: &'a [ParallelReader],
+    streams: Vec<BlockStream>,
+}
+
+impl Drop for ReturnOwnedStreams<'_> {
+    fn drop(&mut self) {
+        for (reader, stream) in self.readers.iter().zip(self.streams.drain(..)) {
+            reader.release_stream(stream);
+        }
+    }
+}
+
+struct ReturnEngines<'b> {
     engines: &'b mut Vec<PileupEngine>,
 }
 
-impl Drop for ReturnEngines<'_, '_> {
+impl Drop for ReturnEngines<'_> {
     fn drop(&mut self) {
-        for (reader, engine) in self.readers.iter().zip(self.engines.drain(..)) {
-            reader.release_pileup_engine(engine);
+        for engine in self.engines.drain(..) {
+            return_local_pileup_engine(engine);
         }
     }
 }
@@ -853,7 +893,7 @@ where
     let num_bams = streams.len();
     let (start, end) = task.emit_range();
     for i in 0..num_bams {
-        engines[i].clear_active(config.max_depth);
+        engines[i].clear_active();
         cursors[i].reset();
         cursors[i].advance_peek(
             &mut streams[i],
@@ -890,7 +930,7 @@ where
                 cursor.peeked = None;
                 cursor.advance_peek(&mut streams[i], ref_id, chunks, start, end)?;
             }
-            if engine.step_pos(cur_pos, config.min_base_quality, config.max_depth)? {
+            if engine.step_pos(cur_pos, config.min_base_quality)? {
                 any_entries = true;
             }
             if engine.has_active() {
@@ -923,7 +963,7 @@ where
     }
 
     for engine in engines.iter_mut() {
-        engine.clear_active(config.max_depth);
+        engine.clear_active();
     }
 
     Ok(acc)

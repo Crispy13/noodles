@@ -18,6 +18,7 @@ pub(crate) const MAX_BGZF_BLOCK_SIZE: usize = 65_536;
 pub(crate) const MIN_BAM_RECORD_SIZE: usize = 32;
 pub(crate) const MAX_SANE_BAM_RECORD_SIZE: usize = 512 * 1024 * 1024;
 const BLOCK_CACHE_SLOTS: usize = 4;
+const PROGRESS_FLUSH_BLOCKS: u64 = 16;
 
 /// Compressed file I/O strategy used by [`BlockStream`] and [`ParallelReader`](crate::ParallelReader).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -371,6 +372,12 @@ pub struct BlockStream {
     cancel: Option<CancelToken>,
     call_cancel: Option<CancelToken>,
     progress: Option<Arc<Progress>>,
+    pending_comp_bytes: u64,
+    pending_uncomp_bytes: u64,
+    pending_blocks: u64,
+    pending_cache_hits: u64,
+    pending_passed: u64,
+    pending_filtered: u64,
     comp_buf: Vec<u8>,
     comp_file_pos: u64,
     comp_valid: usize,
@@ -381,6 +388,12 @@ pub struct BlockStream {
     block_loaded: bool,
     spill_buf: Vec<u8>,
     decompressor: Decompressor,
+}
+
+impl Drop for BlockStream {
+    fn drop(&mut self) {
+        self.flush_progress();
+    }
 }
 
 impl BlockStream {
@@ -425,6 +438,12 @@ impl BlockStream {
             cancel,
             call_cancel,
             progress,
+            pending_comp_bytes: 0,
+            pending_uncomp_bytes: 0,
+            pending_blocks: 0,
+            pending_cache_hits: 0,
+            pending_passed: 0,
+            pending_filtered: 0,
             comp_buf,
             comp_file_pos: 0,
             comp_valid: 0,
@@ -545,6 +564,29 @@ impl BlockStream {
     where
         F: FnMut(&[u8], RecordRef<'_>) -> io::Result<bool>,
     {
+        self.stream_raw_bytes_while_with_hint(start, end, end_hint_c, |raw| {
+            let rec = RecordRef::new(raw).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "BAM record shorter than 32 bytes",
+                )
+            })?;
+            f(raw, rec)
+        })
+    }
+
+    /// Streams raw validated BAM payloads (`refID..aux`) in `[start, end)` to `f`, avoiding
+    /// [`RecordRef`] construction when callers operate on raw record headers/CIGAR bytes directly.
+    pub(crate) fn stream_raw_bytes_while_with_hint<F>(
+        &mut self,
+        start: VirtualPosition,
+        end: VirtualPosition,
+        end_hint_c: u64,
+        mut f: F,
+    ) -> io::Result<bool>
+    where
+        F: FnMut(&[u8]) -> io::Result<bool>,
+    {
         if start >= end {
             return Ok(true);
         }
@@ -555,16 +597,27 @@ impl BlockStream {
         let end_hint_c = end_hint_c.max(end.compressed()).min(self.file_len);
         let start_c = start.compressed();
         if !self.block_loaded || self.active_coffset() != start_c {
-            match self.load_block_at(start_c, end_hint_c)? {
-                LoadStatus::Loaded => {}
-                LoadStatus::Eof => return Ok(true),
-                LoadStatus::Cancelled => return Ok(false),
+            match self.load_block_at(start_c, end_hint_c, false) {
+                Ok(LoadStatus::Loaded) => {}
+                Ok(LoadStatus::Eof) => {
+                    self.flush_progress();
+                    return Ok(true);
+                }
+                Ok(LoadStatus::Cancelled) => {
+                    self.flush_progress();
+                    return Ok(false);
+                }
+                Err(e) => {
+                    self.flush_progress();
+                    return Err(e);
+                }
             }
         }
 
         let start_u = usize::from(start.uncompressed());
         let first_uncomp_len = self.active_uncomp_len();
         if start_u > first_uncomp_len {
+            self.flush_progress();
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
@@ -578,30 +631,39 @@ impl BlockStream {
         let check_filter = !filter.is_noop();
         let end_c = end.compressed();
         let end_u = usize::from(end.uncompressed());
-        let mut blk_passed = 0u64;
-        let mut blk_filtered = 0u64;
 
         loop {
             while self.uoffset == self.active_uncomp_len() {
-                self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
                 if self.is_cancelled() {
+                    self.flush_progress();
                     return Ok(false);
                 }
                 let next_c = self.active_next_coffset();
                 if (next_c > end_c || (next_c == end_c && end_u == 0)) || next_c >= self.file_len {
+                    self.flush_progress();
                     return Ok(true);
                 }
-                match self.load_block_at(next_c, end_hint_c)? {
-                    LoadStatus::Loaded => {}
-                    LoadStatus::Eof => return Ok(true),
-                    LoadStatus::Cancelled => return Ok(false),
+                match self.load_block_at(next_c, end_hint_c, true) {
+                    Ok(LoadStatus::Loaded) => {}
+                    Ok(LoadStatus::Eof) => {
+                        self.flush_progress();
+                        return Ok(true);
+                    }
+                    Ok(LoadStatus::Cancelled) => {
+                        self.flush_progress();
+                        return Ok(false);
+                    }
+                    Err(e) => {
+                        self.flush_progress();
+                        return Err(e);
+                    }
                 }
             }
 
             let cur_coffset = self.active_coffset();
             let uncomp_len = self.active_uncomp_len();
             if cur_coffset > end_c || (cur_coffset == end_c && self.uoffset >= end_u) {
-                self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
+                self.flush_progress();
                 return Ok(true);
             }
 
@@ -614,6 +676,8 @@ impl BlockStream {
             let uncomp_slice = &self.cache[self.active_slot].data[..uncomp_len];
             let mut u = self.uoffset;
             let mut hit_straddle = false;
+            let mut blk_passed = 0u64;
+            let mut blk_filtered = 0u64;
 
             while u < block_end_u {
                 if uncomp_len - u < 4 {
@@ -634,14 +698,14 @@ impl BlockStream {
                 u = rec_start + bs;
                 let rec_slice = &uncomp_slice[rec_start..u];
                 if rec_slice.len() < MIN_BAM_RECORD_SIZE {
+                    let rec_len = rec_slice.len();
                     self.uoffset = u;
-                    self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
+                    self.pending_passed += blk_passed;
+                    self.pending_filtered += blk_filtered;
+                    self.flush_progress();
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        format!(
-                            "BAM record length {} smaller than 32-byte header",
-                            rec_slice.len()
-                        ),
+                        format!("BAM record length {rec_len} smaller than 32-byte header"),
                     ));
                 }
                 if check_filter && !filter.matches_raw_head_unchecked_len(rec_slice) {
@@ -650,50 +714,53 @@ impl BlockStream {
                 }
                 if let Err(e) = validate_bam_record_bounds_ge32(rec_slice) {
                     self.uoffset = u;
-                    self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
+                    self.pending_passed += blk_passed;
+                    self.pending_filtered += blk_filtered;
+                    self.flush_progress();
                     return Err(e);
                 }
-                let Some(rec) = RecordRef::new(rec_slice) else {
-                    self.uoffset = u;
-                    self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "BAM record shorter than 32 bytes",
-                    ));
-                };
                 blk_passed += 1;
-                match f(rec_slice, rec) {
+                match f(rec_slice) {
                     Ok(true) => {}
                     Ok(false) => {
                         self.uoffset = u;
-                        self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
+                        self.pending_passed += blk_passed;
+                        self.pending_filtered += blk_filtered;
+                        self.flush_progress();
                         return Ok(false);
                     }
                     Err(e) => {
                         self.uoffset = u;
-                        self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
+                        self.pending_passed += blk_passed;
+                        self.pending_filtered += blk_filtered;
+                        self.flush_progress();
                         return Err(e);
                     }
                 }
             }
 
             self.uoffset = u;
+            self.pending_passed += blk_passed;
+            self.pending_filtered += blk_filtered;
             if !hit_straddle {
                 continue;
             }
 
             let mut bs_buf = [0u8; 4];
-            if !self.read_exact_across_blocks(
-                &mut bs_buf,
-                end_hint_c,
-                &mut blk_passed,
-                &mut blk_filtered,
-            )? {
-                self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
-                return Ok(false);
+            match self.read_exact_across_blocks(&mut bs_buf, end_hint_c) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.flush_progress();
+                    return Ok(false);
+                }
+                Err(e) => {
+                    self.flush_progress();
+                    return Err(e);
+                }
             }
             let bs = u32::from_le_bytes(bs_buf) as usize;
             if !(MIN_BAM_RECORD_SIZE..=MAX_SANE_BAM_RECORD_SIZE).contains(&bs) {
+                self.flush_progress();
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("invalid BAM record block_size {bs}"),
@@ -701,51 +768,40 @@ impl BlockStream {
             }
             let mut spill = std::mem::take(&mut self.spill_buf);
             spill.resize(bs, 0);
-            match self.read_exact_across_blocks(
-                &mut spill,
-                end_hint_c,
-                &mut blk_passed,
-                &mut blk_filtered,
-            ) {
+            match self.read_exact_across_blocks(&mut spill, end_hint_c) {
                 Ok(true) => {}
                 Ok(false) => {
                     self.spill_buf = spill;
-                    self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
+                    self.flush_progress();
                     return Ok(false);
                 }
                 Err(e) => {
                     self.spill_buf = spill;
+                    self.flush_progress();
                     return Err(e);
                 }
             }
             if check_filter && !filter.matches_raw_head(&spill) {
                 self.spill_buf = spill;
-                blk_filtered += 1;
+                self.pending_filtered += 1;
                 continue;
             }
             if let Err(e) = validate_bam_record_bounds_ge32(&spill) {
                 self.spill_buf = spill;
+                self.flush_progress();
                 return Err(e);
             }
-            blk_passed += 1;
-            let rec_res = {
-                let rec = RecordRef::new(&spill).ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "BAM record shorter than 32 bytes",
-                    )
-                })?;
-                f(&spill, rec)
-            };
+            self.pending_passed += 1;
+            let rec_res = f(&spill);
             self.spill_buf = spill;
             match rec_res {
                 Ok(true) => {}
                 Ok(false) => {
-                    self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
+                    self.flush_progress();
                     return Ok(false);
                 }
                 Err(e) => {
-                    self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
+                    self.flush_progress();
                     return Err(e);
                 }
             }
@@ -766,18 +822,27 @@ impl BlockStream {
         if !*started {
             *started = true;
             if start >= end || self.is_cancelled() {
+                self.flush_progress();
                 return Ok(false);
             }
             let start_c = start.compressed();
             if !self.block_loaded || self.active_coffset() != start_c {
-                match self.load_block_at(start_c, end_hint_c)? {
-                    LoadStatus::Loaded => {}
-                    LoadStatus::Eof | LoadStatus::Cancelled => return Ok(false),
+                match self.load_block_at(start_c, end_hint_c, false) {
+                    Ok(LoadStatus::Loaded) => {}
+                    Ok(LoadStatus::Eof | LoadStatus::Cancelled) => {
+                        self.flush_progress();
+                        return Ok(false);
+                    }
+                    Err(e) => {
+                        self.flush_progress();
+                        return Err(e);
+                    }
                 }
             }
             let start_u = usize::from(start.uncompressed());
             let first_uncomp_len = self.active_uncomp_len();
             if start_u > first_uncomp_len {
+                self.flush_progress();
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
@@ -787,6 +852,7 @@ impl BlockStream {
             }
             self.uoffset = start_u;
         } else if start >= end || self.is_cancelled() {
+            self.flush_progress();
             return Ok(false);
         }
 
@@ -794,29 +860,35 @@ impl BlockStream {
         let check_filter = !filter.is_noop();
         let end_c = end.compressed();
         let end_u = usize::from(end.uncompressed());
-        let mut blk_passed = 0u64;
-        let mut blk_filtered = 0u64;
 
         loop {
             while self.uoffset == self.active_uncomp_len() {
-                self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
                 if self.is_cancelled() {
+                    self.flush_progress();
                     return Ok(false);
                 }
                 let next_c = self.active_next_coffset();
                 if (next_c > end_c || (next_c == end_c && end_u == 0)) || next_c >= self.file_len {
+                    self.flush_progress();
                     return Ok(false);
                 }
-                match self.load_block_at(next_c, end_hint_c)? {
-                    LoadStatus::Loaded => {}
-                    LoadStatus::Eof | LoadStatus::Cancelled => return Ok(false),
+                match self.load_block_at(next_c, end_hint_c, true) {
+                    Ok(LoadStatus::Loaded) => {}
+                    Ok(LoadStatus::Eof | LoadStatus::Cancelled) => {
+                        self.flush_progress();
+                        return Ok(false);
+                    }
+                    Err(e) => {
+                        self.flush_progress();
+                        return Err(e);
+                    }
                 }
             }
 
             let cur_coffset = self.active_coffset();
             let uncomp_len = self.active_uncomp_len();
             if cur_coffset > end_c || (cur_coffset == end_c && self.uoffset >= end_u) {
-                self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
+                self.flush_progress();
                 return Ok(false);
             }
 
@@ -834,96 +906,117 @@ impl BlockStream {
                     self.uoffset = rec_start + bs;
                     let rec_slice = &uncomp_slice[rec_start..rec_start + bs];
                     if rec_slice.len() < MIN_BAM_RECORD_SIZE {
-                        self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
+                        let rec_len = rec_slice.len();
+                        self.flush_progress();
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
-                            format!(
-                                "BAM record length {} smaller than 32-byte header",
-                                rec_slice.len()
-                            ),
+                            format!("BAM record length {rec_len} smaller than 32-byte header"),
                         ));
                     }
                     if check_filter && !filter.matches_raw_head_unchecked_len(rec_slice) {
-                        blk_filtered += 1;
+                        self.pending_filtered += 1;
                         continue;
                     }
                     if let Err(e) = validate_bam_record_bounds_ge32(rec_slice) {
-                        self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
+                        self.flush_progress();
                         return Err(e);
                     }
                     dst.copy_from_validated_slice(rec_slice);
-                    blk_passed += 1;
-                    self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
+                    self.pending_passed += 1;
                     return Ok(true);
                 }
             }
 
             let mut bs_buf = [0u8; 4];
-            if !self.read_exact_across_blocks(
-                &mut bs_buf,
-                end_hint_c,
-                &mut blk_passed,
-                &mut blk_filtered,
-            )? {
-                self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
-                return Ok(false);
+            match self.read_exact_across_blocks(&mut bs_buf, end_hint_c) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.flush_progress();
+                    return Ok(false);
+                }
+                Err(e) => {
+                    self.flush_progress();
+                    return Err(e);
+                }
             }
             let bs = u32::from_le_bytes(bs_buf) as usize;
             if !(MIN_BAM_RECORD_SIZE..=MAX_SANE_BAM_RECORD_SIZE).contains(&bs) {
-                self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
+                self.flush_progress();
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("invalid BAM record block_size {bs}"),
                 ));
             }
-            let buf = dst.as_mut_vec();
-            buf.resize(bs, 0);
-            if !self.read_exact_across_blocks(
-                buf,
-                end_hint_c,
-                &mut blk_passed,
-                &mut blk_filtered,
-            )? {
-                self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
-                return Ok(false);
+            let mut spill = std::mem::take(&mut self.spill_buf);
+            spill.resize(bs, 0);
+            match self.read_exact_across_blocks(&mut spill, end_hint_c) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.spill_buf = spill;
+                    self.flush_progress();
+                    return Ok(false);
+                }
+                Err(e) => {
+                    self.spill_buf = spill;
+                    self.flush_progress();
+                    return Err(e);
+                }
             }
-            if check_filter && !filter.matches_raw_head(buf) {
-                blk_filtered += 1;
+            if check_filter && !filter.matches_raw_head(&spill) {
+                self.spill_buf = spill;
+                self.pending_filtered += 1;
                 continue;
             }
-            if let Err(e) = validate_bam_record_bounds_ge32(buf) {
-                self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
+            if let Err(e) = validate_bam_record_bounds_ge32(&spill) {
+                self.spill_buf = spill;
+                self.flush_progress();
                 return Err(e);
             }
-            blk_passed += 1;
-            self.flush_record_progress(&mut blk_passed, &mut blk_filtered);
+            dst.copy_from_validated_slice(&spill);
+            self.spill_buf = spill;
+            self.pending_passed += 1;
             return Ok(true);
         }
     }
 
     #[inline]
-    fn flush_record_progress(&self, passed: &mut u64, filtered: &mut u64) {
-        if (*passed > 0 || *filtered > 0)
-            && let Some(p) = &self.progress
+    pub(crate) fn flush_progress(&mut self) {
+        if (self.pending_comp_bytes
+            | self.pending_uncomp_bytes
+            | self.pending_blocks
+            | self.pending_cache_hits
+            | self.pending_passed
+            | self.pending_filtered)
+            != 0
         {
-            p.add_records(*passed, *filtered);
+            if let Some(p) = &self.progress {
+                p.add_batch(
+                    self.pending_comp_bytes,
+                    self.pending_uncomp_bytes,
+                    self.pending_blocks,
+                    self.pending_cache_hits,
+                    self.pending_passed,
+                    self.pending_filtered,
+                );
+            }
+            self.pending_comp_bytes = 0;
+            self.pending_uncomp_bytes = 0;
+            self.pending_blocks = 0;
+            self.pending_cache_hits = 0;
+            self.pending_passed = 0;
+            self.pending_filtered = 0;
         }
-        *passed = 0;
-        *filtered = 0;
     }
 
     fn read_exact_across_blocks(
         &mut self,
         mut dst: &mut [u8],
         end_hint_c: u64,
-        blk_passed: &mut u64,
-        blk_filtered: &mut u64,
     ) -> io::Result<bool> {
         while !dst.is_empty() {
             while self.uoffset == self.active_uncomp_len() {
-                self.flush_record_progress(blk_passed, blk_filtered);
                 let next_c = self.active_next_coffset();
-                match self.load_block_at(next_c, end_hint_c)? {
+                match self.load_block_at(next_c, end_hint_c, true)? {
                     LoadStatus::Loaded => {}
                     LoadStatus::Cancelled => return Ok(false),
                     LoadStatus::Eof => {
@@ -946,7 +1039,12 @@ impl BlockStream {
         Ok(true)
     }
 
-    fn load_block_at(&mut self, coffset: u64, end_hint_c: u64) -> io::Result<LoadStatus> {
+    fn load_block_at(
+        &mut self,
+        coffset: u64,
+        end_hint_c: u64,
+        is_sequential: bool,
+    ) -> io::Result<LoadStatus> {
         if coffset >= self.file_len {
             self.block_loaded = false;
             return Ok(LoadStatus::Eof);
@@ -959,9 +1057,7 @@ impl BlockStream {
             && self.cache[self.active_slot].valid
             && self.cache[self.active_slot].coffset == coffset
         {
-            if let Some(p) = &self.progress {
-                p.add_cache_hit();
-            }
+            self.pending_cache_hits += 1;
             self.cache_clock = self.cache_clock.wrapping_add(1);
             self.cache[self.active_slot].last_used = self.cache_clock;
             self.uoffset = 0;
@@ -970,9 +1066,7 @@ impl BlockStream {
 
         for idx in 0..BLOCK_CACHE_SLOTS {
             if self.cache[idx].valid && self.cache[idx].coffset == coffset {
-                if let Some(p) = &self.progress {
-                    p.add_cache_hit();
-                }
+                self.pending_cache_hits += 1;
                 self.cache_clock = self.cache_clock.wrapping_add(1);
                 self.cache[idx].last_used = self.cache_clock;
                 self.active_slot = idx;
@@ -982,17 +1076,27 @@ impl BlockStream {
             }
         }
 
-        let mut victim = 0usize;
-        let mut oldest_used = u64::MAX;
-        for (idx, slot) in self.cache.iter().enumerate() {
-            if !slot.valid {
-                victim = idx;
-                break;
+        let victim = if is_sequential && self.block_loaded {
+            self.active_slot
+        } else {
+            let mut chosen = 0usize;
+            let mut oldest_used = u64::MAX;
+            for (idx, slot) in self.cache.iter().enumerate() {
+                if !slot.valid {
+                    chosen = idx;
+                    break;
+                }
+                if slot.last_used < oldest_used {
+                    oldest_used = slot.last_used;
+                    chosen = idx;
+                }
             }
-            if slot.last_used < oldest_used {
-                oldest_used = slot.last_used;
-                victim = idx;
-            }
+            chosen
+        };
+
+        self.cache[victim].valid = false;
+        if self.active_slot == victim {
+            self.block_loaded = false;
         }
 
         if self.cache[victim].data.len() < MAX_BGZF_BLOCK_SIZE {
@@ -1025,8 +1129,11 @@ impl BlockStream {
             }
         };
 
-        if let Some(p) = &self.progress {
-            p.add_block(block_total as u64, isize as u64, 0, 0);
+        self.pending_comp_bytes += block_total as u64;
+        self.pending_uncomp_bytes += isize as u64;
+        self.pending_blocks += 1;
+        if self.pending_blocks >= PROGRESS_FLUSH_BLOCKS {
+            self.flush_progress();
         }
 
         self.cache_clock = self.cache_clock.wrapping_add(1);

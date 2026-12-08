@@ -1,6 +1,6 @@
 //! Streaming per-base column pileup (`pysam`/`htslib`-style) parallelized across byte-weighted windows.
 
-use std::{io, iter::FusedIterator, ops::Range};
+use std::{cell::RefCell, io, iter::FusedIterator, ops::Range};
 
 use noodles_bam::RecordRef;
 use noodles_core::Position;
@@ -8,9 +8,10 @@ use noodles_core::Position;
 use crate::{
     RawRecord,
     block_stream::BlockStream,
-    ext::alignment_span_fast_raw,
+    ext::alignment_span_fast_bytes,
     planner::{RegionTask, TargetRegion, WindowTask},
-    reader::stream_task_raw_records,
+    raw_record::RawRecord as RawRecordExt,
+    reader::stream_task_raw_bytes,
 };
 
 const BAM_BASE_LUT: [u8; 16] = *b"=ACMGRSVTWYHKDBN";
@@ -26,6 +27,19 @@ const SEG_INDEL_MASK: u8 = 0b11 << SEG_INDEL_SHIFT;
 const INDEL_NONE: u8 = 0;
 const INDEL_INS: u8 = 1;
 const INDEL_DEL: u8 = 2;
+
+const SLAB_COMPACT_THRESHOLD: usize = 256 * 1024;
+const SLAB_MAX_RETAINED_CAP: usize = 16 * 1024 * 1024;
+const MAX_THREAD_LOCAL_ENGINES: usize = 4;
+
+#[inline(always)]
+fn slab_slice(slab: &[u8], raw_offset: u32) -> &[u8] {
+    let off = raw_offset as usize;
+    debug_assert!(off >= 4 && off <= slab.len());
+    let len =
+        u32::from_le_bytes([slab[off - 4], slab[off - 3], slab[off - 2], slab[off - 1]]) as usize;
+    &slab[off..off + len]
+}
 
 #[inline(always)]
 fn decode_bam_base_at(raw_bytes: &[u8], seq_start: usize, idx: usize) -> u8 {
@@ -100,7 +114,7 @@ pub enum Indel {
 pub struct PileupColumn<'a> {
     reference_sequence_id: usize,
     position: Position,
-    raws: &'a [RawRecord],
+    slab: &'a [u8],
     entries: &'a [SegmentEntry],
 }
 
@@ -110,7 +124,7 @@ impl<'a> PileupColumn<'a> {
         Self {
             reference_sequence_id,
             position,
-            raws: &[],
+            slab: &[],
             entries: &[],
         }
     }
@@ -158,7 +172,7 @@ impl<'a> PileupColumn<'a> {
     #[inline]
     pub fn segments(&self) -> PileupSegments<'a> {
         PileupSegments {
-            raws: self.raws,
+            slab: self.slab,
             entries: self.entries.iter(),
         }
     }
@@ -167,7 +181,7 @@ impl<'a> PileupColumn<'a> {
     #[inline]
     pub fn get(&self, index: usize) -> Option<PileupSegment<'a>> {
         self.entries.get(index).map(|entry| PileupSegment {
-            raws: self.raws,
+            slab: self.slab,
             entry,
         })
     }
@@ -175,7 +189,7 @@ impl<'a> PileupColumn<'a> {
 
 /// Exact-size iterator over [`PileupSegment`]s in a [`PileupColumn`].
 pub struct PileupSegments<'a> {
-    raws: &'a [RawRecord],
+    slab: &'a [u8],
     entries: std::slice::Iter<'a, SegmentEntry>,
 }
 
@@ -185,7 +199,7 @@ impl<'a> Iterator for PileupSegments<'a> {
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         self.entries.next().map(|entry| PileupSegment {
-            raws: self.raws,
+            slab: self.slab,
             entry,
         })
     }
@@ -202,7 +216,7 @@ impl DoubleEndedIterator for PileupSegments<'_> {
     #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
         self.entries.next_back().map(|entry| PileupSegment {
-            raws: self.raws,
+            slab: self.slab,
             entry,
         })
     }
@@ -213,7 +227,7 @@ impl FusedIterator for PileupSegments<'_> {}
 /// Single read overlapping a [`PileupColumn`].
 #[derive(Clone, Copy)]
 pub struct PileupSegment<'a> {
-    raws: &'a [RawRecord],
+    slab: &'a [u8],
     entry: &'a SegmentEntry,
 }
 
@@ -221,13 +235,19 @@ impl<'a> PileupSegment<'a> {
     /// Returns the raw zero-copy [`RecordRef`] view for this read.
     #[inline]
     pub fn record(&self) -> RecordRef<'a> {
-        self.raw_record().as_record_ref()
+        RecordRef::new(self.raw_bytes()).unwrap_or_else(RawRecordExt::fallback_record_ref)
     }
 
-    /// Returns the underlying reusable [`RawRecord`] storage for this read.
+    /// Returns the raw BAM binary record bytes (`refID..aux`) directly from the pileup slab.
+    #[inline(always)]
+    pub fn raw_bytes(&self) -> &'a [u8] {
+        slab_slice(self.slab, self.entry.raw_offset)
+    }
+
+    /// Copies this read's validated binary record bytes into an owned [`RawRecord`].
     #[inline]
-    pub fn raw_record(&self) -> &'a RawRecord {
-        &self.raws[self.entry.active_idx as usize]
+    pub fn to_raw_record(&self) -> RawRecord {
+        RawRecord::from_validated_slice(self.raw_bytes())
     }
 
     /// Returns the 0-based read coordinate at this column (`None` for deletions and ref-skips).
@@ -301,7 +321,7 @@ impl<'a> PileupSegment<'a> {
             self.entry.query_pos as usize
         };
         let end = start.saturating_add(self.entry.indel_len as usize);
-        let raw_bytes = self.raws[self.entry.active_idx as usize].as_bytes();
+        let raw_bytes = self.raw_bytes();
         let l_seq = u32::from_le_bytes([raw_bytes[16], raw_bytes[17], raw_bytes[18], raw_bytes[19]])
             as usize;
         (end <= l_seq).then_some(start..end)
@@ -314,7 +334,7 @@ impl<'a> PileupSegment<'a> {
         let Some(range) = self.insertion_query_range() else {
             return false;
         };
-        let raw_bytes = self.raws[self.entry.active_idx as usize].as_bytes();
+        let raw_bytes = self.raw_bytes();
         let l_read_name = usize::from(raw_bytes[8]);
         let n_cigar_op = usize::from(u16::from_le_bytes([raw_bytes[12], raw_bytes[13]]));
         let seq_start = 32 + l_read_name + n_cigar_op * 4;
@@ -328,7 +348,7 @@ impl<'a> PileupSegment<'a> {
 
 #[derive(Clone, Copy)]
 pub(crate) struct SegmentEntry {
-    active_idx: u32,
+    raw_offset: u32,
     query_pos: u32,
     indel_len: u32,
     flags: u8, // bits 0..4: DEL, REFSKIP, HEAD, TAIL, HAS_QUERY_POS; bits 6..7: indel_kind
@@ -341,87 +361,74 @@ const _: () = assert!(std::mem::size_of::<SegmentEntry>() == 16);
 
 #[derive(Clone, Copy)]
 pub(crate) struct ActiveCursor {
-    raw_slot: u32,
+    raw_offset: u32,
+    raw_len: u32,
     align_start: u32,
     align_end: u32,
-    cigar_start: u32,
-    n_cigar_op: u32,
     seq_start: u32,
     qual_start: u32,
     l_seq: u32,
-    next_op_idx: u32,
     op_ref_start: u32,
     op_ref_end: u32,
     op_query_start: u32,
     next_indel_len: u32,
     next_ref_pos: u32,
     next_query_pos: u32,
+    _pad: u32,
+    cigar_start: u16,
+    n_cigar_op: u16,
+    next_op_idx: u16,
     op_code: u8,
     next_indel_kind: u8,
-    _pad: u16,
 }
 
 const _: () = assert!(std::mem::size_of::<ActiveCursor>() == 64);
 
 impl ActiveCursor {
-    fn from_raw_slot(
-        raw_slot: u32,
+    #[allow(clippy::too_many_arguments)]
+    fn from_slab_multi(
+        raw_offset: u32,
         raw_bytes: &[u8],
-        align_start: usize,
-        align_end: usize,
-        target_pos: usize,
+        align_start: u32,
+        align_end: u32,
+        cigar_start: u16,
+        n_cigar_op: u16,
+        seq_start: u32,
+        qual_start: u32,
+        l_seq: u32,
+        target_pos: u32,
     ) -> io::Result<Option<Self>> {
-        let align_start_u32 = u32::try_from(align_start).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidData, "BAM alignment start overflow")
-        })?;
-        let align_end_u32 = u32::try_from(align_end).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidData, "BAM alignment end overflow")
-        })?;
-        let target_pos_u32 = u32::try_from(target_pos).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidData, "BAM target position overflow")
-        })?;
-
-        let l_read_name = usize::from(raw_bytes[8]);
-        let n_cigar_op = usize::from(u16::from_le_bytes([raw_bytes[12], raw_bytes[13]]));
-        if n_cigar_op == 0 {
-            return Ok(None);
-        }
-        let l_seq = u32::from_le_bytes([raw_bytes[16], raw_bytes[17], raw_bytes[18], raw_bytes[19]])
-            as usize;
-        let cigar_start = 32 + l_read_name;
-        let seq_start = cigar_start + n_cigar_op * 4;
-        let qual_start = seq_start + l_seq.div_ceil(2);
-
         let mut cur = Self {
-            raw_slot,
-            align_start: align_start_u32,
-            align_end: align_end_u32,
-            cigar_start: cigar_start as u32,
-            n_cigar_op: n_cigar_op as u32,
-            seq_start: seq_start as u32,
-            qual_start: qual_start as u32,
-            l_seq: l_seq as u32,
-            next_op_idx: 0,
+            raw_offset,
+            raw_len: raw_bytes.len() as u32,
+            align_start,
+            align_end,
+            seq_start,
+            qual_start,
+            l_seq,
             op_ref_start: 0,
             op_ref_end: 0,
             op_query_start: 0,
             next_indel_len: 0,
-            next_ref_pos: align_start_u32,
+            next_ref_pos: align_start,
             next_query_pos: 0,
+            _pad: 0,
+            cigar_start,
+            n_cigar_op,
+            next_op_idx: 0,
             op_code: 0,
             next_indel_kind: INDEL_NONE,
-            _pad: 0,
         };
 
-        if !cur.advance_to_pos(raw_bytes, target_pos_u32)? {
+        if !cur.advance_to_pos(raw_bytes, target_pos)? {
             return Ok(None);
         }
         Ok(Some(cur))
     }
 
     #[inline(always)]
-    fn cigar_op_at(raw_bytes: &[u8], cigar_start: u32, op_idx: usize) -> (u8, u32) {
-        let off = cigar_start as usize + op_idx * 4;
+    fn cigar_op_at(raw_bytes: &[u8], cigar_start: u16, op_idx: usize) -> (u8, u32) {
+        let off = usize::from(cigar_start) + op_idx * 4;
         let word = u32::from_le_bytes([
             raw_bytes[off],
             raw_bytes[off + 1],
@@ -432,10 +439,10 @@ impl ActiveCursor {
     }
 
     fn advance_to_pos(&mut self, raw_bytes: &[u8], target_pos: u32) -> io::Result<bool> {
-        let mut op_idx = self.next_op_idx as usize;
+        let mut op_idx = usize::from(self.next_op_idx);
         let mut ref_pos = self.next_ref_pos;
         let mut q_pos = self.next_query_pos;
-        let n_cigar_op = self.n_cigar_op as usize;
+        let n_cigar_op = usize::from(self.n_cigar_op);
         let cigar_start = self.cigar_start;
 
         while op_idx < n_cigar_op {
@@ -462,7 +469,7 @@ impl ActiveCursor {
                         self.op_ref_end = op_end;
                         self.op_query_start = q_pos;
                         self.op_code = code;
-                        self.next_op_idx = op_idx as u32;
+                        self.next_op_idx = op_idx as u16;
                         self.next_ref_pos = r_next;
                         self.next_query_pos = q_end;
                         let (ik, il) =
@@ -486,7 +493,7 @@ impl ActiveCursor {
                         self.op_ref_end = op_end;
                         self.op_query_start = q_pos;
                         self.op_code = code;
-                        self.next_op_idx = op_idx as u32;
+                        self.next_op_idx = op_idx as u16;
                         self.next_ref_pos = r_next;
                         self.next_query_pos = q_pos;
                         let (ik, il) = if code == 2 {
@@ -509,7 +516,7 @@ impl ActiveCursor {
             }
         }
 
-        self.next_op_idx = op_idx as u32;
+        self.next_op_idx = op_idx as u16;
         self.next_ref_pos = ref_pos;
         self.next_query_pos = q_pos;
         Ok(false)
@@ -517,7 +524,7 @@ impl ActiveCursor {
 
     fn peek_next_indel(
         raw_bytes: &[u8],
-        cigar_start: u32,
+        cigar_start: u16,
         n_cigar_op: usize,
         mut op_idx: usize,
     ) -> io::Result<(u8, u32)> {
@@ -546,11 +553,12 @@ impl ActiveCursor {
     #[inline(always)]
     fn segment_at(
         &mut self,
-        raws: &[RawRecord],
+        slab: &[u8],
         pos: u32,
         min_base_quality: u8,
     ) -> io::Result<Option<SegmentEntry>> {
-        let raw_bytes = raws[self.raw_slot as usize].as_bytes();
+        let raw_off = self.raw_offset as usize;
+        let raw_bytes = &slab[raw_off..raw_off + self.raw_len as usize];
 
         // 2-branch fast path for interior M/=/X bases (neither head, tail, nor adjacent indel).
         if pos > self.op_ref_start && pos < self.op_ref_end && matches!(self.op_code, 0 | 7 | 8) {
@@ -570,7 +578,7 @@ impl ActiveCursor {
                 0
             };
             return Ok(Some(SegmentEntry {
-                active_idx: self.raw_slot,
+                raw_offset: self.raw_offset,
                 query_pos: qpos as u32,
                 indel_len: 0,
                 flags: SEG_FLAG_HAS_QUERY_POS,
@@ -609,7 +617,7 @@ impl ActiveCursor {
                 SEG_FLAG_REFSKIP
             };
             return Ok(Some(SegmentEntry {
-                active_idx: self.raw_slot,
+                raw_offset: self.raw_offset,
                 query_pos: self.next_query_pos,
                 indel_len,
                 flags,
@@ -638,7 +646,7 @@ impl ActiveCursor {
         };
 
         Ok(Some(SegmentEntry {
-            active_idx: self.raw_slot,
+            raw_offset: self.raw_offset,
             query_pos: qpos as u32,
             indel_len,
             flags,
@@ -651,8 +659,8 @@ impl ActiveCursor {
 
 pub(crate) struct PileupEngine {
     active: Vec<ActiveCursor>,
-    raws: Vec<RawRecord>,
-    free_slots: Vec<u32>,
+    slab: Vec<u8>,
+    live_bytes: usize,
     entries: Vec<SegmentEntry>,
 }
 
@@ -660,8 +668,8 @@ impl PileupEngine {
     pub(crate) fn new() -> Self {
         Self {
             active: Vec::new(),
-            raws: Vec::new(),
-            free_slots: Vec::new(),
+            slab: Vec::new(),
+            live_bytes: 0,
             entries: Vec::new(),
         }
     }
@@ -671,19 +679,57 @@ impl PileupEngine {
         !self.active.is_empty()
     }
 
-    #[inline]
-    fn alloc_raw_slot(&mut self) -> u32 {
-        if let Some(slot) = self.free_slots.pop() {
-            slot
-        } else {
-            let slot = self.raws.len() as u32;
-            self.raws.push(RawRecord::default());
-            slot
+    fn compact_slab(&mut self) {
+        let mut write = 0usize;
+        for cur in &mut self.active {
+            let src_hdr = (cur.raw_offset as usize) - 4;
+            let framed_len = (cur.raw_len as usize) + 4;
+            debug_assert!(write <= src_hdr);
+            if write != src_hdr {
+                self.slab.copy_within(src_hdr..src_hdr + framed_len, write);
+            }
+            cur.raw_offset = (write + 4) as u32;
+            write += framed_len;
         }
+        self.slab.truncate(write);
+        self.live_bytes = write;
     }
 
     #[inline]
-    pub(crate) fn prune_expired(&mut self, cur_pos: usize, _max_depth: usize) {
+    fn append_to_slab(&mut self, raw: &[u8]) -> io::Result<u32> {
+        let raw_len_u32 = u32::try_from(raw.len()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "BAM record exceeds u32::MAX")
+        })?;
+        let framed_len = raw.len().checked_add(4).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "BAM slab frame size overflow")
+        })?;
+
+        if self.active.is_empty() {
+            self.slab.clear();
+            self.live_bytes = 0;
+        } else if (self.slab.len() >= SLAB_COMPACT_THRESHOLD
+            && self.live_bytes.saturating_mul(2) < self.slab.len())
+            || self.slab.len().saturating_add(framed_len) > u32::MAX as usize
+        {
+            self.compact_slab();
+            if self.slab.len().saturating_add(framed_len) > u32::MAX as usize {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "BAM pileup active slab exceeds 4 GiB",
+                ));
+            }
+        }
+
+        self.slab.reserve(framed_len);
+        self.slab.extend_from_slice(&raw_len_u32.to_le_bytes());
+        let raw_offset = self.slab.len() as u32;
+        self.slab.extend_from_slice(raw);
+        self.live_bytes += framed_len;
+        Ok(raw_offset)
+    }
+
+    #[inline]
+    pub(crate) fn prune_expired(&mut self, cur_pos: usize) {
         let mut write_idx = 0usize;
         for read_idx in 0..self.active.len() {
             let cur = self.active[read_idx];
@@ -693,10 +739,215 @@ impl PileupEngine {
                 }
                 write_idx += 1;
             } else {
-                self.free_slots.push(cur.raw_slot);
+                self.live_bytes = self.live_bytes.saturating_sub(cur.raw_len as usize + 4);
             }
         }
         self.active.truncate(write_idx);
+        if self.active.is_empty() {
+            self.slab.clear();
+            self.live_bytes = 0;
+        }
+    }
+
+    #[inline]
+    fn can_accept(&mut self, target_pos: usize, max_depth: usize) -> bool {
+        if self.active.len() >= max_depth {
+            self.prune_expired(target_pos);
+            if self.active.len() >= max_depth {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn push_single_op_raw(
+        &mut self,
+        raw: &[u8],
+        align_start: usize,
+        align_end: usize,
+        target_pos: usize,
+        max_depth: usize,
+        l_read_name: usize,
+        code: u8,
+        op_len: u32,
+    ) -> io::Result<()> {
+        if align_end < target_pos || !self.can_accept(target_pos, max_depth) {
+            return Ok(());
+        }
+        let align_start_u32 = u32::try_from(align_start).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "BAM alignment start overflow")
+        })?;
+        let align_end_u32 = u32::try_from(align_end).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "BAM alignment end overflow")
+        })?;
+        let _ = u32::try_from(target_pos).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "BAM target position overflow")
+        })?;
+
+        let l_seq = u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]) as usize;
+        let cigar_start = 32 + l_read_name;
+        let seq_start = cigar_start + 4;
+        let qual_start = seq_start + l_seq.div_ceil(2);
+        let raw_offset = self.append_to_slab(raw)?;
+        self.active.push(ActiveCursor {
+            raw_offset,
+            raw_len: raw.len() as u32,
+            align_start: align_start_u32,
+            align_end: align_end_u32,
+            seq_start: seq_start as u32,
+            qual_start: qual_start as u32,
+            l_seq: l_seq as u32,
+            op_ref_start: align_start_u32,
+            op_ref_end: align_end_u32,
+            op_query_start: 0,
+            next_indel_len: 0,
+            next_ref_pos: align_end_u32.saturating_add(1),
+            next_query_pos: if matches!(code, 0 | 7 | 8) { op_len } else { 0 },
+            _pad: 0,
+            cigar_start: cigar_start as u16,
+            n_cigar_op: 1,
+            next_op_idx: 1,
+            op_code: code,
+            next_indel_kind: INDEL_NONE,
+        });
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_multi_op_raw(
+        &mut self,
+        raw: &[u8],
+        align_start: usize,
+        align_end: usize,
+        target_pos: usize,
+        max_depth: usize,
+        l_read_name: usize,
+        n_cigar_op: u16,
+    ) -> io::Result<()> {
+        if align_end < target_pos || !self.can_accept(target_pos, max_depth) {
+            return Ok(());
+        }
+        let align_start_u32 = u32::try_from(align_start).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "BAM alignment start overflow")
+        })?;
+        let align_end_u32 = u32::try_from(align_end).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "BAM alignment end overflow")
+        })?;
+        let target_pos_u32 = u32::try_from(target_pos).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "BAM target position overflow")
+        })?;
+
+        let l_seq = u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]) as usize;
+        let cigar_start = 32 + l_read_name;
+        let seq_start = cigar_start + usize::from(n_cigar_op) * 4;
+        let qual_start = seq_start + l_seq.div_ceil(2);
+
+        let raw_offset = self.append_to_slab(raw)?;
+        let prev_slab_len = (raw_offset as usize) - 4;
+        let framed_len = raw.len() + 4;
+        let raw_bytes = slab_slice(&self.slab, raw_offset);
+        match ActiveCursor::from_slab_multi(
+            raw_offset,
+            raw_bytes,
+            align_start_u32,
+            align_end_u32,
+            cigar_start as u16,
+            n_cigar_op,
+            seq_start as u32,
+            qual_start as u32,
+            l_seq as u32,
+            target_pos_u32,
+        ) {
+            Ok(Some(cur)) => self.active.push(cur),
+            Ok(None) => {
+                self.slab.truncate(prev_slab_len);
+                self.live_bytes -= framed_len;
+            }
+            Err(e) => {
+                self.slab.truncate(prev_slab_len);
+                self.live_bytes -= framed_len;
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn try_push_raw_if_covering(
+        &mut self,
+        raw: &[u8],
+        align_start: usize,
+        cur_pos: usize,
+        max_depth: usize,
+    ) -> io::Result<()> {
+        let n_cigar_op = u16::from_le_bytes([raw[12], raw[13]]);
+        if n_cigar_op == 0 {
+            return Ok(());
+        }
+        let l_read_name = usize::from(raw[8]);
+        let cigar_start = 32 + l_read_name;
+        if n_cigar_op == 1 {
+            let word = u32::from_le_bytes([
+                raw[cigar_start],
+                raw[cigar_start + 1],
+                raw[cigar_start + 2],
+                raw[cigar_start + 3],
+            ]);
+            let code = (word & 0x0F) as u8;
+            if code > 8 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid BAM CIGAR op code {code}"),
+                ));
+            }
+            if !matches!(code, 0 | 2 | 3 | 7 | 8) {
+                return Ok(());
+            }
+            let op_len = word >> 4;
+            if op_len == 0 {
+                return Ok(());
+            }
+            let align_end = align_start
+                .checked_add((op_len as usize) - 1)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "alignment end position overflow",
+                    )
+                })?;
+            return self.push_single_op_raw(
+                raw,
+                align_start,
+                align_end,
+                cur_pos.max(align_start),
+                max_depth,
+                l_read_name,
+                code,
+                op_len,
+            );
+        }
+
+        let cigar_end = cigar_start + usize::from(n_cigar_op) * 4;
+        let Some(span) = alignment_span_fast_bytes(&raw[cigar_start..cigar_end])? else {
+            return Ok(());
+        };
+        let align_end = align_start.checked_add(span - 1).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "alignment end position overflow",
+            )
+        })?;
+        self.push_multi_op_raw(
+            raw,
+            align_start,
+            align_end,
+            cur_pos.max(align_start),
+            max_depth,
+            l_read_name,
+            n_cigar_op,
+        )
     }
 
     #[inline]
@@ -708,50 +959,80 @@ impl PileupEngine {
         target_pos: usize,
         max_depth: usize,
     ) -> io::Result<()> {
-        if self.active.len() >= max_depth {
-            self.prune_expired(target_pos, max_depth);
-            if self.active.len() >= max_depth {
+        let n_cigar_op = u16::from_le_bytes([raw[12], raw[13]]);
+        if n_cigar_op == 0 {
+            return Ok(());
+        }
+        let l_read_name = usize::from(raw[8]);
+        if n_cigar_op == 1 {
+            let cigar_start = 32 + l_read_name;
+            let word = u32::from_le_bytes([
+                raw[cigar_start],
+                raw[cigar_start + 1],
+                raw[cigar_start + 2],
+                raw[cigar_start + 3],
+            ]);
+            let code = (word & 0x0F) as u8;
+            if code > 8 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid BAM CIGAR op code {code}"),
+                ));
+            }
+            if !matches!(code, 0 | 2 | 3 | 7 | 8) {
                 return Ok(());
             }
+            let op_len = word >> 4;
+            if op_len == 0 {
+                return Ok(());
+            }
+            return self.push_single_op_raw(
+                raw,
+                align_start,
+                align_end,
+                target_pos,
+                max_depth,
+                l_read_name,
+                code,
+                op_len,
+            );
         }
-        let slot = self.alloc_raw_slot();
-        self.raws[slot as usize].copy_from_validated_slice(raw);
-        match ActiveCursor::from_raw_slot(
-            slot,
-            self.raws[slot as usize].as_bytes(),
+        self.push_multi_op_raw(
+            raw,
             align_start,
             align_end,
             target_pos,
-        )? {
-            Some(cur) => self.active.push(cur),
-            None => self.free_slots.push(slot),
-        }
-        Ok(())
+            max_depth,
+            l_read_name,
+            n_cigar_op,
+        )
     }
 
     #[inline]
-    pub(crate) fn step_pos(
-        &mut self,
-        pos: usize,
-        min_base_quality: u8,
-        _max_depth: usize,
-    ) -> io::Result<bool> {
+    pub(crate) fn step_pos(&mut self, pos: usize, min_base_quality: u8) -> io::Result<bool> {
         self.entries.clear();
         let mut write_idx = 0usize;
         for read_idx in 0..self.active.len() {
-            let mut cur = self.active[read_idx];
-            if pos <= cur.align_end as usize {
-                let maybe_entry = cur.segment_at(&self.raws, pos as u32, min_base_quality)?;
-                self.active[write_idx] = cur;
-                if let Some(entry) = maybe_entry {
-                    self.entries.push(entry);
-                }
-                write_idx += 1;
-            } else {
-                self.free_slots.push(cur.raw_slot);
+            if pos > self.active[read_idx].align_end as usize {
+                let framed_len = self.active[read_idx].raw_len as usize + 4;
+                self.live_bytes = self.live_bytes.saturating_sub(framed_len);
+                continue;
             }
+            let maybe_entry =
+                self.active[read_idx].segment_at(&self.slab, pos as u32, min_base_quality)?;
+            if write_idx != read_idx {
+                self.active[write_idx] = self.active[read_idx];
+            }
+            if let Some(entry) = maybe_entry {
+                self.entries.push(entry);
+            }
+            write_idx += 1;
         }
         self.active.truncate(write_idx);
+        if self.active.is_empty() {
+            self.slab.clear();
+            self.live_bytes = 0;
+        }
         Ok(!self.entries.is_empty())
     }
 
@@ -760,20 +1041,19 @@ impl PileupEngine {
         PileupColumn {
             reference_sequence_id: ref_id,
             position,
-            raws: &self.raws,
+            slab: &self.slab,
             entries: &self.entries,
         }
     }
 
-    pub(crate) fn clear_active(&mut self, max_depth: usize) {
-        let cap = max_depth.clamp(64, 16_384);
+    pub(crate) fn clear_active(&mut self) {
         self.active.clear();
         self.entries.clear();
-        self.free_slots.clear();
-        if self.raws.len() > cap {
-            self.raws.truncate(cap);
+        self.slab.clear();
+        self.live_bytes = 0;
+        if self.slab.capacity() > SLAB_MAX_RETAINED_CAP {
+            self.slab.shrink_to(SLAB_COMPACT_THRESHOLD);
         }
-        self.free_slots.extend((0..self.raws.len() as u32).rev());
     }
 
     pub(crate) fn run_window<F>(
@@ -786,19 +1066,18 @@ impl PileupEngine {
     where
         F: FnMut(PileupColumn<'_>) -> io::Result<()>,
     {
-        self.clear_active(config.max_depth);
+        self.clear_active();
 
         let (start, end) = task.emit_range();
         let ref_id = task.reference_sequence_id;
         let mut cur_pos = start;
 
-        stream_task_raw_records(
+        stream_task_raw_bytes(
             stream,
             ref_id,
             end,
             &task.bgzf_chunks,
-            task.estimated_comp_bytes,
-            |raw, _rec, align_start| {
+            |raw, align_start| {
                 let flush_target = align_start.min(end.saturating_add(1));
                 if cur_pos < flush_target {
                     self.flush_until(ref_id, &mut cur_pos, flush_target, config, &mut on_column)?;
@@ -808,28 +1087,7 @@ impl PileupEngine {
                     return Ok(false);
                 }
 
-                let Some(span) = alignment_span_fast_raw(raw)? else {
-                    return Ok(true);
-                };
-                let align_end =
-                    align_start
-                        .checked_add(span.saturating_sub(1))
-                        .ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "alignment end position overflow",
-                            )
-                        })?;
-                if align_end < cur_pos {
-                    return Ok(true);
-                }
-                self.push_from_raw_slice(
-                    raw,
-                    align_start,
-                    align_end,
-                    cur_pos.max(align_start),
-                    config.max_depth,
-                )?;
+                self.try_push_raw_if_covering(raw, align_start, cur_pos, config.max_depth)?;
                 Ok(true)
             },
         )?;
@@ -839,7 +1097,7 @@ impl PileupEngine {
             self.flush_until(ref_id, &mut cur_pos, end_plus_one, config, &mut on_column)?;
         }
 
-        self.clear_active(config.max_depth);
+        self.clear_active();
         Ok(())
     }
 
@@ -857,20 +1115,19 @@ impl PileupEngine {
             return Ok(());
         }
 
-        self.clear_active(config.max_depth);
+        self.clear_active();
         let ref_id = task.reference_sequence_id;
         let targets = &task.targets;
         let mut target_idx = 0usize;
         let mut cur_pos = targets[0].start.get();
         let max_end_bp = task.max_target_end.get();
 
-        stream_task_raw_records(
+        stream_task_raw_bytes(
             stream,
             ref_id,
             max_end_bp,
             &task.bgzf_chunks,
-            task.estimated_comp_bytes,
-            |raw, _rec, align_start| {
+            |raw, align_start| {
                 Self::flush_sites_until(
                     self,
                     ref_id,
@@ -885,29 +1142,7 @@ impl PileupEngine {
                     return Ok(false);
                 }
 
-                let Some(span) = alignment_span_fast_raw(raw)? else {
-                    return Ok(true);
-                };
-                let align_end =
-                    align_start
-                        .checked_add(span.saturating_sub(1))
-                        .ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "alignment end position overflow",
-                            )
-                        })?;
-                if align_end < cur_pos {
-                    return Ok(true);
-                }
-
-                self.push_from_raw_slice(
-                    raw,
-                    align_start,
-                    align_end,
-                    cur_pos.max(align_start),
-                    config.max_depth,
-                )?;
+                self.try_push_raw_if_covering(raw, align_start, cur_pos, config.max_depth)?;
                 Ok(true)
             },
         )?;
@@ -922,7 +1157,7 @@ impl PileupEngine {
             config,
             &mut on_column,
         )?;
-        self.clear_active(config.max_depth);
+        self.clear_active();
         Ok(())
     }
 
@@ -959,7 +1194,7 @@ impl PileupEngine {
                     let next_start = targets[*target_idx].start.get();
                     *cur_pos = next_start;
                     if engine.has_active() {
-                        engine.prune_expired(next_start, config.max_depth);
+                        engine.prune_expired(next_start);
                     }
                 }
             }
@@ -994,7 +1229,7 @@ impl PileupEngine {
                 continue;
             }
 
-            let has_entries = self.step_pos(pos, config.min_base_quality, config.max_depth)?;
+            let has_entries = self.step_pos(pos, config.min_base_quality)?;
             if self.active.is_empty() && config.skip_empty {
                 *cur_pos = target_pos;
                 break;
@@ -1011,5 +1246,56 @@ impl PileupEngine {
         }
 
         Ok(())
+    }
+}
+
+thread_local! {
+    static LOCAL_PILEUP_ENGINES: RefCell<Vec<PileupEngine>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) struct LocalPileupEngine {
+    engine: Option<PileupEngine>,
+}
+
+impl LocalPileupEngine {
+    #[inline]
+    pub(crate) fn get_mut(&mut self) -> &mut PileupEngine {
+        self.engine.as_mut().expect("local pileup engine present")
+    }
+}
+
+impl Drop for LocalPileupEngine {
+    fn drop(&mut self) {
+        if let Some(engine) = self.engine.take() {
+            return_local_pileup_engine(engine);
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn checkout_local_pileup_engine_raw() -> PileupEngine {
+    LOCAL_PILEUP_ENGINES
+        .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut v| v.pop()))
+        .ok()
+        .flatten()
+        .unwrap_or_else(PileupEngine::new)
+}
+
+#[inline]
+pub(crate) fn return_local_pileup_engine(mut engine: PileupEngine) {
+    engine.clear_active();
+    let _ = LOCAL_PILEUP_ENGINES.try_with(|cell| {
+        if let Ok(mut v) = cell.try_borrow_mut()
+            && v.len() < MAX_THREAD_LOCAL_ENGINES
+        {
+            v.push(engine);
+        }
+    });
+}
+
+#[inline]
+pub(crate) fn checkout_local_pileup_engine() -> LocalPileupEngine {
+    LocalPileupEngine {
+        engine: Some(checkout_local_pileup_engine_raw()),
     }
 }

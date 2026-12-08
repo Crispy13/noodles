@@ -30,6 +30,26 @@ pub(crate) fn alignment_span_fast_raw(raw: &[u8]) -> io::Result<Option<usize>> {
         return Ok(None);
     }
     let cigar_start = 32 + l_read_name;
+    if n_cigar_op == 1 {
+        let word = u32::from_le_bytes([
+            raw[cigar_start],
+            raw[cigar_start + 1],
+            raw[cigar_start + 2],
+            raw[cigar_start + 3],
+        ]);
+        let code = word & 0x0F;
+        if code > 8 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid BAM CIGAR op code {code}"),
+            ));
+        }
+        if ((REF_CONSUMING_CIGAR_MASK >> code) & 1) == 0 {
+            return Ok(None);
+        }
+        let op_len = (word >> 4) as usize;
+        return Ok((op_len > 0).then_some(op_len));
+    }
     let cigar_end = cigar_start + n_cigar_op * 4;
     alignment_span_fast_bytes(&raw[cigar_start..cigar_end])
 }

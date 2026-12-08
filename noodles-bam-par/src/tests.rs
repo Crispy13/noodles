@@ -5778,3 +5778,508 @@ fn test_aux_all_types_truncation_errors_and_raw_record_methods() -> io::Result<(
 
     Ok(())
 }
+
+#[test]
+fn test_par_pileup_sites_skip_empty_false_uncovered_bins_and_contigs() -> io::Result<()> {
+    let mut hdr_map = Map::<SamHeaderRecord>::default();
+    hdr_map
+        .other_fields_mut()
+        .insert(SORT_ORDER, COORDINATE.into());
+    let header = sam::Header::builder()
+        .set_header(hdr_map)
+        .add_reference_sequence(
+            "chr1",
+            Map::<ReferenceSequence>::new(const { NonZero::new(300_000).unwrap() }),
+        )
+        .add_reference_sequence(
+            "chr2",
+            Map::<ReferenceSequence>::new(const { NonZero::new(200_000).unwrap() }),
+        )
+        .add_reference_sequence(
+            "chrEmpty",
+            Map::<ReferenceSequence>::new(const { NonZero::new(100_000).unwrap() }),
+        )
+        .build();
+
+    let mut records = Vec::new();
+    for (tid, base_pos) in [(0usize, 500usize), (1usize, 40_000usize)] {
+        for i in 0..8usize {
+            records.push(
+                RecordBuf::builder()
+                    .set_name(format!("r_{tid}_{i}"))
+                    .set_flags(Flags::SEGMENTED | Flags::PROPERLY_SEGMENTED)
+                    .set_reference_sequence_id(tid)
+                    .set_alignment_start(Position::try_from(base_pos + i * 5).unwrap())
+                    .set_mapping_quality(MappingQuality::new(60).unwrap())
+                    .set_cigar([Op::new(Kind::Match, 50)].into_iter().collect())
+                    .set_sequence(Sequence::from(vec![b'A'; 50]))
+                    .set_quality_scores(QualityScores::from(vec![30u8; 50]))
+                    .build(),
+            );
+        }
+    }
+
+    let bai_fix = TempBamFixture::create(&header, &records, true)?;
+    let (csi_fix, _csi_path) = TempBamFixture::create_with_csi(&header, &records)?;
+
+    let sites: Vec<Region> = vec![
+        "chr1:520-520".parse().unwrap(),
+        "chr1:200000-200001".parse().unwrap(),
+        "chr2:100-100".parse().unwrap(),
+        "chr2:40020-40020".parse().unwrap(),
+        "chrEmpty:10-10".parse().unwrap(),
+        "chrEmpty:50000-50000".parse().unwrap(),
+    ];
+    let cfg = PileupConfig::default().with_skip_empty(false);
+
+    for path in [&bai_fix.bam_path, &csi_fix.bam_path] {
+        for mode in [IoMode::Pread, IoMode::Mmap] {
+            for &threads in &[1usize, 4] {
+                let r = ParallelReader::builder(path)
+                    .threads(threads)
+                    .io_mode(mode)
+                    .filter(RecordFilter::mapped_primary())
+                    .plan_config(
+                        PlanConfig::default()
+                            .with_target_chunk_bytes(1024)
+                            .with_max_targets_per_task(2),
+                    )
+                    .build()?;
+
+                let site_cols: Vec<(usize, usize, usize)> = r
+                    .par_pileup_sites(&sites, cfg, Vec::new, |v, col| {
+                        v.push((col.reference_sequence_id(), col.pos(), col.aligned_depth()));
+                        Ok(())
+                    })?
+                    .into_iter()
+                    .flatten()
+                    .collect();
+
+                let win_cols: Vec<(usize, usize, usize)> = r
+                    .pileup_regions(&sites)
+                    .config(cfg)
+                    .map(|col| Ok((col.reference_sequence_id(), col.pos(), col.aligned_depth())))?;
+
+                assert_eq!(site_cols, win_cols);
+                assert_eq!(
+                    site_cols,
+                    vec![
+                        (0, 520, 5),
+                        (0, 200_000, 0),
+                        (0, 200_001, 0),
+                        (1, 100, 0),
+                        (1, 40_020, 5),
+                        (2, 10, 0),
+                        (2, 50_000, 0),
+                    ]
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[test]
+fn test_compute_max_off_128kb_and_1mb_boundaries() -> io::Result<()> {
+    let mut hdr_map = Map::<SamHeaderRecord>::default();
+    hdr_map
+        .other_fields_mut()
+        .insert(SORT_ORDER, COORDINATE.into());
+    let header = sam::Header::builder()
+        .set_header(hdr_map)
+        .add_reference_sequence(
+            "chr1",
+            Map::<ReferenceSequence>::new(const { NonZero::new(2_500_000).unwrap() }),
+        )
+        .build();
+
+    let mut records = Vec::new();
+    // Pre-128kb reads including a long read spanning across 131_072, plus trailing 100-bp leaf reads.
+    let mut seq = Vec::new();
+    let mut qual = Vec::new();
+    for k in 0..3_000usize {
+        seq.push(b"ACGT"[k & 3]);
+        qual.push(30u8);
+    }
+    let long_seq = vec![b'G'; 1_200];
+    let long_qual = vec![32u8; 1_200];
+
+    let mut add_read = |name: String, pos: usize, len: usize| {
+        let s = if len == 1_200 {
+            long_seq.clone()
+        } else {
+            seq[..len].to_vec()
+        };
+        let q = if len == 1_200 {
+            long_qual.clone()
+        } else {
+            qual[..len].to_vec()
+        };
+        records.push(
+            RecordBuf::builder()
+                .set_name(name)
+                .set_flags(Flags::empty())
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::try_from(pos).unwrap())
+                .set_mapping_quality(MappingQuality::new(60).unwrap())
+                .set_cigar([Op::new(Kind::Match, len)].into_iter().collect())
+                .set_sequence(Sequence::from(s))
+                .set_quality_scores(QualityScores::from(q))
+                .build(),
+        );
+    };
+
+    // Place dense reads up to 131_072 and trailing reads right after in the 128kb leaf bin (none >128kb span).
+    for i in 0..350usize {
+        add_read(format!("p128_{i:04}"), 120_000 + i * 31, 100);
+    }
+    add_read("span_128kb".to_string(), 130_600, 1_200);
+    for i in 0..700usize {
+        add_read(format!("after128_{i:04}"), 131_073 + i * 40, 100);
+    }
+
+    // Place reads across exact 1 Mb boundary (1_048_576) and dense trailing tail after 1_048_577.
+    for i in 0..350usize {
+        add_read(format!("p1m_{i:04}"), 1_040_000 + i * 24, 100);
+    }
+    add_read("span_1mb".to_string(), 1_048_100, 1_200);
+    for i in 0..700usize {
+        add_read(format!("after1m_{i:04}"), 1_048_577 + i * 40, 100);
+    }
+
+    records.sort_by_key(|r| r.alignment_start());
+
+    let bai_fix = TempBamFixture::create(&header, &records, true)?;
+    let (csi_fix, _csi_path) = TempBamFixture::create_with_csi(&header, &records)?;
+
+    for path in [&bai_fix.bam_path, &csi_fix.bam_path] {
+        let r = ParallelReader::builder(path).threads(4).build()?;
+        let idx = r.index().unwrap();
+
+        for reg_str in ["chr1:130000-131072", "chr1:1048000-1048576"] {
+            let reg: Region = reg_str.parse().unwrap();
+            let (tid, start, end) = crate::planner::resolve_closed_region(r.header(), &reg)?;
+            let chunks = crate::planner::query_index_fast(idx, tid, start, end, true)?;
+            assert!(!chunks.is_empty());
+
+            // Must clamp strictly before trailing far blocks (i.e. < max file vpos) AND return 0 missing reads.
+            let file_len = fs::metadata(path)?.len();
+            let last_end_c = chunks.iter().map(|c| c.end().compressed()).max().unwrap();
+            assert!(
+                last_end_c < file_len,
+                "{reg_str}: expected clamped max_off < file_len ({last_end_c} vs {file_len})"
+            );
+
+            let mut got_names: Vec<String> = r
+                .par_fetch_regions(std::slice::from_ref(&reg), |_, rs| {
+                    let mut v = Vec::new();
+                    rs.for_each_record(|_, rec| {
+                        v.push(String::from_utf8_lossy(rec.name().unwrap().as_ref()).into_owned());
+                        Ok(())
+                    })?;
+                    Ok(v)
+                })?
+                .into_iter()
+                .flatten()
+                .collect();
+            got_names.sort();
+
+            let s_bp = start.get();
+            let e_bp = end.get();
+            let mut expected_names: Vec<String> = records
+                .iter()
+                .filter_map(|rec| {
+                    let rs = rec.alignment_start()?.get();
+                    let span = rec.cigar().alignment_span();
+                    let re = rs + span - 1;
+                    (re >= s_bp && rs <= e_bp)
+                        .then(|| String::from_utf8_lossy(rec.name().unwrap().as_ref()).into_owned())
+                })
+                .collect();
+            expected_names.sort();
+            assert_eq!(got_names, expected_names, "mismatch on {reg_str}");
+        }
+    }
+
+    Ok(())
+}
+
+#[test]
+fn test_record_slab_multi_compaction_high_depth_stress() -> io::Result<()> {
+    let header = make_coord_sorted_header();
+    let mut records = Vec::with_capacity(1_800);
+    // ~1,800 staggered reads x ~350 bytes => ~630 KiB churn over >256 KiB SLAB_COMPACT_THRESHOLD.
+    for i in 0..1_800usize {
+        let start = 1_000 + (i / 4) * 3;
+        let len = 180usize;
+        let mut seq = Vec::with_capacity(len);
+        let mut qual = Vec::with_capacity(len);
+        for j in 0..len {
+            seq.push(b"ACGT"[(i + j) & 3]);
+            qual.push(15 + ((i + j) % 25) as u8);
+        }
+        let cigar = if i % 5 == 0 {
+            vec![
+                Op::new(Kind::Match, 80),
+                Op::new(Kind::Insertion, 4),
+                Op::new(Kind::Match, 96),
+            ]
+        } else if i % 7 == 0 {
+            vec![
+                Op::new(Kind::Match, 60),
+                Op::new(Kind::Deletion, 2),
+                Op::new(Kind::Match, 120),
+            ]
+        } else {
+            vec![Op::new(Kind::Match, len)]
+        };
+
+        records.push(
+            RecordBuf::builder()
+                .set_name(format!("slab_long_read_name_{i:05}_{:032}", i * 7))
+                .set_flags(Flags::empty())
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::try_from(start).unwrap())
+                .set_mapping_quality(MappingQuality::new(60).unwrap())
+                .set_cigar(cigar.into_iter().collect())
+                .set_sequence(Sequence::from(seq))
+                .set_quality_scores(QualityScores::from(qual))
+                .build(),
+        );
+    }
+
+    let fix = TempBamFixture::create(&header, &records, true)?;
+    let region: Region = "chr1:900-2600".parse().unwrap();
+    let cfg = PileupConfig::default()
+        .with_max_depth(10_000)
+        .with_min_base_quality(20);
+
+    let r1 = ParallelReader::builder(&fix.bam_path).threads(1).build()?;
+    let r4 = ParallelReader::builder(&fix.bam_path)
+        .threads(4)
+        .plan_config(PlanConfig::default().with_target_chunk_bytes(16 * 1024))
+        .build()?;
+
+    let collect_cols = |reader: &ParallelReader| -> io::Result<Vec<(usize, usize, u64)>> {
+        reader.pileup(&region).config(cfg).map(|col| {
+            let mut hash = 0u64;
+            for seg in col.segments() {
+                let raw_copy = seg.to_raw_record();
+                assert_eq!(seg.raw_bytes(), raw_copy.as_bytes());
+                let q = u64::from(seg.qual().unwrap_or(0));
+                let b = u64::from(seg.base().unwrap_or(0));
+                let name_len = seg.record().name().map(|n| n.len()).unwrap_or(0) as u64;
+                hash = hash
+                    .wrapping_mul(131)
+                    .wrapping_add((b << 16) ^ (q << 8) ^ name_len);
+            }
+            Ok((col.pos(), col.aligned_depth(), hash))
+        })
+    };
+
+    let cols_1t = collect_cols(&r1)?;
+    let cols_4t = collect_cols(&r4)?;
+    assert_eq!(cols_1t, cols_4t);
+    assert!(!cols_1t.is_empty());
+
+    // Cross-check aligned depth sum against par_depth at exact positions when min_bq=0.
+    let depths = r4.par_depth(&region)?;
+    let cols_bq0 = r4
+        .pileup(&region)
+        .config(cfg.with_min_base_quality(0))
+        .map(|col| Ok((col.pos(), col.aligned_depth())))?;
+    for (pos, d) in cols_bq0 {
+        assert_eq!(d, depths[pos - 900] as usize, "depth mismatch at pos={pos}");
+    }
+
+    Ok(())
+}
+
+#[test]
+fn test_region_record_stream_nested_overlapping_targets() -> io::Result<()> {
+    let header = make_coord_sorted_header();
+    let mut records = Vec::new();
+    for i in 0..400usize {
+        let start = 1_000 + i * 35;
+        // Mix long 1_200 bp reads followed by short 60 bp reads to test non-monotonic end pruning!
+        let len = if i % 9 == 0 { 1_200usize } else { 60usize };
+        records.push(
+            RecordBuf::builder()
+                .set_name(format!("nest_{i:04}"))
+                .set_flags(Flags::empty())
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::try_from(start).unwrap())
+                .set_mapping_quality(MappingQuality::new(60).unwrap())
+                .set_cigar([Op::new(Kind::Match, len)].into_iter().collect())
+                .set_sequence(Sequence::from(vec![b'A'; len]))
+                .set_quality_scores(QualityScores::from(vec![30u8; len]))
+                .build(),
+        );
+    }
+
+    let fix = TempBamFixture::create(&header, &records, true)?;
+    let reader = ParallelReader::builder(&fix.bam_path)
+        .threads(2)
+        .plan_config(
+            PlanConfig::default()
+                .with_target_chunk_bytes(16 * 1024 * 1024)
+                .with_merge_gap_bytes(16 * 1024 * 1024),
+        )
+        .build()?;
+
+    let mut targets: Vec<Region> = vec!["chr1:1000-15000".parse().unwrap()];
+    for k in 0..250usize {
+        let p = 1_050 + k * 55;
+        targets.push(format!("chr1:{p}-{p}").parse().unwrap());
+    }
+
+    // Confirm single coalesced non-monotonic task.
+    let planned = reader.plan_regions(&targets)?;
+    assert_eq!(planned.len(), 1);
+    assert!(!planned[0].targets.windows(2).all(|w| w[0].end <= w[1].end));
+
+    let mut got_hits: Vec<(usize, String)> = reader
+        .par_fetch_regions(&targets, |_, rs| {
+            let mut local = Vec::new();
+            rs.for_each_record(|orig_idx, rec| {
+                local.push((
+                    orig_idx,
+                    String::from_utf8_lossy(rec.name().unwrap().as_ref()).into_owned(),
+                ));
+                Ok(())
+            })?;
+            Ok(local)
+        })?
+        .into_iter()
+        .flatten()
+        .collect();
+    got_hits.sort();
+
+    // Brute-force intersection oracle over targets.
+    let mut expected_hits: Vec<(usize, String)> = Vec::new();
+    for (orig_idx, reg) in targets.iter().enumerate() {
+        let (_, ts, te) = crate::planner::resolve_closed_region(reader.header(), reg)?;
+        let (ts_bp, te_bp) = (ts.get(), te.get());
+        for rec in &records {
+            let rs = rec.alignment_start().unwrap().get();
+            let span = rec.cigar().alignment_span();
+            let re = rs + span - 1;
+            if re >= ts_bp && rs <= te_bp {
+                expected_hits.push((
+                    orig_idx,
+                    String::from_utf8_lossy(rec.name().unwrap().as_ref()).into_owned(),
+                ));
+            }
+        }
+    }
+    expected_hits.sort();
+    assert_eq!(got_hits, expected_hits);
+
+    Ok(())
+}
+
+#[test]
+fn test_multi_bam_progress_batching_and_ordered_stream_pool_reuse() -> io::Result<()> {
+    let header = make_coord_sorted_header();
+    let mut recs = Vec::new();
+    // Write enough reads across chr1 to span multiple BGZF blocks cleanly.
+    for i in 0..1_200usize {
+        let flags = if i % 4 == 0 {
+            Flags::DUPLICATE
+        } else {
+            Flags::empty()
+        };
+        recs.push(
+            RecordBuf::builder()
+                .set_name(format!("prog_read_{i:04}"))
+                .set_flags(flags)
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::try_from(1_000 + i * 90).unwrap())
+                .set_mapping_quality(MappingQuality::new(60).unwrap())
+                .set_cigar([Op::new(Kind::Match, 120)].into_iter().collect())
+                .set_sequence(Sequence::from(vec![b'C'; 120]))
+                .set_quality_scores(QualityScores::from(vec![30u8; 120]))
+                .build(),
+        );
+    }
+
+    let fix = TempBamFixture::create(&header, &recs, true)?;
+    let progress = Progress::new();
+    let filter = RecordFilter::mapped_primary();
+
+    let r1 = ParallelReader::builder(&fix.bam_path)
+        .threads(2)
+        .filter(filter)
+        .progress(progress.clone())
+        .plan_config(PlanConfig::default().with_target_chunk_bytes(8 * 1024))
+        .build()?;
+    let r2 = ParallelReader::builder(&fix.bam_path)
+        .threads(2)
+        .filter(filter)
+        .plan_config(PlanConfig::default().with_target_chunk_bytes(8 * 1024))
+        .build()?;
+
+    let reg: Region = "chr1:1-150000".parse().unwrap();
+    let multi = MultiBamReader::new(vec![r1, r2])?;
+    multi.par_pileup(&reg, PileupConfig::default(), |_| Ok(()))?;
+    let snap = progress.snapshot();
+    assert!(snap.blocks_inflated > 0);
+    assert!(snap.records_passed >= 900);
+    assert!(snap.records_filtered >= 300);
+
+    // Exercise pooled ordered streams on both `ParallelReader::par_windows_ordered` and `MultiBamReader::par_windows_ordered`.
+    progress.reset();
+    let mut win_sum = 0usize;
+    multi.readers()[0].par_windows_ordered(
+        Some(std::slice::from_ref(&reg)),
+        2,
+        || (),
+        |_, task, ws| {
+            let (es, ee) = task.emit_range();
+            let mut c = 0usize;
+            ws.for_each_record(|rec| {
+                if let Some(Ok(pos)) = rec.alignment_start()
+                    && (es..=ee).contains(&pos.get())
+                {
+                    c += 1;
+                }
+                Ok(())
+            })?;
+            Ok(c)
+        },
+        |_, c| {
+            win_sum += c;
+            Ok(())
+        },
+    )?;
+    assert_eq!(win_sum, 900);
+    assert!(progress.snapshot().records_passed >= 900);
+
+    let mut multi_ord_sum = 0usize;
+    multi.par_windows_ordered(
+        Some(std::slice::from_ref(&reg)),
+        2,
+        || (),
+        |_, task, streams| {
+            let (es, ee) = task.emit_range();
+            let mut c = 0usize;
+            streams.for_each_record(0, |rec| {
+                if let Some(Ok(pos)) = rec.alignment_start()
+                    && (es..=ee).contains(&pos.get())
+                {
+                    c += 1;
+                }
+                Ok(())
+            })?;
+            Ok(c)
+        },
+        |_, c| {
+            multi_ord_sum += c;
+            Ok(())
+        },
+    )?;
+    assert_eq!(multi_ord_sum, win_sum);
+
+    Ok(())
+}

@@ -153,6 +153,11 @@ fn public_api_end_to_end_contract() -> io::Result<()> {
 
     let site_cols: usize = reader
         .par_pileup_sites(&sites, reader.pileup_config(), Vec::new, |v, col| {
+            for seg in col.segments() {
+                let raw_b = seg.raw_bytes();
+                let owned_raw = seg.to_raw_record();
+                assert_eq!(raw_b, owned_raw.as_bytes());
+            }
             v.push((col.pos(), col.aligned_depth()));
             Ok(())
         })?

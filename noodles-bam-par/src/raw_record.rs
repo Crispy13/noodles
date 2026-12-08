@@ -74,14 +74,19 @@ impl RawRecord {
     }
 
     #[inline]
+    pub(crate) fn from_validated_slice(bytes: &[u8]) -> Self {
+        Self(bytes.to_vec())
+    }
+
+    #[inline]
     pub(crate) fn copy_from_validated_slice(&mut self, bytes: &[u8]) {
         self.0.clear();
         self.0.extend_from_slice(bytes);
     }
 
     #[inline]
-    pub(crate) fn as_mut_vec(&mut self) -> &mut Vec<u8> {
-        &mut self.0
+    pub(crate) fn fallback_record_ref<'a>() -> RecordRef<'a> {
+        RecordRef::new(&FALLBACK_EMPTY_RECORD).unwrap_or_else(|| unreachable!())
     }
 
     /// Returns the raw BAM binary payload (`refID..aux`).
@@ -93,9 +98,7 @@ impl RawRecord {
     /// Borrows this owned record as a zero-copy [`RecordRef`].
     #[inline]
     pub fn as_record_ref(&self) -> RecordRef<'_> {
-        RecordRef::new(&self.0).unwrap_or_else(|| {
-            RecordRef::new(&FALLBACK_EMPTY_RECORD).unwrap_or_else(|| unreachable!())
-        })
+        RecordRef::new(&self.0).unwrap_or_else(Self::fallback_record_ref)
     }
 
     /// Converts into an owned [`noodles_bam::Record`] via single binary framing read (no field decode/re-encode).

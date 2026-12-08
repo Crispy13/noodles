@@ -67,31 +67,31 @@ impl Progress {
         Arc::new(Self::default())
     }
 
-    /// Records one completed BGZF block, its uncompressed payload size, and its record counts.
+    /// Atomically adds batched block and record counters accumulated by a worker stream.
     #[inline]
-    pub(crate) fn add_block(&self, comp_bytes: u64, uncomp_bytes: u64, passed: u64, filtered: u64) {
-        self.comp_bytes_done
-            .fetch_add(comp_bytes, Ordering::Relaxed);
-        self.uncomp_bytes_inflated
-            .fetch_add(uncomp_bytes, Ordering::Relaxed);
-        self.blocks_inflated.fetch_add(1, Ordering::Relaxed);
-        if passed > 0 {
-            self.records_passed.fetch_add(passed, Ordering::Relaxed);
+    pub(crate) fn add_batch(
+        &self,
+        comp_bytes: u64,
+        uncomp_bytes: u64,
+        blocks: u64,
+        cache_hits: u64,
+        passed: u64,
+        filtered: u64,
+    ) {
+        if comp_bytes > 0 {
+            self.comp_bytes_done
+                .fetch_add(comp_bytes, Ordering::Relaxed);
         }
-        if filtered > 0 {
-            self.records_filtered.fetch_add(filtered, Ordering::Relaxed);
+        if uncomp_bytes > 0 {
+            self.uncomp_bytes_inflated
+                .fetch_add(uncomp_bytes, Ordering::Relaxed);
         }
-    }
-
-    /// Records a worker LRU cache hit that avoided re-inflating a BGZF block.
-    #[inline]
-    pub(crate) fn add_cache_hit(&self) {
-        self.cache_hits.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Records passed and filtered record counts without incrementing block counts.
-    #[inline]
-    pub(crate) fn add_records(&self, passed: u64, filtered: u64) {
+        if blocks > 0 {
+            self.blocks_inflated.fetch_add(blocks, Ordering::Relaxed);
+        }
+        if cache_hits > 0 {
+            self.cache_hits.fetch_add(cache_hits, Ordering::Relaxed);
+        }
         if passed > 0 {
             self.records_passed.fetch_add(passed, Ordering::Relaxed);
         }
