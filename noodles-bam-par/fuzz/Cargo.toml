@@ -1,0 +1,31 @@
+[package]
+name = "noodles-bam-par-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+noodles-bam-par = { path = ".." }
+noodles-bgzf = { path = "../../noodles-bgzf", features = ["libdeflate"] }
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "fuzz_bgzf_and_record"
+path = "fuzz_targets/fuzz_bgzf_and_record.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_aux_and_cigar"
+path = "fuzz_targets/fuzz_aux_and_cigar.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_unindexed_sync"
+path = "fuzz_targets/fuzz_unindexed_sync.rs"
+doc = false

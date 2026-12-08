@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CRATE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+ROOT_DIR="$(cd "$CRATE_DIR/.." && pwd)"
+MANIFEST="$ROOT_DIR/Cargo.toml"
+
+RUN_FAST=1
+RUN_COV=0
+RUN_SAN=0
+RUN_FUZZ=0
+
+for arg in "$@"; do
+    case "$arg" in
+        --coverage)
+            RUN_FAST=0
+            RUN_COV=1
+            ;;
+        --sanitizers)
+            RUN_FAST=0
+            RUN_SAN=1
+            ;;
+        --fuzz)
+            RUN_FAST=0
+            RUN_FUZZ=1
+            ;;
+        --full)
+            RUN_FAST=1
+            RUN_COV=1
+            RUN_SAN=1
+            RUN_FUZZ=1
+            ;;
+        *)
+            echo "Unknown option: $arg" >&2
+            echo "Usage: $0 [--coverage] [--sanitizers] [--fuzz] [--full]" >&2
+            exit 2
+            ;;
+    esac
+done
+
+run_fast_gate() {
+    echo "=== [1/5] cargo fmt --check ==="
+    cargo fmt --manifest-path "$MANIFEST" --all -- --check
+
+    echo "=== [2/5] cargo clippy --all-targets -- -D warnings ==="
+    cargo clippy --manifest-path "$MANIFEST" -p noodles-bam-par --all-targets -- -D warnings
+
+    echo "=== [3/5] RUSTDOCFLAGS='-D warnings' cargo doc ==="
+    RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path "$MANIFEST" -p noodles-bam-par --no-deps
+
+    echo "=== [4/5] cargo nextest run --all-features + doctests ==="
+    if command -v cargo-nextest >/dev/null 2>&1; then
+        cargo nextest run --manifest-path "$MANIFEST" -p noodles-bam-par --all-features --status-level=fail --final-status-level=pass
+    else
+        cargo test --manifest-path "$MANIFEST" -p noodles-bam-par --all-features --tests --lib
+    fi
+    cargo test --manifest-path "$MANIFEST" -p noodles-bam-par --doc
+
+    echo "=== [5/5] cargo test --release ==="
+    cargo test --manifest-path "$MANIFEST" -p noodles-bam-par --release
+}
+
+run_coverage() {
+    echo "=== LLVM Source-Based Coverage (noodles-bam-par/src/) ==="
+    local sysroot host_triple bin_dir profdata_bin cov_bin cov_dir target_dir profdata
+    sysroot="$(rustc --print sysroot)"
+    host_triple="$(rustc -vV | awk '/^host:/ { print $2 }')"
+    bin_dir="$sysroot/lib/rustlib/$host_triple/bin"
+    profdata_bin="$bin_dir/llvm-profdata"
+    cov_bin="$bin_dir/llvm-cov"
+    if [[ ! -x "$profdata_bin" || ! -x "$cov_bin" ]]; then
+        echo "Missing llvm-profdata/llvm-cov in $bin_dir (install rustup component llvm-tools)" >&2
+        exit 1
+    fi
+
+    cov_dir="/tmp/noodles_bam_par_cov"
+    target_dir="/tmp/noodles_bam_par_cov_target"
+    profdata="$cov_dir/merged.profdata"
+    rm -rf "$cov_dir"
+    mkdir -p "$cov_dir"
+
+    RUSTFLAGS="-C instrument-coverage" \
+    LLVM_PROFILE_FILE="$cov_dir/p-%p-%m.profraw" \
+    CARGO_TARGET_DIR="$target_dir" \
+        cargo test --manifest-path "$MANIFEST" -p noodles-bam-par --all-features --lib --tests
+
+    "$profdata_bin" merge -sparse "$cov_dir"/*.profraw -o "$profdata"
+
+    local objects=()
+    while IFS= read -r exe; do
+        objects+=("-object=$exe")
+    done < <(
+        find "$target_dir/debug/deps" -maxdepth 1 -type f -executable \
+            \( -name 'noodles_bam_par-*' -o -name 'public_api-*' -o -name 'property_invariants-*' -o -name 'concurrency_stress-*' \)
+    )
+
+    "$cov_bin" report \
+        --instr-profile="$profdata" \
+        --ignore-filename-regex='tests\.rs|/tests/|/\.cargo/|/\.rustup/|noodles-(bam|bgzf|csi|sam|core)/' \
+        --show-branch-summary=false \
+        "${objects[@]}"
+}
+
+run_sanitizers() {
+    echo "=== Nightly AddressSanitizer (ASan) ==="
+    local host_triple san_target
+    host_triple="$(rustc -vV | awk '/^host:/ { print $2 }')"
+    san_target="/tmp/noodles_bam_par_san"
+
+    RUSTFLAGS="-Zsanitizer=address" \
+    CARGO_TARGET_DIR="$san_target/asan" \
+        cargo +nightly test --manifest-path "$MANIFEST" -p noodles-bam-par --all-features --target "$host_triple" --lib --tests
+
+    echo "=== Nightly ThreadSanitizer (TSan) ==="
+    local nightly_sysroot
+    nightly_sysroot="$(rustup run nightly rustc --print sysroot 2>/dev/null || true)"
+    if [[ -n "$nightly_sysroot" && -f "$nightly_sysroot/lib/rustlib/src/rust/library/Cargo.lock" ]]; then
+        RUSTFLAGS="-Zsanitizer=thread" \
+        CARGO_TARGET_DIR="$san_target/tsan" \
+            cargo +nightly test --manifest-path "$MANIFEST" -p noodles-bam-par --all-features -Z build-std --target "$host_triple" --lib --tests
+    else
+        echo "[SKIP] TSan skipped: nightly rust-src not installed (install with: rustup component add rust-src --toolchain nightly)"
+    fi
+}
+
+run_fuzz() {
+    echo "=== cargo +nightly fuzz smoke passes (10s per target) ==="
+    for t in fuzz_aux_and_cigar fuzz_bgzf_and_record fuzz_unindexed_sync; do
+        cargo +nightly fuzz run --fuzz-dir "$CRATE_DIR/fuzz" "$t" -- -max_total_time=10
+    done
+    rm -f /tmp/noodles_bam_par_fuzz_*.bam
+}
+
+if [[ "$RUN_FAST" -eq 1 ]]; then
+    run_fast_gate
+fi
+if [[ "$RUN_COV" -eq 1 ]]; then
+    run_coverage
+fi
+if [[ "$RUN_SAN" -eq 1 ]]; then
+    run_sanitizers
+fi
+if [[ "$RUN_FUZZ" -eq 1 ]]; then
+    run_fuzz
+fi

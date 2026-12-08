@@ -1,0 +1,273 @@
+//! External public-API contract integration test.
+
+mod common;
+
+use std::{
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+use noodles_bam_par::{
+    AuxValueRef, CancelToken, IoMode, MultiBamReader, ParallelReader, PileupConfig, PlanConfig,
+    PlanStats, Progress, RawRecord, RecordFilter, RecordRefExt, discover_associated_index,
+    merge_bgzf_chunks, plan_regions, plan_regions_for_sites, plan_whole_file, plan_windows,
+};
+use noodles_core::Region;
+
+#[test]
+fn public_api_end_to_end_contract() -> io::Result<()> {
+    let header = common::make_multi_contig_header();
+    let records = common::generate_rich_sorted_records(0xA1B2_C3D4, 420);
+    let fix = common::ExtFixture::create_bai(&header, &records)?;
+    let stock_total = common::stock_read_all_count(&fix.bam_path)?;
+
+    let pool = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap(),
+    );
+    let progress = Progress::new();
+    let cancel = CancelToken::new();
+    let filter = RecordFilter::mapped_primary().min_mapq(10).proper_pair();
+
+    let idx = discover_associated_index(&fix.bam_path)?.expect("associated .bai");
+    let reader = ParallelReader::builder(&fix.bam_path)
+        .index(Arc::new(idx))
+        .thread_pool(Arc::clone(&pool))
+        .io_mode(IoMode::Pread)
+        .filter(filter)
+        .plan_config(
+            PlanConfig::default()
+                .with_target_chunk_bytes(16 * 1024)
+                .with_merge_gap_bytes(4 * 1024)
+                .with_halo_bp(5)
+                .with_max_window_bp(50_000)
+                .with_max_targets_per_task(32),
+        )
+        .pileup_config(PileupConfig::default().with_min_base_quality(10))
+        .progress(progress.clone())
+        .cancel_token(cancel.clone())
+        .build()?;
+
+    // Whole-file APIs + RecordRefExt aux helpers.
+    let fold_sum: usize = reader
+        .par_fold_records(
+            || 0usize,
+            |acc, rec| {
+                let _ = rec.alignment_end_fast().transpose()?;
+                let _ = rec.matches_filter(filter);
+                if let Some(AuxValueRef::Int(_)) = rec.aux_raw(*b"NM")? {
+                    let _ = rec.aux_int(*b"NM")?;
+                    let _ = rec.aux_str(*b"RG")?;
+                    let _ = rec.aux_float(*b"XF")?;
+                }
+                *acc += 1;
+                Ok(())
+            },
+        )?
+        .into_iter()
+        .sum();
+    let reduced = reader.par_reduce_records(
+        || 0usize,
+        |acc, _| {
+            *acc += 1;
+            Ok(())
+        },
+        |a, b| a + b,
+    )?;
+    assert_eq!(fold_sum, reduced);
+
+    let mapped_names = reader.par_filter_map_records(|rec| {
+        Ok(rec
+            .name()
+            .map(|n| std::str::from_utf8(n.as_ref()).unwrap_or("").to_string()))
+    })?;
+    assert_eq!(mapped_names.len(), fold_sum);
+
+    // Bounded ordered chunk streaming + plan inspection helpers.
+    let mut ordered_chunks = 0usize;
+    reader.par_chunks_ordered(
+        4,
+        || (),
+        |_, cs| {
+            let mut n = 0usize;
+            cs.for_each_raw_record(|raw, _| {
+                let rr = RawRecord::from_raw_bytes(raw)?;
+                let _ = rr.as_record_ref();
+                n += 1;
+                Ok(())
+            })?;
+            Ok(n)
+        },
+        |_, n| {
+            ordered_chunks += n;
+            Ok(())
+        },
+    )?;
+    assert_eq!(ordered_chunks, fold_sum);
+
+    // Region, depth, pileup, site-jumping pileup, unmapped, and planning introspection.
+    let reg: Region = "chr1:1-160000".parse().unwrap();
+    let sites: Vec<Region> = (0..8)
+        .map(|k| {
+            format!("chr1:{}-{}", 540 + k * 18_000, 540 + k * 18_000)
+                .parse()
+                .unwrap()
+        })
+        .collect();
+
+    let reg_hits = AtomicUsize::new(0);
+    reader.par_query(&reg, |_| {
+        reg_hits.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    })?;
+    let reg_fold: usize = reader
+        .par_query_fold(
+            &reg,
+            || 0usize,
+            |acc, _| {
+                *acc += 1;
+                Ok(())
+            },
+        )?
+        .into_iter()
+        .sum();
+    assert_eq!(reg_hits.load(Ordering::Relaxed), reg_fold);
+
+    let depths = reader.par_depth(&reg)?;
+    assert_eq!(depths.len(), 160_000);
+    let win_depth_sum: u64 = reader
+        .par_depth_windows(Some(std::slice::from_ref(&reg)), |_, sl| {
+            Ok(sl.iter().map(|&d| u64::from(d)).sum::<u64>())
+        })?
+        .into_iter()
+        .sum();
+    assert_eq!(
+        win_depth_sum,
+        depths.iter().map(|&d| u64::from(d)).sum::<u64>()
+    );
+
+    let site_cols: usize = reader
+        .par_pileup_sites(&sites, reader.pileup_config(), Vec::new, |v, col| {
+            v.push((col.pos(), col.aligned_depth()));
+            Ok(())
+        })?
+        .into_iter()
+        .flatten()
+        .count();
+    let win_site_cols: usize = reader
+        .pileup_regions(&sites)
+        .config(reader.pileup_config())
+        .map(|col| Ok((col.pos(), col.aligned_depth())))?
+        .len();
+    assert_eq!(site_cols, win_site_cols);
+
+    let rtasks = reader.plan_regions(&sites)?;
+    let stasks = reader.plan_sites(&sites)?;
+    let wtasks = reader.plan_windows(Some(std::slice::from_ref(&reg)))?;
+    assert_eq!(
+        PlanStats::from_region_tasks(&rtasks).target_count,
+        sites.len()
+    );
+    assert!(PlanStats::from_region_tasks(&stasks).max_targets_per_task <= 32);
+    assert!(PlanStats::from_window_tasks(&wtasks).task_count > 0);
+
+    // Direct standalone planner functions & chunk merging.
+    let direct_r = plan_regions(
+        reader.header(),
+        reader.index().unwrap(),
+        &sites,
+        PlanConfig::default(),
+    )?;
+    let direct_s = plan_regions_for_sites(
+        reader.header(),
+        reader.index().unwrap(),
+        &sites,
+        PlanConfig::default(),
+    )?;
+    let direct_w = plan_windows(
+        reader.header(),
+        reader.index().unwrap(),
+        Some(&sites),
+        PlanConfig::default(),
+    )?;
+    let file_len = std::fs::metadata(&fix.bam_path)?.len();
+    let direct_chunks = plan_whole_file(
+        reader.header_end(),
+        file_len,
+        reader.index().unwrap(),
+        PlanConfig::default(),
+    );
+    assert!(
+        !direct_r.is_empty()
+            && !direct_s.is_empty()
+            && !direct_w.is_empty()
+            && !direct_chunks.is_empty()
+    );
+    let _ = merge_bgzf_chunks(direct_r[0].bgzf_chunks.clone(), 0);
+
+    // Ordered windowed streaming.
+    let mut ord_wins = 0usize;
+    reader.par_windows_ordered(
+        Some(std::slice::from_ref(&reg)),
+        4,
+        || (),
+        |_, _, ws| {
+            let mut n = 0usize;
+            ws.for_each_record(|_| {
+                n += 1;
+                Ok(())
+            })?;
+            Ok(n)
+        },
+        |_, n| {
+            ord_wins += n;
+            Ok(())
+        },
+    )?;
+    assert!(ord_wins >= reg_fold);
+
+    // Progress telemetry & MultiBamReader with Mmap reader.
+    let mmap_r = ParallelReader::builder(&fix.bam_path)
+        .io_mode(IoMode::Mmap)
+        .filter(filter)
+        .build()?;
+    let multi = MultiBamReader::new(vec![reader, mmap_r])?;
+    let multi_cols = multi.par_pileup_windows(
+        Some(std::slice::from_ref(&reg)),
+        PileupConfig::default().with_min_base_quality(10),
+        || 0usize,
+        |cnt, _, col| {
+            assert_eq!(col.sample(0).aligned_depth(), col.sample(1).aligned_depth());
+            *cnt += 1;
+            Ok(())
+        },
+    )?;
+    assert!(!multi_cols.is_empty());
+
+    let unindexed = ParallelReader::from_path_unindexed(&fix.bam_path)?;
+    let all_cnt: usize = unindexed
+        .par_fold_records(
+            || 0usize,
+            |acc, _| {
+                *acc += 1;
+                Ok(())
+            },
+        )?
+        .into_iter()
+        .sum();
+    assert_eq!(all_cnt, stock_total);
+
+    let snap = progress.snapshot();
+    assert!(snap.comp_bytes_done > 0);
+    assert!(snap.uncomp_bytes_inflated > 0);
+    assert!(snap.blocks_inflated > 0);
+    assert!(snap.records_passed > 0);
+    assert!(snap.records_filtered > 0);
+
+    Ok(())
+}

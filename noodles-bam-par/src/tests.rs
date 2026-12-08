@@ -5040,3 +5040,741 @@ fn test_lpt_single_stride_heavy_tasks_and_progress_telemetry() -> io::Result<()>
 
     Ok(())
 }
+
+#[test]
+fn test_empty_zero_byte_and_header_only_bams_pread_and_mmap() -> io::Result<()> {
+    let dir = std::env::temp_dir().join(format!("noodles_bam_par_empty_{}", std::process::id()));
+    fs::create_dir_all(&dir)?;
+
+    // 1. Zero-byte file: must return Err cleanly (never panic) for both Pread and Mmap.
+    let zero_path = dir.join("zero.bam");
+    fs::write(&zero_path, [])?;
+    for mode in [IoMode::Pread, IoMode::Mmap] {
+        assert!(
+            ParallelReader::builder(&zero_path)
+                .allow_unindexed(true)
+                .io_mode(mode)
+                .build()
+                .is_err(),
+            "zero-byte BAM must fail cleanly in mode {mode:?}"
+        );
+    }
+
+    // 2. Zero-contig header-only BAM (0 records): Pread + Mmap unindexed scans succeed with 0 items.
+    let zero_contig_hdr = sam::Header::builder().build();
+    let fix_zero_contig = TempBamFixture::create(&zero_contig_hdr, &[], false)?;
+    for mode in [IoMode::Pread, IoMode::Mmap] {
+        let r = ParallelReader::builder(&fix_zero_contig.bam_path)
+            .allow_unindexed(true)
+            .io_mode(mode)
+            .threads(2)
+            .build()?;
+        let cnt: usize = r
+            .par_fold_records(
+                || 0usize,
+                |c, _| {
+                    *c += 1;
+                    Ok(())
+                },
+            )?
+            .into_iter()
+            .sum();
+        assert_eq!(cnt, 0);
+    }
+
+    // 3. Multi-contig header-only indexed BAM (0 records): test every query/pileup/multi API.
+    let header = make_coord_sorted_header();
+    let fix_empty = TempBamFixture::create(&header, &[], true)?;
+    let reg: Region = "chr1:1-1000".parse().unwrap();
+    let site: Region = "chr1:50-50".parse().unwrap();
+
+    for mode in [IoMode::Pread, IoMode::Mmap] {
+        let r = ParallelReader::builder(&fix_empty.bam_path)
+            .io_mode(mode)
+            .threads(2)
+            .build()?;
+        let n_fold: usize = r
+            .par_fold_records(
+                || 0usize,
+                |c, _| {
+                    *c += 1;
+                    Ok(())
+                },
+            )?
+            .into_iter()
+            .sum();
+        assert_eq!(n_fold, 0);
+
+        let mut ordered = 0usize;
+        r.par_chunks_ordered(
+            4,
+            || (),
+            |_, s| {
+                let mut c = 0usize;
+                s.for_each_record(|_| {
+                    c += 1;
+                    Ok(())
+                })?;
+                Ok(c)
+            },
+            |_, c| {
+                ordered += c;
+                Ok(())
+            },
+        )?;
+        assert_eq!(ordered, 0);
+
+        let q_hits = AtomicUsize::new(0);
+        r.par_query(&reg, |_| {
+            q_hits.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })?;
+        assert_eq!(q_hits.load(Ordering::Relaxed), 0);
+        assert_eq!(r.par_depth(&reg)?, vec![0u32; 1000]);
+        assert!(
+            r.par_pileup_sites(
+                std::slice::from_ref(&site),
+                PileupConfig::default(),
+                Vec::new,
+                |v, c| {
+                    v.push(c.pos());
+                    Ok(())
+                }
+            )?
+            .into_iter()
+            .flatten()
+            .next()
+            .is_none()
+        );
+        assert!(
+            r.par_fetch_regions(std::slice::from_ref(&reg), |_, rs| {
+                let mut v = Vec::new();
+                rs.for_each_record(|_, _| {
+                    v.push(1usize);
+                    Ok(())
+                })?;
+                Ok(v)
+            })?
+            .into_iter()
+            .flatten()
+            .next()
+            .is_none()
+        );
+        assert_eq!(
+            r.par_unmapped(|_, cs| {
+                let mut n = 0usize;
+                cs.for_each_record(|_| {
+                    n += 1;
+                    Ok(())
+                })?;
+                Ok(n)
+            })?
+            .into_iter()
+            .sum::<usize>(),
+            0
+        );
+
+        let r2 = ParallelReader::builder(&fix_empty.bam_path)
+            .io_mode(mode)
+            .threads(2)
+            .build()?;
+        let multi = MultiBamReader::new(vec![r, r2])?;
+        assert!(
+            multi
+                .par_pileup_windows(
+                    Some(std::slice::from_ref(&reg)),
+                    PileupConfig::default(),
+                    Vec::new,
+                    |v, _, col| {
+                        v.push(col.pos());
+                        Ok(())
+                    },
+                )?
+                .is_empty()
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn test_spec_corner_cigars_missing_seq_missing_qual_and_multi_indels() -> io::Result<()> {
+    let header = make_coord_sorted_header();
+    let seq10 = b"ACGTACGTAC";
+    let qual10 = vec![32u8; 10];
+
+    let records = vec![
+        // Missing sequence (`*`, l_seq == 0) with valid 10M CIGAR.
+        RecordBuf::builder()
+            .set_name("missing_seq_10m")
+            .set_flags(Flags::empty())
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::try_from(100).unwrap())
+            .set_mapping_quality(MappingQuality::new(50).unwrap())
+            .set_cigar([Op::new(Kind::Match, 10)].into_iter().collect())
+            .build(),
+        // Sequence present, missing quality (`*` / 0xFF).
+        RecordBuf::builder()
+            .set_name("missing_qual_10m")
+            .set_flags(Flags::empty())
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::try_from(100).unwrap())
+            .set_mapping_quality(MappingQuality::new(50).unwrap())
+            .set_cigar([Op::new(Kind::Match, 10)].into_iter().collect())
+            .set_sequence(Sequence::from(seq10.to_vec()))
+            .build(),
+        // Clip/insert/pad-only CIGAR (consumes 0 reference bases).
+        RecordBuf::builder()
+            .set_name("clip_ins_pad_only")
+            .set_flags(Flags::empty())
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::try_from(102).unwrap())
+            .set_mapping_quality(MappingQuality::new(50).unwrap())
+            .set_cigar(
+                [
+                    Op::new(Kind::HardClip, 2),
+                    Op::new(Kind::SoftClip, 3),
+                    Op::new(Kind::Insertion, 4),
+                    Op::new(Kind::Pad, 2),
+                ]
+                .into_iter()
+                .collect(),
+            )
+            .set_sequence(Sequence::from(b"ACGTACG".to_vec()))
+            .set_quality_scores(QualityScores::from(vec![30u8; 7]))
+            .build(),
+        // Complex multi-indel / skip / = / X read (`5M2I3D4N4=2X4D`).
+        RecordBuf::builder()
+            .set_name("complex_indels")
+            .set_flags(Flags::empty())
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::try_from(103).unwrap())
+            .set_mapping_quality(MappingQuality::new(60).unwrap())
+            .set_cigar(
+                [
+                    Op::new(Kind::Match, 5),
+                    Op::new(Kind::Insertion, 2),
+                    Op::new(Kind::Deletion, 3),
+                    Op::new(Kind::Skip, 4),
+                    Op::new(Kind::SequenceMatch, 4),
+                    Op::new(Kind::SequenceMismatch, 2),
+                    Op::new(Kind::Deletion, 4),
+                ]
+                .into_iter()
+                .collect(),
+            )
+            .set_sequence(Sequence::from(b"ACGTATTGGCCAA".to_vec()))
+            .set_quality_scores(QualityScores::from(vec![35u8; 13]))
+            .build(),
+    ];
+
+    let fix = TempBamFixture::create(&header, &records, true)?;
+    let reg: Region = "chr1:95-140".parse().unwrap();
+    let pcfg = PileupConfig::default().with_max_depth(100);
+    let oracle = oracle_pileup_window(&records, 95, 140, pcfg);
+
+    for mode in [IoMode::Pread, IoMode::Mmap] {
+        let r = ParallelReader::builder(&fix.bam_path)
+            .io_mode(mode)
+            .threads(2)
+            .build()?;
+
+        let got_cols: Vec<(usize, Vec<OracleSegment>)> = r
+            .pileup(&reg)
+            .config(pcfg)
+            .windows(Vec::new, |acc, _, col| {
+                acc.push((col.pos(), collect_col_segments(&col)));
+                Ok(())
+            })?
+            .into_iter()
+            .flatten()
+            .collect();
+        let expected: Vec<(usize, Vec<OracleSegment>)> =
+            oracle.iter().map(|(&p, s)| (p, s.clone())).collect();
+        assert_eq!(
+            got_cols, expected,
+            "spec corner pileup parity mode={mode:?}"
+        );
+
+        let sites: Vec<Region> = [100usize, 102, 107, 109, 114, 121]
+            .into_iter()
+            .map(|p| format!("chr1:{p}-{p}").parse().unwrap())
+            .collect();
+        let got_sites: Vec<(usize, Vec<OracleSegment>)> = r
+            .par_pileup_sites(&sites, pcfg, Vec::new, |acc, col| {
+                acc.push((col.pos(), collect_col_segments(&col)));
+                Ok(())
+            })?
+            .into_iter()
+            .flatten()
+            .collect();
+        let exp_sites: Vec<(usize, Vec<OracleSegment>)> = [100usize, 102, 107, 109, 114, 121]
+            .into_iter()
+            .filter_map(|p| oracle.get(&p).cloned().map(|s| (p, s)))
+            .collect();
+        assert_eq!(
+            got_sites, exp_sites,
+            "spec corner par_pileup_sites mode={mode:?}"
+        );
+
+        let depths = r.par_depth(&reg)?;
+        for (i, &d) in depths.iter().enumerate() {
+            let pos = 95 + i;
+            let exp_d = oracle
+                .get(&pos)
+                .map(|segs| segs.iter().filter(|s| !s.is_del && !s.is_refskip).count())
+                .unwrap_or(0);
+            assert_eq!(d as usize, exp_d, "par_depth at pos {pos}");
+        }
+
+        // Verify empty-span clip/insert/pad read still aligns to `[102, 102]` in `par_fetch_regions`.
+        let names: Vec<String> = r
+            .par_fetch_regions(&["chr1:102-102".parse().unwrap()], |_, rs| {
+                let mut v = Vec::new();
+                rs.for_each_record(|_, rec| {
+                    let _ = rec.alignment_end_fast().transpose()?;
+                    v.push(rec.name().unwrap().to_string());
+                    Ok(())
+                })?;
+                Ok(v)
+            })?
+            .into_iter()
+            .flatten()
+            .collect();
+        assert!(names.contains(&"clip_ins_pad_only".to_string()));
+        assert_eq!(names.len(), 3);
+    }
+
+    // Confirm `qual10` unused warning avoided.
+    let _ = qual10;
+    Ok(())
+}
+
+#[test]
+fn test_record_filter_pushdown_column_existence_semantics() -> io::Result<()> {
+    let header = make_coord_sorted_header();
+    let seq = b"ACGTACGTAC";
+    let qual = vec![30u8; 10];
+    let records = vec![
+        // Pos 100..109 covered ONLY by SECONDARY / non-proper-pair read.
+        RecordBuf::builder()
+            .set_name("sec_only")
+            .set_flags(Flags::SECONDARY)
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::try_from(100).unwrap())
+            .set_mapping_quality(MappingQuality::new(60).unwrap())
+            .set_cigar([Op::new(Kind::Match, 10)].into_iter().collect())
+            .set_sequence(Sequence::from(seq.to_vec()))
+            .set_quality_scores(QualityScores::from(qual.clone()))
+            .build(),
+        // Pos 200..209 covered by a proper primary pair.
+        RecordBuf::builder()
+            .set_name("proper_primary")
+            .set_flags(Flags::SEGMENTED | Flags::PROPERLY_SEGMENTED)
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::try_from(200).unwrap())
+            .set_mapping_quality(MappingQuality::new(60).unwrap())
+            .set_cigar([Op::new(Kind::Match, 10)].into_iter().collect())
+            .set_sequence(Sequence::from(seq.to_vec()))
+            .set_quality_scores(QualityScores::from(qual))
+            .build(),
+    ];
+
+    let fix = TempBamFixture::create(&header, &records, true)?;
+    let sites: Vec<Region> = vec![
+        "chr1:105-105".parse().unwrap(),
+        "chr1:205-205".parse().unwrap(),
+    ];
+    let pushdown = RecordFilter::all()
+        .exclude_flags(Flags::UNMAPPED | Flags::SECONDARY | Flags::SUPPLEMENTARY)
+        .proper_pair();
+
+    let r_push = ParallelReader::builder(&fix.bam_path)
+        .threads(2)
+        .filter(pushdown)
+        .build()?;
+    let cols_skip: Vec<(usize, usize)> = r_push
+        .par_pileup_sites(
+            &sites,
+            PileupConfig::default().with_skip_empty(true),
+            Vec::new,
+            |v, c| {
+                v.push((c.pos(), c.depth()));
+                Ok(())
+            },
+        )?
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(cols_skip, vec![(205, 1)]);
+
+    let cols_keep_empty: Vec<(usize, usize)> = r_push
+        .par_pileup_sites(
+            &sites,
+            PileupConfig::default().with_skip_empty(false),
+            Vec::new,
+            |v, c| {
+                v.push((c.pos(), c.depth()));
+                Ok(())
+            },
+        )?
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(cols_keep_empty, vec![(105, 0), (205, 1)]);
+
+    let r_unmapped_only = ParallelReader::builder(&fix.bam_path)
+        .threads(2)
+        .filter(RecordFilter::all().exclude_flags(Flags::UNMAPPED))
+        .build()?;
+    let cols_unpushed: Vec<(usize, usize)> = r_unmapped_only
+        .par_pileup_sites(
+            &sites,
+            PileupConfig::default().with_skip_empty(true),
+            Vec::new,
+            |v, c| {
+                let kept = c
+                    .segments()
+                    .filter(|s| {
+                        let f = s.record().flags();
+                        !f.is_secondary() && f.is_properly_segmented()
+                    })
+                    .count();
+                v.push((c.pos(), kept));
+                Ok(())
+            },
+        )?
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(cols_unpushed, vec![(105, 0), (205, 1)]);
+
+    Ok(())
+}
+
+#[test]
+fn test_multi_bam_mismatched_contig_orders_missing_contigs_and_3_samples() -> io::Result<()> {
+    let make_hdr = |names: &[&str]| -> sam::Header {
+        let mut hdr_map = Map::<SamHeaderRecord>::default();
+        hdr_map
+            .other_fields_mut()
+            .insert(SORT_ORDER, COORDINATE.into());
+        let mut b = sam::Header::builder().set_header(hdr_map);
+        for &n in names {
+            b = b.add_reference_sequence(
+                n,
+                Map::<ReferenceSequence>::new(const { NonZero::new(100_000).unwrap() }),
+            );
+        }
+        b.build()
+    };
+
+    // Sample 0: [chr1, chr2, chr3]; Sample 1: [chr2, chr1] (missing chr3, swapped order);
+    // Sample 2: [chr3, chr1] (missing chr2).
+    let h0 = make_hdr(&["chr1", "chr2", "chr3"]);
+    let h1 = make_hdr(&["chr2", "chr1"]);
+    let h2 = make_hdr(&["chr3", "chr1"]);
+
+    let make_rec = |name: &str, tid: usize, pos: usize| -> RecordBuf {
+        RecordBuf::builder()
+            .set_name(name)
+            .set_flags(Flags::empty())
+            .set_reference_sequence_id(tid)
+            .set_alignment_start(Position::try_from(pos).unwrap())
+            .set_mapping_quality(MappingQuality::new(60).unwrap())
+            .set_cigar([Op::new(Kind::Match, 20)].into_iter().collect())
+            .set_sequence(Sequence::from(vec![b'A'; 20]))
+            .set_quality_scores(QualityScores::from(vec![30u8; 20]))
+            .build()
+    };
+
+    let recs0 = vec![
+        make_rec("s0_c1_a", 0, 100),
+        make_rec("s0_c2_a", 1, 200),
+        make_rec("s0_c3_a", 2, 300),
+    ];
+    let recs1 = vec![
+        make_rec("s1_c2_a", 0, 200), // tid 0 = chr2 in h1!
+        make_rec("s1_c2_b", 0, 205),
+        make_rec("s1_c1_a", 1, 100), // tid 1 = chr1 in h1!
+    ];
+    let recs2 = vec![
+        make_rec("s2_c3_a", 0, 300), // tid 0 = chr3 in h2!
+        make_rec("s2_c1_a", 1, 100), // tid 1 = chr1 in h2!
+    ];
+
+    let f0 = TempBamFixture::create(&h0, &recs0, true)?;
+    let f1 = TempBamFixture::create(&h1, &recs1, true)?;
+    let f2 = TempBamFixture::create(&h2, &recs2, true)?;
+
+    let pcfg = PlanConfig::default().with_target_chunk_bytes(256);
+    let r0 = ParallelReader::builder(&f0.bam_path)
+        .threads(2)
+        .plan_config(pcfg)
+        .build()?;
+    let r1 = ParallelReader::builder(&f1.bam_path)
+        .threads(2)
+        .plan_config(pcfg)
+        .build()?;
+    let r2 = ParallelReader::builder(&f2.bam_path)
+        .threads(2)
+        .plan_config(pcfg)
+        .build()?;
+    let multi = MultiBamReader::new(vec![r0, r1, r2])?;
+
+    let cols: Vec<(String, usize, usize, usize, usize)> = multi
+        .par_pileup_windows(None, PileupConfig::default(), Vec::new, |acc, _, col| {
+            acc.push((
+                col.reference_name().to_string(),
+                col.pos(),
+                col.sample(0).depth(),
+                col.sample(1).depth(),
+                col.sample(2).depth(),
+            ));
+            Ok(())
+        })?
+        .into_iter()
+        .flatten()
+        .collect();
+
+    assert!(cols.contains(&("chr1".to_string(), 100, 1, 1, 1)));
+    assert!(cols.contains(&("chr2".to_string(), 205, 1, 2, 0)));
+    assert!(cols.contains(&("chr3".to_string(), 300, 1, 0, 1)));
+
+    // Verify `par_windows_with` across explicit regions respects per-BAM contig mapping.
+    let regs: Vec<Region> = vec![
+        "chr2:190-240".parse().unwrap(),
+        "chr3:290-330".parse().unwrap(),
+    ];
+    let counts: Vec<(String, [usize; 3])> = multi.par_windows_with(
+        Some(&regs),
+        || (),
+        |_, task, mws| {
+            let mut c = [0usize; 3];
+            for (bi, slot) in c.iter_mut().enumerate() {
+                mws.for_each_record(bi, |_| {
+                    *slot += 1;
+                    Ok(())
+                })?;
+            }
+            Ok((task.reference_name.to_string(), c))
+        },
+    )?;
+    assert_eq!(
+        counts,
+        vec![
+            ("chr2".to_string(), [1, 2, 0]),
+            ("chr3".to_string(), [1, 0, 1])
+        ]
+    );
+
+    Ok(())
+}
+
+#[test]
+fn test_deterministic_byte_mutation_and_truncation_fuzz() -> io::Result<()> {
+    let header = make_coord_sorted_header();
+    let records = make_synthetic_records(false);
+    let fix = TempBamFixture::create(&header, &records, false)?;
+    let raw_file = fs::read(&fix.bam_path)?;
+
+    let mut rng = TestRng::new(0xF00D_CAFE_BEEF_1234);
+
+    // 1. Byte-level parser fuzzing (headers, BGZF blocks, BAM bounds, CIGAR span, aux tags).
+    for prefix_len in (0..raw_file.len().min(256)).step_by(3) {
+        let _ = crate::block_stream::parse_bgzf_header(&raw_file[..prefix_len], 0);
+        let mut dst = [0u8; crate::block_stream::MAX_BGZF_BLOCK_SIZE];
+        let mut decomp = libdeflater::Decompressor::new();
+        let _ = crate::block_stream::inflate_bgzf_slice(
+            &raw_file[..prefix_len],
+            0,
+            &mut decomp,
+            &mut dst,
+            true,
+        );
+    }
+
+    let mut buf = vec![0u8; 512];
+    for iter in 0..500usize {
+        let len = rng.gen_range(512);
+        for b in &mut buf[..len] {
+            *b = rng.next_u64() as u8;
+        }
+        let slice = &buf[..len];
+        let _ = crate::block_stream::parse_bgzf_header(slice, iter as u64);
+        let _ = crate::block_stream::validate_bam_record_bounds(slice);
+        let _ = crate::aux::find_aux_raw(slice, *b"NM");
+        let _ = crate::aux::find_aux_raw(slice, *b"XA");
+        let _ = crate::ext::alignment_span_fast_bytes(slice);
+        let scalar = crate::ext::alignment_span_scalar(slice);
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") && (len & 3) == 0 && len >= 64 {
+            // SAFETY: runtime AVX2 check above.
+            let avx = unsafe { crate::ext::alignment_span_avx2(slice) };
+            assert_eq!(avx.is_ok(), scalar.is_ok(), "avx2/scalar error parity");
+            if let (Ok(a), Ok(s)) = (avx, scalar) {
+                assert_eq!(a, s, "avx2/scalar value parity at len={len}");
+            }
+        }
+    }
+
+    // 2. End-to-end truncated/mutated BAM files under both Pread and Mmap (0 panics).
+    let dir = std::env::temp_dir().join(format!("noodles_bam_par_fuzz_{}", std::process::id()));
+    fs::create_dir_all(&dir)?;
+    for cut in [
+        1usize,
+        18,
+        28,
+        64,
+        256,
+        raw_file.len() / 2,
+        raw_file.len() - 1,
+    ] {
+        let p = dir.join(format!("trunc_{cut}.bam"));
+        fs::write(&p, &raw_file[..cut.min(raw_file.len())])?;
+        for mode in [IoMode::Pread, IoMode::Mmap] {
+            if let Ok(r) = ParallelReader::builder(&p)
+                .allow_unindexed(true)
+                .io_mode(mode)
+                .threads(2)
+                .build()
+            {
+                let _ = r.par_for_each_record(|_| Ok(()));
+            }
+        }
+    }
+
+    for trial in 0..16usize {
+        let mut mutated = raw_file.clone();
+        for _ in 0..8 {
+            let idx = rng.gen_range(mutated.len());
+            mutated[idx] ^= (rng.next_u64() as u8) | 1;
+        }
+        let p = dir.join(format!("mut_{trial}.bam"));
+        fs::write(&p, &mutated)?;
+        for mode in [IoMode::Pread, IoMode::Mmap] {
+            if let Ok(r) = ParallelReader::builder(&p)
+                .allow_unindexed(true)
+                .io_mode(mode)
+                .threads(2)
+                .build()
+            {
+                let _ = r.par_for_each_record(|_| Ok(()));
+            }
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn test_aux_all_types_truncation_errors_and_raw_record_methods() -> io::Result<()> {
+    use crate::aux::{AuxValueRef, find_aux_float, find_aux_int, find_aux_raw, find_aux_str};
+
+    // Pack every BAM aux subtype in one synthetic aux buffer and query each directly.
+    let mut aux = Vec::new();
+    aux.extend_from_slice(b"XAAZ"); // Char 'Z'
+    aux.extend_from_slice(&[b'X', b'1', b'c', (-42i8) as u8]);
+    aux.extend_from_slice(&[b'X', b'2', b'C', 200u8]);
+    aux.extend_from_slice(b"X3s");
+    aux.extend_from_slice(&(-1234i16).to_le_bytes());
+    aux.extend_from_slice(b"X4S");
+    aux.extend_from_slice(&50_000u16.to_le_bytes());
+    aux.extend_from_slice(b"X5i");
+    aux.extend_from_slice(&(-999_999i32).to_le_bytes());
+    aux.extend_from_slice(b"X6I");
+    aux.extend_from_slice(&3_000_000_000u32.to_le_bytes());
+    aux.extend_from_slice(b"XFf");
+    aux.extend_from_slice(&1.5f32.to_le_bytes());
+    aux.extend_from_slice(b"XZZhi\0");
+    aux.extend_from_slice(b"XHH0A1B\0");
+    for &(tag, sub, elem_sz) in &[
+        (*b"B1", b'c', 1usize),
+        (*b"B2", b'C', 1usize),
+        (*b"B3", b's', 2usize),
+        (*b"B4", b'S', 2usize),
+        (*b"B5", b'i', 4usize),
+        (*b"B6", b'I', 4usize),
+        (*b"B7", b'f', 4usize),
+    ] {
+        aux.extend_from_slice(&tag);
+        aux.push(b'B');
+        aux.push(sub);
+        aux.extend_from_slice(&2u32.to_le_bytes());
+        aux.resize(aux.len() + elem_sz * 2, 1);
+    }
+
+    assert_eq!(find_aux_raw(&aux, *b"XA")?, Some(AuxValueRef::Char(b'Z')));
+    assert_eq!(find_aux_int(&aux, *b"X1")?, Some(-42));
+    assert_eq!(find_aux_int(&aux, *b"X2")?, Some(200));
+    assert_eq!(find_aux_int(&aux, *b"X3")?, Some(-1234));
+    assert_eq!(find_aux_int(&aux, *b"X4")?, Some(50_000));
+    assert_eq!(find_aux_int(&aux, *b"X5")?, Some(-999_999));
+    assert_eq!(find_aux_int(&aux, *b"X6")?, Some(3_000_000_000));
+    assert_eq!(find_aux_float(&aux, *b"XF")?, Some(1.5));
+    assert_eq!(find_aux_str(&aux, *b"XZ")?, Some(b"hi".as_slice()));
+    assert_eq!(
+        find_aux_raw(&aux, *b"XH")?,
+        Some(AuxValueRef::Hex(b"0A1B".as_slice()))
+    );
+    assert_eq!(find_aux_str(&aux, *b"XH")?, Some(b"0A1B".as_slice()));
+    for (tag, sub) in [
+        (*b"B1", b'c'),
+        (*b"B2", b'C'),
+        (*b"B3", b's'),
+        (*b"B4", b'S'),
+        (*b"B5", b'i'),
+        (*b"B6", b'I'),
+        (*b"B7", b'f'),
+    ] {
+        match find_aux_raw(&aux, tag)? {
+            Some(AuxValueRef::Array { subtype, count, .. }) => {
+                assert_eq!(subtype, sub);
+                assert_eq!(count, 2);
+            }
+            other => panic!("unexpected array variant {other:?}"),
+        }
+    }
+
+    // Truncated / malformed aux payloads for every tag type must return Err.
+    assert!(find_aux_raw(b"XY", *b"XY").is_err());
+    for bad in [
+        b"XAA"[..].to_vec(),
+        b"X1c".to_vec(),
+        b"X2C".to_vec(),
+        b"X3s\x01".to_vec(),
+        b"X4S\x01".to_vec(),
+        b"X5i\x01\x02".to_vec(),
+        b"X6I\x01\x02".to_vec(),
+        b"XFf\x01\x02".to_vec(),
+        b"XZZabc".to_vec(),
+        b"XHHabc".to_vec(),
+        b"B0B".to_vec(),
+        b"B0Bc\x02\x00\x00\x00\x01".to_vec(),
+        b"B0BQ\x01\x00\x00\x00\x01".to_vec(),
+        vec![b'B', b'0', b'B', b'i', 0xFF, 0xFF, 0xFF, 0x7F], // huge array len overflows payload
+        b"X9?".to_vec(),
+    ] {
+        assert!(
+            find_aux_raw(&bad, *b"NN").is_err(),
+            "expected err for {bad:?}"
+        );
+    }
+
+    // Exercise RawRecord default fallback, copy_from_slice (valid & invalid), and into_vec.
+    let empty_rr = RawRecord::default();
+    let _ = empty_rr.as_record_ref();
+    let mut rr = RawRecord::default();
+    assert!(rr.copy_from_slice(&[0u8; 10]).is_err());
+    let mut valid_raw = vec![0u8; 32];
+    valid_raw[0..4].copy_from_slice(&(-1i32).to_le_bytes());
+    valid_raw[4..8].copy_from_slice(&(-1i32).to_le_bytes());
+    rr.copy_from_slice(&valid_raw)?;
+    assert_eq!(rr.as_bytes(), valid_raw.as_slice());
+    let owned_vec = rr.into_vec();
+    assert_eq!(owned_vec, valid_raw);
+
+    Ok(())
+}
