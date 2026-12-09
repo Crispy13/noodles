@@ -26,7 +26,7 @@ use crate::{
     },
     ext::alignment_span_fast_raw,
     filter::RecordFilter,
-    ordered::run_ordered_bounded,
+    ordered::{run_ordered_bounded, run_ordered_bounded_checked},
     pileup::{
         LocalPileupEngine, PileupColumn, PileupConfig, PileupEngine, checkout_local_pileup_engine,
     },
@@ -1408,6 +1408,19 @@ impl ParallelReader {
 
     /// Streams whole-file chunks in parallel and delivers outputs to `consumer(chunk_idx, item)`
     /// in **strict file order** while buffering at most `max_in_flight` results.
+    ///
+    /// `producer` runs on the Rayon pool; `consumer` runs on the calling thread (so it needs no
+    /// `Send` bound and may itself use the reader's pool without risking a deadlock).
+    ///
+    /// # Cancellation
+    ///
+    /// When the reader's [`CancelToken`] is cancelled the call stops early and still returns
+    /// `Ok(())`: `consumer` has then received a strict prefix `0, 1, ..., k` of the chunk results,
+    /// never a partial or out-of-order one. Callers that must tell a complete run from a cancelled
+    /// one should check [`CancelToken::is_cancelled`] afterwards (the writer-style APIs
+    /// [`Self::par_filter_to_writer`] / [`Self::par_query_to_writer`] instead return
+    /// [`io::ErrorKind::Interrupted`]). The first error from `producer` or `consumer` cancels the
+    /// remaining work and is returned.
     pub fn par_chunks_ordered<S, T, Init, Prod, Cons>(
         &self,
         max_in_flight: usize,
@@ -1419,14 +1432,37 @@ impl ParallelReader {
         T: Send,
         Init: Fn() -> S + Sync,
         Prod: Fn(&mut S, &mut ChunkStream<'_>) -> io::Result<T> + Sync,
-        Cons: FnMut(usize, T) -> io::Result<()> + Send,
+        Cons: FnMut(usize, T) -> io::Result<()>,
+    {
+        self.par_chunks_ordered_checked(max_in_flight, init, producer, consumer)
+            .map(|_| ())
+    }
+
+    /// [`Self::par_chunks_ordered`] reporting whether every chunk was consumed (`Ok(false)`: the
+    /// run was cut short by cancellation).
+    fn par_chunks_ordered_checked<S, T, Init, Prod, Cons>(
+        &self,
+        max_in_flight: usize,
+        init: Init,
+        producer: Prod,
+        consumer: Cons,
+    ) -> io::Result<bool>
+    where
+        T: Send,
+        Init: Fn() -> S + Sync,
+        Prod: Fn(&mut S, &mut ChunkStream<'_>) -> io::Result<T> + Sync,
+        Cons: FnMut(usize, T) -> io::Result<()>,
     {
         self.source.advise_sequential();
         let mut chunks = self.plan_whole_file_chunks(&self.cancel_token)?;
+        if self.cancel_token.is_cancelled() {
+            // Planning observed the cancellation and may have produced a truncated plan.
+            return Ok(false);
+        }
         chunks.sort_unstable_by_key(|c| c.chunk_index);
         let call_cancel = CancelToken::new();
 
-        run_ordered_bounded(
+        run_ordered_bounded_checked(
             self.pool.as_deref(),
             &chunks,
             max_in_flight,
@@ -1449,23 +1485,54 @@ impl ParallelReader {
 
     /// Streams matching `(task_index, item)` results across coalesced `regions` to `consumer` in
     /// deterministic planning order while buffering at most `max_in_flight` results.
+    ///
+    /// `producer` runs on the Rayon pool; `consumer` runs on the calling thread.
+    ///
+    /// # Cancellation
+    ///
+    /// Like [`Self::par_chunks_ordered`]: a cancelled [`CancelToken`] ends the call early with
+    /// `Ok(())` after `consumer` has received a strict prefix of the results (no gaps, no partial
+    /// items). The first error from `producer` or `consumer` is returned.
     pub fn par_fetch_regions_ordered<S, T, Init, Prod, Cons>(
         &self,
         regions: &[Region],
         max_in_flight: usize,
         init: Init,
         producer: Prod,
-        mut consumer: Cons,
+        consumer: Cons,
     ) -> io::Result<()>
     where
         T: Send,
         Init: Fn() -> S + Sync,
         Prod: Fn(&mut S, &RegionTask, &mut RegionRecordStream<'_>) -> io::Result<T> + Sync,
-        Cons: FnMut(usize, T) -> io::Result<()> + Send,
+        Cons: FnMut(usize, T) -> io::Result<()>,
+    {
+        self.par_fetch_regions_ordered_checked(regions, max_in_flight, init, producer, consumer)
+            .map(|_| ())
+    }
+
+    /// [`Self::par_fetch_regions_ordered`] reporting whether every task was consumed (`Ok(false)`:
+    /// cut short by cancellation).
+    fn par_fetch_regions_ordered_checked<S, T, Init, Prod, Cons>(
+        &self,
+        regions: &[Region],
+        max_in_flight: usize,
+        init: Init,
+        producer: Prod,
+        mut consumer: Cons,
+    ) -> io::Result<bool>
+    where
+        T: Send,
+        Init: Fn() -> S + Sync,
+        Prod: Fn(&mut S, &RegionTask, &mut RegionRecordStream<'_>) -> io::Result<T> + Sync,
+        Cons: FnMut(usize, T) -> io::Result<()>,
     {
         let index = self.require_index()?;
-        if self.cancel_token.is_cancelled() || regions.is_empty() {
-            return Ok(());
+        if regions.is_empty() {
+            return Ok(true);
+        }
+        if self.cancel_token.is_cancelled() {
+            return Ok(false);
         }
         self.source.advise_random();
         let (mut tasks, _) = self.install(|| {
@@ -1478,10 +1545,13 @@ impl ParallelReader {
                 self.adaptive_min_tasks(),
             )
         })?;
+        if self.cancel_token.is_cancelled() {
+            return Ok(false);
+        }
         tasks.sort_unstable_by_key(|t| t.task_index);
         let call_cancel = CancelToken::new();
 
-        run_ordered_bounded(
+        run_ordered_bounded_checked(
             self.pool.as_deref(),
             &tasks,
             max_in_flight,
@@ -1513,7 +1583,7 @@ impl ParallelReader {
         T: Send,
         Init: Fn() -> S + Sync,
         Prod: Fn(&mut S, &RegionTask, &mut RegionRecordStream<'_>) -> io::Result<T> + Sync,
-        Cons: FnMut(usize, T) -> io::Result<()> + Send,
+        Cons: FnMut(usize, T) -> io::Result<()>,
     {
         self.par_fetch_regions_ordered(
             std::slice::from_ref(region),
@@ -1530,6 +1600,15 @@ impl ParallelReader {
     ///
     /// Call `writer.write_header(reader.header())` before invoking this method, and call
     /// `writer.finish()` or `writer.try_finish()` when finished writing to `writer`.
+    ///
+    /// # Errors and cancellation
+    ///
+    /// The output is only complete when this returns `Ok`. If the reader's [`CancelToken`] is
+    /// cancelled (before or during the call) this returns [`io::ErrorKind::Interrupted`] instead of
+    /// the number of records written so far. On that, on any input error (CRC, malformed record,
+    /// I/O) and on a `predicate` error, `writer` is marked failed: further writes and
+    /// [`ParallelWriter::finish`] return an error and dropping it does **not** append the BGZF EOF
+    /// marker, so a truncated file is never mistaken for a complete BAM.
     pub fn par_filter_to_writer<W: io::Write + Send, F>(
         &self,
         writer: &mut ParallelWriter<W>,
@@ -1543,7 +1622,7 @@ impl ParallelReader {
         let max_in_flight = (self.pool_num_threads() * 2).max(8);
         let mut total_kept = 0u64;
 
-        self.par_chunks_ordered(
+        let completed = self.par_chunks_ordered_checked(
             max_in_flight,
             || BamBlockPacker::new(comp_lvl),
             |packer, stream| {
@@ -1563,9 +1642,8 @@ impl ParallelReader {
                 total_kept = total_kept.saturating_add(kept);
                 writer.write_compressed_bytes(&comp_out)
             },
-        )?;
-
-        Ok(total_kept)
+        );
+        finish_writer_call(writer, completed, total_kept)
     }
 
     /// Extracts all deduplicated records overlapping `regions` and matching [`RecordFilter`] +
@@ -1576,6 +1654,14 @@ impl ParallelReader {
     /// cleanly so every matching record is written **at most once**. Call
     /// `writer.write_header(reader.header())` before and `writer.finish()` / `writer.try_finish()`
     /// after writing.
+    ///
+    /// # Errors and cancellation
+    ///
+    /// Same contract as [`Self::par_filter_to_writer`]: a cancelled [`CancelToken`] yields
+    /// [`io::ErrorKind::Interrupted`] (not a partial count), and cancellation, input errors and
+    /// `predicate` errors mark `writer` failed so no EOF marker is ever appended to the truncated
+    /// output. Invalid `regions` (unknown contig, ...) are rejected before anything is written and
+    /// leave `writer` usable.
     pub fn par_query_to_writer<W: io::Write + Send, F>(
         &self,
         regions: &[Region],
@@ -1585,7 +1671,7 @@ impl ParallelReader {
     where
         F: Fn(RecordRef<'_>) -> io::Result<bool> + Sync,
     {
-        if regions.is_empty() || self.cancel_token.is_cancelled() {
+        if regions.is_empty() {
             return Ok(0);
         }
         let _ = self.require_index()?;
@@ -1636,12 +1722,16 @@ impl ParallelReader {
             )?;
         }
 
+        if self.cancel_token.is_cancelled() {
+            writer.mark_failed();
+            return Err(interrupted_err());
+        }
         writer.flush()?;
         let comp_lvl = parse_compression_level(writer.compression_level())?;
         let max_in_flight = (self.pool_num_threads() * 2).max(8);
         let mut total_kept = 0u64;
 
-        self.par_fetch_regions_ordered(
+        let completed = self.par_fetch_regions_ordered_checked(
             &merged_regions,
             max_in_flight,
             || BamBlockPacker::new(comp_lvl),
@@ -1672,9 +1762,8 @@ impl ParallelReader {
                 total_kept = total_kept.saturating_add(kept);
                 writer.write_compressed_bytes(&comp_out)
             },
-        )?;
-
-        Ok(total_kept)
+        );
+        finish_writer_call(writer, completed, total_kept)
     }
 
     /// Returns a pull-based iterator yielding owned [`RawRecord`]s across the whole file in strict
@@ -1883,7 +1972,7 @@ impl ParallelReader {
         T: Send,
         Init: Fn() -> S + Sync,
         Prod: Fn(&mut S, &WindowTask, &mut WindowRecordStream<'_>) -> io::Result<T> + Sync,
-        Cons: FnMut(usize, T) -> io::Result<()> + Send,
+        Cons: FnMut(usize, T) -> io::Result<()>,
     {
         let index = self.require_index()?;
         if self.cancel_token.is_cancelled() {
@@ -2654,6 +2743,34 @@ fn push_merged_region(
     Ok(())
 }
 
+fn interrupted_err() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Interrupted,
+        "operation cancelled; the output written so far is incomplete",
+    )
+}
+
+/// Maps the outcome of an ordered writer run to the public result: only a fully consumed run is
+/// `Ok`; cancellation becomes `Interrupted`. Any other outcome leaves `writer` failed so that
+/// `Drop` never seals a truncated stream with an EOF marker.
+fn finish_writer_call<W: io::Write>(
+    writer: &mut ParallelWriter<W>,
+    completed: io::Result<bool>,
+    total_kept: u64,
+) -> io::Result<u64> {
+    match completed {
+        Ok(true) => Ok(total_kept),
+        Ok(false) => {
+            writer.mark_failed();
+            Err(interrupted_err())
+        }
+        Err(e) => {
+            writer.mark_failed();
+            Err(e)
+        }
+    }
+}
+
 struct BamBlockPacker {
     compressor: libdeflater::Compressor,
     uncomp: Vec<u8>,
@@ -2709,8 +2826,35 @@ impl BamBlockPacker {
     }
 }
 
+/// Output of one chunk of a pull-iterator batch.
+struct ChunkBatch {
+    slab: Vec<u8>,
+    ranges: Vec<(usize, usize)>,
+    /// How the chunk ended.
+    end: ChunkEnd,
+}
+
+enum ChunkEnd {
+    /// Every record of the chunk was produced.
+    Complete,
+    /// The scan was cancelled part-way (the records produced so far are incomplete).
+    Cancelled,
+    /// The scan failed; `slab`/`ranges` hold the valid records before the failure.
+    Failed(io::Error),
+}
+
 /// Pull-based bounded-memory iterator yielding owned [`RawRecord`]s in strict file order,
 /// inflating and filtering chunks in parallel batches across Rayon on demand.
+///
+/// # Errors and cancellation
+///
+/// Records are delivered in exact file order. If a chunk fails (CRC mismatch, malformed record,
+/// I/O error) every record that precedes the failure in file order is still delivered first,
+/// then the error is returned exactly once and the iterator yields `None` forever. When the
+/// reader's [`CancelToken`] is cancelled the iterator stops delivering immediately: it returns
+/// [`io::ErrorKind::Interrupted`] once (never a partial or gappy batch) and then `None` forever.
+/// Cancelling after the last record was delivered is a clean end of iteration. A new iterator
+/// created after [`CancelToken::reset`] starts from the beginning of the file.
 pub struct ParallelRawRecords<'a> {
     reader: &'a ParallelReader,
     chunks: Vec<ByteChunk>,
@@ -2720,6 +2864,10 @@ pub struct ParallelRawRecords<'a> {
     ranges: Vec<(usize, usize)>,
     range_idx: usize,
     call_cancel: CancelToken,
+    /// Error to report once the records before it have been delivered.
+    pending_err: Option<io::Error>,
+    /// Set after the error / cancellation was reported or the end was reached.
+    finished: bool,
 }
 
 impl<'a> ParallelRawRecords<'a> {
@@ -2764,79 +2912,140 @@ impl<'a> ParallelRawRecords<'a> {
             ranges: Vec::with_capacity(4096),
             range_idx: 0,
             call_cancel,
+            pending_err: None,
+            finished: false,
         })
     }
 
-    fn fill_next_batch(&mut self) -> io::Result<bool> {
-        while self.range_idx >= self.ranges.len() {
-            if self.next_chunk_idx >= self.chunks.len() || self.reader.cancel_token.is_cancelled() {
-                return Ok(false);
-            }
-            let end = (self.next_chunk_idx + self.batch_size).min(self.chunks.len());
-            let batch = &self.chunks[self.next_chunk_idx..end];
-            self.next_chunk_idx = end;
+    #[inline]
+    fn is_cancelled(&self) -> bool {
+        self.reader.cancel_token.is_cancelled()
+    }
 
-            type ChunkSlabBatch = io::Result<(Vec<u8>, Vec<(usize, usize)>)>;
-            let reader = self.reader;
-            let call_cancel = &self.call_cancel;
-            let per_chunk: Vec<ChunkSlabBatch> = reader.install(|| {
-                batch
-                    .par_iter()
-                    .map_init(
-                        || reader.checkout_stream(Some(call_cancel)),
-                        |stream_res, chunk| {
-                            let stream = match stream_res {
-                                Ok(s) => s,
-                                Err(e) => {
-                                    return Err(io::Error::new(e.kind(), e.to_string()));
-                                }
-                            };
-                            let mut chunk_slab = Vec::with_capacity(
-                                (chunk.estimated_comp_bytes as usize)
-                                    .saturating_mul(2)
-                                    .min(4 * 1024 * 1024),
-                            );
-                            let mut chunk_ranges = Vec::new();
-                            stream.stream_raw_while(chunk.start, chunk.end, |raw, _| {
-                                let s = chunk_slab.len();
-                                chunk_slab.extend_from_slice(raw);
-                                chunk_ranges.push((s, chunk_slab.len()));
-                                Ok(true)
-                            })?;
-                            Ok((chunk_slab, chunk_ranges))
-                        },
-                    )
-                    .collect()
-            });
+    /// Ends the iteration with `err` (reported once by the caller).
+    fn fail<T>(&mut self, err: io::Error) -> io::Result<T> {
+        self.finished = true;
+        self.pending_err = None;
+        self.slab.clear();
+        self.ranges.clear();
+        self.range_idx = 0;
+        Err(err)
+    }
 
-            self.slab.clear();
-            self.ranges.clear();
-            self.range_idx = 0;
+    /// Inflates the next batch of chunks in parallel and stages its records in file order.
+    ///
+    /// Stops at the first chunk (in file order) that failed: its valid prefix is staged and the
+    /// error is deferred until those records were delivered. A cancelled chunk discards the whole
+    /// batch (`Interrupted`) so no partial or gappy output is ever served.
+    fn fill_next_batch(&mut self) {
+        let end = (self.next_chunk_idx + self.batch_size).min(self.chunks.len());
+        let batch = &self.chunks[self.next_chunk_idx..end];
+        self.next_chunk_idx = end;
 
-            for item in per_chunk {
-                let (chunk_slab, chunk_ranges) = item?;
-                let base = self.slab.len();
-                self.slab.extend_from_slice(&chunk_slab);
-                self.ranges.reserve(chunk_ranges.len());
-                for (s, e) in chunk_ranges {
-                    self.ranges.push((base + s, base + e));
+        let reader = self.reader;
+        let call_cancel = &self.call_cancel;
+        let per_chunk: Vec<ChunkBatch> = reader.install(|| {
+            batch
+                .par_iter()
+                .map_init(
+                    || reader.checkout_stream(Some(call_cancel)),
+                    |stream_res, chunk| {
+                        let mut out = ChunkBatch {
+                            slab: Vec::new(),
+                            ranges: Vec::new(),
+                            end: ChunkEnd::Complete,
+                        };
+                        let stream = match stream_res {
+                            Ok(s) => s,
+                            Err(e) => {
+                                out.end = ChunkEnd::Failed(io::Error::new(e.kind(), e.to_string()));
+                                return out;
+                            }
+                        };
+                        out.slab.reserve(
+                            (chunk.estimated_comp_bytes as usize)
+                                .saturating_mul(2)
+                                .min(4 * 1024 * 1024),
+                        );
+                        let res = stream.stream_raw_while(chunk.start, chunk.end, |raw, _| {
+                            let s = out.slab.len();
+                            out.slab.extend_from_slice(raw);
+                            out.ranges.push((s, out.slab.len()));
+                            Ok(true)
+                        });
+                        out.end = match res {
+                            Ok(true) => ChunkEnd::Complete,
+                            // The callback never stops the scan, so `false` means cancelled.
+                            Ok(false) => ChunkEnd::Cancelled,
+                            Err(e) => ChunkEnd::Failed(e),
+                        };
+                        out
+                    },
+                )
+                .collect()
+        });
+
+        self.slab.clear();
+        self.ranges.clear();
+        self.range_idx = 0;
+
+        for chunk in per_chunk {
+            match chunk.end {
+                ChunkEnd::Complete | ChunkEnd::Failed(_) => {
+                    let base = self.slab.len();
+                    self.slab.extend_from_slice(&chunk.slab);
+                    self.ranges.reserve(chunk.ranges.len());
+                    for (s, e) in chunk.ranges {
+                        self.ranges.push((base + s, base + e));
+                    }
+                    if let ChunkEnd::Failed(e) = chunk.end {
+                        // Later chunks follow the failure in file order and are never delivered.
+                        self.pending_err = Some(e);
+                        return;
+                    }
+                }
+                ChunkEnd::Cancelled => {
+                    self.slab.clear();
+                    self.ranges.clear();
+                    self.pending_err = Some(interrupted_err());
+                    return;
                 }
             }
         }
-        Ok(true)
     }
 
     #[inline]
     fn next_raw_slice(&mut self) -> io::Result<Option<&[u8]>> {
-        if self.range_idx >= self.ranges.len() && !self.fill_next_batch()? {
-            return Ok(None);
+        loop {
+            if self.finished {
+                return Ok(None);
+            }
+            if self.range_idx < self.ranges.len() {
+                if self.is_cancelled() {
+                    return self.fail(interrupted_err());
+                }
+                let (s, e) = self.ranges[self.range_idx];
+                self.range_idx += 1;
+                return Ok(Some(&self.slab[s..e]));
+            }
+            if let Some(e) = self.pending_err.take() {
+                return self.fail(e);
+            }
+            if self.next_chunk_idx >= self.chunks.len() {
+                self.finished = true;
+                return Ok(None);
+            }
+            if self.is_cancelled() {
+                return self.fail(interrupted_err());
+            }
+            self.fill_next_batch();
         }
-        let (s, e) = self.ranges[self.range_idx];
-        self.range_idx += 1;
-        Ok(Some(&self.slab[s..e]))
     }
 
     /// Pulls the next matching validated record into `dst` (reusing `dst`'s allocation).
+    ///
+    /// Returns `Ok(false)` at the end of the file; see [the type docs](Self) for the error and
+    /// cancellation contract.
     pub fn next_into(&mut self, dst: &mut RawRecord) -> io::Result<bool> {
         let Some(slice) = self.next_raw_slice()? else {
             return Ok(false);
@@ -2860,6 +3069,9 @@ impl Iterator for ParallelRawRecords<'_> {
 
 /// Pull-based bounded-memory iterator yielding owned [`noodles_bam::Record`]s in strict file
 /// order, decoding batches of chunks in parallel on demand (zero leaked threads on early drop).
+///
+/// Errors and cancellation behave exactly like [`ParallelRawRecords`]: the exact file-order prefix
+/// is delivered, then one `Err` (`Interrupted` on cancellation), then `None` forever.
 pub struct ParallelBamRecords<'a> {
     inner: ParallelRawRecords<'a>,
 }

@@ -20,6 +20,8 @@ use crate::{block_stream::BlockSource, progress::CancelToken, sync::plan_unindex
 
 const BAI_LINEAR_SHIFT: usize = 14; // 16,384 bp per BAI linear index bin
 const BAI_METADATA_BIN: usize = 37_450;
+/// Upper bound on how many earlier CSI windows the placed-unmapped back-off inspects.
+const CSI_UNMAPPED_BACKOFF_WINDOWS: usize = 4096;
 
 /// Tuning parameters for parallel BAM partitioning and BED region coalescing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -684,7 +686,32 @@ pub(crate) fn query_index_fast(
             if bins.is_empty() {
                 return Ok(out);
             }
-            let min_off = rs.index().min_offset(min_shift, depth, start);
+            let linear = rs.index();
+            let mut min_off = linear.min_offset(min_shift, depth, start);
+            // htslib (and other writers) derive the per-bin linear offsets from MAPPED reads only,
+            // so a placed-unmapped read that precedes the first mapped read of its window lies
+            // before `min_off`. Like the BAI branch, back off to the nearest earlier window with a
+            // smaller offset whenever unmapped records may exist.
+            if !exclude_unmapped
+                && rs.metadata().is_none_or(|m| m.unmapped_record_count() > 0)
+                && min_off > VirtualPosition::MIN
+            {
+                let first_window = beg0 >> min_shift;
+                let mut backed = VirtualPosition::MIN;
+                for w in (0..first_window).rev().take(CSI_UNMAPPED_BACKOFF_WINDOWS) {
+                    let Ok(pos) = Position::try_from((w << min_shift) + 1) else {
+                        continue;
+                    };
+                    let v = linear.min_offset(min_shift, depth, pos);
+                    if v < min_off {
+                        backed = v;
+                        break;
+                    }
+                }
+                // Hitting the scan limit without a smaller offset keeps `MIN`: scanning more
+                // never loses records, it only reads more.
+                min_off = backed;
+            }
             let max_off = compute_max_off(end, min_shift, leaf_first, n_bins, |id| bins.get(&id));
             collect_clamped_bins(
                 total_candidates,

@@ -209,7 +209,8 @@ impl RecordFilter {
         }
         if let Some(target_tid) = self.ref_id {
             let tid = i32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]);
-            if tid != target_tid {
+            // Invalid targets/ids (`< -1`) never match, in line with the decoded paths.
+            if tid != target_tid || tid < -1 {
                 return false;
             }
         }
@@ -301,7 +302,8 @@ impl RecordFilter {
                 Some(id) => i32::try_from(id).unwrap_or(-2),
                 None => -1,
             };
-            if tid != target_tid {
+            // Invalid targets/ids (`< -1`) never match, in line with the raw path.
+            if tid != target_tid || tid < -1 {
                 return false;
             }
         }
@@ -326,13 +328,31 @@ impl RecordFilter {
         true
     }
 
+    /// Decodes a record's reference ID for [`Self::matches_decoded`].
+    ///
+    /// The ID is only inspected when a `ref_id` constraint is set (like the raw path): without one,
+    /// an invalid ID (`< -1`) must not reject an otherwise matching record. With a constraint, an
+    /// invalid ID can never match and yields `None` (reject).
+    #[inline]
+    fn decoded_ref_id(
+        self,
+        decode: impl FnOnce() -> Option<std::io::Result<usize>>,
+    ) -> Option<Option<usize>> {
+        if self.ref_id.is_none() {
+            return Some(None);
+        }
+        match decode() {
+            Some(Ok(id)) => Some(Some(id)),
+            Some(Err(_)) => None,
+            None => Some(None),
+        }
+    }
+
     /// Evaluates every predicate directly against a [`RecordRef`].
     #[inline]
     pub fn matches_record_ref(self, rec: &RecordRef<'_>) -> bool {
-        let ref_id = match rec.reference_sequence_id() {
-            Some(Ok(id)) => Some(id),
-            Some(Err(_)) => return false,
-            None => None,
+        let Some(ref_id) = self.decoded_ref_id(|| rec.reference_sequence_id()) else {
+            return false;
         };
         self.matches_decoded(
             rec.flags(),
@@ -346,10 +366,8 @@ impl RecordFilter {
     /// Evaluates every predicate directly against an owned [`noodles_bam::Record`].
     #[inline]
     pub fn matches_record(self, rec: &noodles_bam::Record) -> bool {
-        let ref_id = match rec.reference_sequence_id() {
-            Some(Ok(id)) => Some(id),
-            Some(Err(_)) => return false,
-            None => None,
+        let Some(ref_id) = self.decoded_ref_id(|| rec.reference_sequence_id()) else {
+            return false;
         };
         self.matches_decoded(
             rec.flags(),

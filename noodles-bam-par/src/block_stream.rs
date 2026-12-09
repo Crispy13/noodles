@@ -43,6 +43,11 @@ pub enum IoMode {
     Pread,
     /// Read-only memory map (`mmap` + `madvise` on Unix; falls back to [`IoMode::Pread`] on non-Unix).
     /// Zero `pread` copies, opt-in for stable local files that will not be truncated while open.
+    ///
+    /// The mapped length must not exceed the real file size (a larger caller-supplied length is
+    /// rejected with [`io::ErrorKind::InvalidInput`]), and the file **must not be truncated** while
+    /// it is being scanned: reading mapped pages past a truncated end terminates the process with
+    /// `SIGBUS`. Use [`IoMode::Pread`] for files that may change.
     Mmap,
 }
 
@@ -60,6 +65,11 @@ unsafe impl Sync for MappedFile {}
 
 #[cfg(unix)]
 impl MappedFile {
+    /// Maps the first `file_len` bytes of `file` read-only.
+    ///
+    /// `file_len` must not exceed the real file size: touching mapped pages beyond EOF raises
+    /// `SIGBUS`, so a larger caller-supplied length is rejected with `InvalidInput`. The file must
+    /// also not be truncated while the mapping is alive (see [`IoMode::Mmap`]).
     pub(crate) fn new(file: &File, file_len: u64) -> io::Result<Self> {
         use std::os::unix::io::AsRawFd;
 
@@ -68,6 +78,13 @@ impl MappedFile {
                 ptr: std::ptr::null_mut(),
                 len: 0,
             });
+        }
+        let real_len = file.metadata()?.len();
+        if file_len > real_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("mmap length {file_len} exceeds the file size {real_len}"),
+            ));
         }
         let len = usize::try_from(file_len).map_err(|_| {
             io::Error::new(
@@ -361,6 +378,7 @@ where
 {
     let mut filled = 0usize;
     while filled < target {
+        let want = target - filled;
         let n = match read_chunk(filled, &mut dst[filled..target]) {
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -368,6 +386,12 @@ where
         };
         if n == 0 {
             break;
+        }
+        if n > want {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("ReadAt reported {n} bytes read into a {want}-byte buffer"),
+            ));
         }
         filled += n;
     }

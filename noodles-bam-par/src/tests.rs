@@ -3947,7 +3947,10 @@ fn test_filter_corrupt_ref_id_rejected_and_early_cancel() -> io::Result<()> {
 
     let rec = noodles_bam::RecordRef::new(&bad_raw).unwrap();
     assert!(!RecordFilter::unplaced_unmapped().matches_record_ref(&rec));
-    assert!(!RecordFilter::all().matches_record_ref(&rec));
+    // Without a `ref_id` constraint the (invalid) tid is not inspected, exactly like the raw path.
+    assert!(RecordFilter::all().matches_record_ref(&rec));
+    assert!(RecordFilter::all().matches_raw_head(&bad_raw));
+    assert!(!RecordFilter::all().only_ref_id(0).matches_record_ref(&rec));
 
     // Pre-cancelled reader short-circuits without doing window work.
     let header = make_coord_sorted_header();
@@ -6438,12 +6441,15 @@ fn test_block_stream_active_slot_cache_hits_mmap_and_straddle_paths() -> io::Res
 fn test_ordered_bounded_worker_cap_lazy_init_cancel_and_errors() -> io::Result<()> {
     use crate::ordered::run_ordered_bounded;
 
-    // 1. max_in_flight = 1 caps active workers & init calls to <= 1 even with 4 threads.
+    // 1. max_in_flight = 1 caps concurrently running producers to <= 1 even with 4 threads
+    //    (`init` runs lazily once per producer job, never more than once per task).
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(4)
         .build()
         .unwrap();
     let init_calls = AtomicUsize::new(0);
+    let running = AtomicUsize::new(0);
+    let max_running = AtomicUsize::new(0);
     let cancel = CancelToken::new();
     let tasks: Vec<usize> = (0..12).collect();
     let mut emitted = Vec::new();
@@ -6457,14 +6463,21 @@ fn test_ordered_bounded_worker_cap_lazy_init_cancel_and_errors() -> io::Result<(
             init_calls.fetch_add(1, Ordering::Relaxed);
             Ok(())
         },
-        |_, &t| Ok(t * 2),
+        |_, &t| {
+            let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+            max_running.fetch_max(now, Ordering::SeqCst);
+            std::thread::yield_now();
+            running.fetch_sub(1, Ordering::SeqCst);
+            Ok(t * 2)
+        },
         |idx, val| {
             assert_eq!(val, idx * 2);
             emitted.push(val);
             Ok(())
         },
     )?;
-    assert_eq!(init_calls.load(Ordering::Relaxed), 1);
+    assert!((1..=12).contains(&init_calls.load(Ordering::Relaxed)));
+    assert_eq!(max_running.load(Ordering::SeqCst), 1);
     assert_eq!(emitted, (0..12).map(|x| x * 2).collect::<Vec<_>>());
 
     // 2. init() returning Err aborts cleanly and propagates Err.
@@ -11146,12 +11159,19 @@ mod parallel_writer_suite {
             .par_filter_to_writer(&mut pw, |_| Err(io::Error::other("predicate says no")))
             .unwrap_err();
         assert_eq!(err.to_string(), "predicate says no");
+        // A failed call poisons the writer (no EOF marker is ever appended to the truncated
+        // output), so use a fresh one for the next call.
+        assert!(pw.write_raw_record(&[0u8; 40]).is_err());
+        let mut pw = ParallelWriter::new(Vec::new());
+        pw.write_header(reader.header())?;
         let err = reader
             .par_query_to_writer(&regions, &mut pw, |_| {
                 Err(io::Error::other("query says no"))
             })
             .unwrap_err();
         assert_eq!(err.to_string(), "query says no");
+        let mut pw = ParallelWriter::new(Vec::new());
+        pw.write_header(reader.header())?;
         let bad: Vec<Region> = vec!["chrNope:1-10".parse().unwrap()];
         assert!(
             reader
@@ -11183,5 +11203,1350 @@ mod parallel_writer_suite {
         let bytes = pw.finish()?;
         assert_all_readers_agree(&bytes, &header, &all, "unindexed passthrough")?;
         Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cycle 6 correctness regressions (pull-iterator ordering/cancel, writer truncation, ordered
+// executor deadlock, filter parity, mmap/ReadAt hardening, CSI placed-unmapped queries)
+// ---------------------------------------------------------------------------------------------
+
+mod cycle6_correctness {
+    use super::*;
+    use crate::ParallelReaderBuilder;
+    use crate::writer::BGZF_EOF;
+    use rayon::prelude::*;
+    use std::{sync::Mutex, time::Duration};
+
+    // ----- helpers -----------------------------------------------------------------------
+
+    /// Runs `f` on a helper thread and panics if it does not finish in time (hang detection).
+    /// The limit defaults to 120 s and can be lowered with `CYCLE6_WATCHDOG_SECS`.
+    fn watchdog<R: Send + 'static>(label: &str, f: impl FnOnce() -> R + Send + 'static) -> R {
+        let secs = std::env::var("CYCLE6_WATCHDOG_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(120u64);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)));
+        });
+        match rx.recv_timeout(Duration::from_secs(secs)) {
+            Ok(Ok(v)) => v,
+            Ok(Err(p)) => std::panic::resume_unwind(p),
+            Err(_) => panic!("{label}: no completion within {secs}s (deadlock)"),
+        }
+    }
+
+    fn pool(n: usize) -> Arc<rayon::ThreadPool> {
+        Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(n)
+                .build()
+                .unwrap(),
+        )
+    }
+
+    /// `(start, end)` byte spans of every BGZF block in `bytes`.
+    fn bgzf_block_spans(bytes: &[u8]) -> Vec<(usize, usize)> {
+        let mut spans = Vec::new();
+        let mut pos = 0usize;
+        while pos + 18 <= bytes.len() {
+            let xlen = usize::from(u16::from_le_bytes([bytes[pos + 10], bytes[pos + 11]]));
+            let mut e = pos + 12;
+            let mut total = None;
+            while e + 4 <= pos + 12 + xlen {
+                let slen = usize::from(u16::from_le_bytes([bytes[e + 2], bytes[e + 3]]));
+                if &bytes[e..e + 2] == b"BC" && slen == 2 {
+                    total = Some(usize::from(u16::from_le_bytes([bytes[e + 4], bytes[e + 5]])) + 1);
+                }
+                e += 4 + slen;
+            }
+            let total = total.expect("BGZF BC subfield");
+            spans.push((pos, pos + total));
+            pos += total;
+        }
+        spans
+    }
+
+    /// Flips a CRC32 byte of the BGZF block `span`.
+    fn corrupt_crc(bytes: &mut [u8], span: (usize, usize)) {
+        bytes[span.1 - 8] ^= 0xFF;
+    }
+
+    /// Raw record payloads that the stock single-threaded reader yields before it stops,
+    /// plus whether it stopped on an error.
+    fn stock_prefix(bytes: &[u8]) -> (Vec<Vec<u8>>, bool) {
+        let mut reader = noodles_bam::io::Reader::new(Cursor::new(bytes));
+        let header = reader.read_header().expect("header");
+        let mut out = Vec::new();
+        let mut rec = Record::default();
+        loop {
+            match reader.read_record(&mut rec) {
+                Ok(0) => return (out, false),
+                Ok(_) => out.push(
+                    RawRecord::from_alignment_record(&header, &rec)
+                        .unwrap()
+                        .into_vec(),
+                ),
+                Err(_) => return (out, true),
+            }
+        }
+    }
+
+    type Puller<'a> = Box<dyn FnMut() -> Option<io::Result<Vec<u8>>> + 'a>;
+
+    const FLAVOURS: [&str; 4] = [
+        "raw_records",
+        "bam_records",
+        "raw next_into",
+        "bam next_into",
+    ];
+
+    /// One of the four pull APIs, normalized to "next item as raw payload bytes".
+    fn make_puller<'a>(
+        reader: &'a ParallelReader,
+        header: &'a sam::Header,
+        flavour: usize,
+    ) -> io::Result<Puller<'a>> {
+        Ok(match flavour {
+            0 => {
+                let mut it = reader.raw_records()?;
+                Box::new(move || it.next().map(|r| r.map(RawRecord::into_vec)))
+            }
+            1 => {
+                let mut it = reader.bam_records()?;
+                Box::new(move || {
+                    it.next().map(|r| {
+                        r.and_then(|rec| RawRecord::from_alignment_record(header, &rec))
+                            .map(RawRecord::into_vec)
+                    })
+                })
+            }
+            2 => {
+                let mut it = reader.raw_records()?;
+                let mut dst = RawRecord::default();
+                Box::new(move || match it.next_into(&mut dst) {
+                    Ok(true) => Some(Ok(dst.as_bytes().to_vec())),
+                    Ok(false) => None,
+                    Err(e) => Some(Err(e)),
+                })
+            }
+            _ => {
+                let mut it = reader.bam_records()?;
+                let mut dst = Record::default();
+                Box::new(move || match it.next_into(&mut dst) {
+                    Ok(true) => Some(
+                        RawRecord::from_alignment_record(header, &dst).map(RawRecord::into_vec),
+                    ),
+                    Ok(false) => None,
+                    Err(e) => Some(Err(e)),
+                })
+            }
+        })
+    }
+
+    /// One chunk per BGZF block (the fixtures are only ~20 KB compressed).
+    fn small_chunks() -> PlanConfig {
+        PlanConfig::default().with_target_chunk_bytes(1)
+    }
+
+    #[derive(Clone, Default)]
+    struct SharedSink(Arc<Mutex<Vec<u8>>>);
+    impl SharedSink {
+        fn bytes(&self) -> Vec<u8> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+    impl io::Write for SharedSink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // ----- A1: pull iterators deliver the exact prefix, then one error, then None --------
+
+    #[test]
+    fn cycle6_pull_iterators_error_is_ordered_and_loses_nothing() -> io::Result<()> {
+        let header = make_coord_sorted_header();
+        let records = make_synthetic_records(false);
+        let fix = TempBamFixture::create(&header, &records, true)?;
+        let pristine = fs::read(&fix.bam_path)?;
+        let spans = bgzf_block_spans(&pristine);
+        let n = spans.len();
+        assert!(n >= 6, "fixture needs several BGZF blocks, got {n}");
+
+        let mut mid_batch_cases = 0usize;
+        for threads in 1..=4usize {
+            let shared = pool(threads);
+            // Every data block except the EOF marker.
+            for (j, &span) in spans.iter().enumerate().take(n - 1).skip(1) {
+                let mut bad = pristine.clone();
+                corrupt_crc(&mut bad, span);
+                fs::write(&fix.bam_path, &bad)?;
+                let (want, stock_errored) = stock_prefix(&bad);
+                assert!(stock_errored, "stock reader must trip over block {j}");
+                assert!(!want.is_empty() && want.len() < records.len());
+
+                let reader = ParallelReader::builder(&fix.bam_path)
+                    .thread_pool(shared.clone())
+                    .plan_config(small_chunks())
+                    .build()?;
+                for (f, name) in FLAVOURS.iter().enumerate() {
+                    let ctx = format!("threads={threads} bad_block={j}/{n} {name}");
+                    let mut pull = make_puller(&reader, &header, f)?;
+                    let mut got = Vec::new();
+                    let err = loop {
+                        match pull() {
+                            Some(Ok(r)) => got.push(r),
+                            Some(Err(e)) => break e,
+                            None => panic!("{ctx}: ended without reporting the error"),
+                        }
+                    };
+                    assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{ctx}: {err}");
+                    assert_eq!(
+                        got.len(),
+                        want.len(),
+                        "{ctx}: delivered {} records before the error, stock reads {}",
+                        got.len(),
+                        want.len()
+                    );
+                    assert!(
+                        got == want,
+                        "{ctx}: records differ from the file-order prefix"
+                    );
+                    for _ in 0..3 {
+                        assert!(
+                            pull().is_none(),
+                            "{ctx}: must stay finished after the error"
+                        );
+                    }
+                    if threads > 1 && j > 1 {
+                        mid_batch_cases += 1;
+                    }
+                }
+            }
+        }
+        assert!(mid_batch_cases > 0);
+        Ok(())
+    }
+
+    // ----- A2: cancellation = strict prefix, one Interrupted, then None --------------------
+
+    #[test]
+    fn cycle6_pull_iterators_cancel_from_consumer_is_prefix_then_interrupted() -> io::Result<()> {
+        let header = make_coord_sorted_header();
+        let records = make_synthetic_records(false);
+        let fix = TempBamFixture::create(&header, &records, true)?;
+        let (want, errored) = stock_prefix(&fs::read(&fix.bam_path)?);
+        assert!(!errored);
+        assert_eq!(want.len(), records.len());
+
+        for threads in [1usize, 2, 3, 5] {
+            let shared = pool(threads);
+            let token = CancelToken::new();
+            let reader = ParallelReader::builder(&fix.bam_path)
+                .thread_pool(shared)
+                .plan_config(small_chunks())
+                .cancel_token(token.clone())
+                .build()?;
+            for (f, name) in FLAVOURS.iter().enumerate() {
+                for stop_after in [0usize, 1, 7, 100, 777, want.len() - 1] {
+                    let ctx = format!("threads={threads} {name} cancel_after={stop_after}");
+                    token.reset();
+                    let mut pull = make_puller(&reader, &header, f)?;
+                    let mut got = Vec::new();
+                    if stop_after == 0 {
+                        token.cancel();
+                    }
+                    while got.len() < stop_after {
+                        got.push(pull().expect("record").expect("no error before cancel"));
+                    }
+                    if stop_after > 0 {
+                        token.cancel();
+                    }
+                    let err = pull()
+                        .unwrap_or_else(|| panic!("{ctx}: cancelled iteration ended silently"))
+                        .expect_err(&format!("{ctx}: expected Interrupted, got a record"));
+                    assert_eq!(err.kind(), io::ErrorKind::Interrupted, "{ctx}: {err}");
+                    assert!(
+                        got == want[..stop_after],
+                        "{ctx}: delivered records not a prefix"
+                    );
+                    for _ in 0..3 {
+                        assert!(pull().is_none(), "{ctx}: must stay finished");
+                    }
+                    // A reset token does not revive the finished iterator, but a NEW one works.
+                    token.reset();
+                    assert!(pull().is_none(), "{ctx}: finished iterator stays finished");
+                    let mut fresh = make_puller(&reader, &header, f)?;
+                    let mut all = Vec::new();
+                    while let Some(r) = fresh() {
+                        all.push(r?);
+                    }
+                    assert!(
+                        all == want,
+                        "{ctx}: new iterator after reset must be complete"
+                    );
+                }
+            }
+            // Cancelling after the last record was delivered is a clean end.
+            token.reset();
+            let mut it = reader.raw_records()?;
+            let mut n = 0usize;
+            while n < want.len() {
+                it.next().expect("record")?;
+                n += 1;
+            }
+            token.cancel();
+            assert!(it.next().is_none());
+            token.reset();
+        }
+        Ok(())
+    }
+
+    /// Cancels the shared token when the `trigger`-th read (counted after arming) happens.
+    struct CancelOnRead {
+        data: Vec<u8>,
+        token: CancelToken,
+        countdown: std::sync::atomic::AtomicIsize,
+    }
+    impl ReadAt for CancelOnRead {
+        fn len(&self) -> u64 {
+            self.data.len() as u64
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+            if self.countdown.fetch_sub(1, Ordering::SeqCst) == 1 {
+                self.token.cancel();
+            }
+            self.data.read_at(offset, buf)
+        }
+    }
+
+    #[test]
+    fn cycle6_pull_iterators_cancel_during_batch_never_gappy() -> io::Result<()> {
+        let header = make_coord_sorted_header();
+        let records = make_synthetic_records(false);
+        let fix = TempBamFixture::create(&header, &records, true)?;
+        let bytes = fs::read(&fix.bam_path)?;
+        let (want, _) = stock_prefix(&bytes);
+
+        let mut interrupted = 0usize;
+        for threads in [2usize, 4] {
+            for trigger in [1isize, 2, 3, 4, 6, 9, 14, 25, 60] {
+                let token = CancelToken::new();
+                let src = Arc::new(CancelOnRead {
+                    data: bytes.clone(),
+                    token: token.clone(),
+                    countdown: std::sync::atomic::AtomicIsize::new(isize::MAX),
+                });
+                let reader = ParallelReaderBuilder::from_source(src.clone())
+                    .allow_unindexed(true)
+                    .threads(threads)
+                    .plan_config(small_chunks())
+                    .cancel_token(token.clone())
+                    .build()?;
+                let mut it = reader.raw_records()?;
+                src.countdown.store(trigger, Ordering::SeqCst);
+                let mut got = Vec::new();
+                let mut err = None;
+                for item in it.by_ref() {
+                    match item {
+                        Ok(r) => got.push(r.into_vec()),
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                let ctx = format!("threads={threads} trigger={trigger}");
+                assert!(
+                    got[..] == want[..got.len()],
+                    "{ctx}: gap or reordering in output"
+                );
+                if let Some(e) = err {
+                    interrupted += 1;
+                    assert_eq!(e.kind(), io::ErrorKind::Interrupted, "{ctx}: {e}");
+                    assert!(got.len() < want.len(), "{ctx}");
+                } else {
+                    assert_eq!(got.len(), want.len(), "{ctx}: silent truncation");
+                }
+                assert!(it.next().is_none(), "{ctx}");
+            }
+        }
+        assert!(interrupted > 0, "no cancellation took effect mid-iteration");
+        Ok(())
+    }
+
+    // ----- A3: writer APIs must not turn failures/cancellation into a valid-looking BAM ----
+
+    fn fresh_writer(
+        reader: &ParallelReader,
+    ) -> io::Result<(ParallelWriter<SharedSink>, SharedSink)> {
+        let sink = SharedSink::default();
+        let mut pw = ParallelWriter::builder()
+            .compression_level(1)
+            .threads(2)
+            .batch_blocks(2)
+            .build(sink.clone())?;
+        pw.write_header(reader.header())?;
+        Ok((pw, sink))
+    }
+
+    /// After a failed call: the writer rejects further writes and `Drop` appends nothing.
+    fn assert_writer_poisoned(mut pw: ParallelWriter<SharedSink>, sink: &SharedSink, ctx: &str) {
+        let before = sink.bytes();
+        assert!(
+            pw.write_raw_record(&[0u8; 40]).is_err(),
+            "{ctx}: writes after a failed call must error"
+        );
+        assert!(pw.try_finish().is_err(), "{ctx}: try_finish must error");
+        drop(pw);
+        let after = sink.bytes();
+        assert_eq!(before, after, "{ctx}: Drop must not touch the sink");
+        assert!(
+            !after.ends_with(&BGZF_EOF),
+            "{ctx}: a truncated output must not carry a BGZF EOF marker"
+        );
+    }
+
+    fn whole_genome_regions() -> Vec<Region> {
+        vec![
+            "chr1:1-200000".parse().unwrap(),
+            "chr2:1-150000".parse().unwrap(),
+        ]
+    }
+
+    #[test]
+    fn cycle6_writer_apis_cancel_returns_interrupted_and_poisons_writer() -> io::Result<()> {
+        let header = make_coord_sorted_header();
+        let fix = TempBamFixture::create(&header, &make_synthetic_records(false), true)?;
+        let regions = whole_genome_regions();
+
+        for threads in [1usize, 3] {
+            for after in [1usize, 200, 900] {
+                let token = CancelToken::new();
+                let reader = ParallelReader::builder(&fix.bam_path)
+                    .threads(threads)
+                    .plan_config(small_chunks())
+                    .cancel_token(token.clone())
+                    .build()?;
+                for query in [false, true] {
+                    token.reset();
+                    let (mut pw, sink) = fresh_writer(&reader)?;
+                    let seen = AtomicUsize::new(0);
+                    let pred = |_: noodles_bam::RecordRef<'_>| {
+                        if seen.fetch_add(1, Ordering::SeqCst) + 1 == after {
+                            token.cancel();
+                        }
+                        Ok(true)
+                    };
+                    let ctx = format!("threads={threads} cancel_after={after} query={query}");
+                    let res = if query {
+                        reader.par_query_to_writer(&regions, &mut pw, pred)
+                    } else {
+                        reader.par_filter_to_writer(&mut pw, pred)
+                    };
+                    let err = res.expect_err(&format!("{ctx}: cancelled call returned Ok"));
+                    assert_eq!(err.kind(), io::ErrorKind::Interrupted, "{ctx}: {err}");
+                    assert_writer_poisoned(pw, &sink, &ctx);
+                }
+            }
+        }
+
+        // A token cancelled before the call is reported the same way.
+        let token = CancelToken::new();
+        token.cancel();
+        let reader = ParallelReader::builder(&fix.bam_path)
+            .threads(2)
+            .cancel_token(token)
+            .build()?;
+        let (mut pw, sink) = fresh_writer(&reader)?;
+        let err = reader
+            .par_filter_to_writer(&mut pw, |_| Ok(true))
+            .expect_err("pre-cancelled filter");
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert_writer_poisoned(pw, &sink, "pre-cancelled filter");
+        let (mut pw, sink) = fresh_writer(&reader)?;
+        let err = reader
+            .par_query_to_writer(&regions, &mut pw, |_| Ok(true))
+            .expect_err("pre-cancelled query");
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert_writer_poisoned(pw, &sink, "pre-cancelled query");
+        Ok(())
+    }
+
+    #[test]
+    fn cycle6_writer_apis_input_and_predicate_errors_poison_writer() -> io::Result<()> {
+        let header = make_coord_sorted_header();
+        let fix = TempBamFixture::create(&header, &make_synthetic_records(false), true)?;
+        let pristine = fs::read(&fix.bam_path)?;
+        let spans = bgzf_block_spans(&pristine);
+        let regions = whole_genome_regions();
+
+        // Predicate errors.
+        let reader = ParallelReader::builder(&fix.bam_path)
+            .threads(3)
+            .plan_config(small_chunks())
+            .build()?;
+        let (mut pw, sink) = fresh_writer(&reader)?;
+        let err = reader
+            .par_filter_to_writer(&mut pw, |r| {
+                if r.template_length() % 5 == 0 {
+                    Err(io::Error::other("predicate says no"))
+                } else {
+                    Ok(true)
+                }
+            })
+            .unwrap_err();
+        assert_eq!(err.to_string(), "predicate says no");
+        assert_writer_poisoned(pw, &sink, "filter predicate error");
+        let (mut pw, sink) = fresh_writer(&reader)?;
+        let err = reader
+            .par_query_to_writer(&regions, &mut pw, |r| {
+                if r.template_length() % 5 == 0 {
+                    Err(io::Error::other("query says no"))
+                } else {
+                    Ok(true)
+                }
+            })
+            .unwrap_err();
+        assert_eq!(err.to_string(), "query says no");
+        assert_writer_poisoned(pw, &sink, "query predicate error");
+
+        // A CRC-corrupt block in the middle of the input.
+        let mut bad = pristine.clone();
+        corrupt_crc(&mut bad, spans[spans.len() / 2]);
+        fs::write(&fix.bam_path, &bad)?;
+        let reader = ParallelReader::builder(&fix.bam_path)
+            .threads(3)
+            .plan_config(small_chunks())
+            .build()?;
+        let (mut pw, sink) = fresh_writer(&reader)?;
+        let err = reader
+            .par_filter_to_writer(&mut pw, |_| Ok(true))
+            .expect_err("corrupt block must fail the filter");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+        assert_writer_poisoned(pw, &sink, "filter over corrupt block");
+        let (mut pw, sink) = fresh_writer(&reader)?;
+        let err = reader
+            .par_query_to_writer(&regions, &mut pw, |_| Ok(true))
+            .expect_err("corrupt block must fail the query");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+        assert_writer_poisoned(pw, &sink, "query over corrupt block");
+
+        // Unrelated argument errors (unknown contig) leave the writer usable.
+        let (mut pw, _sink) = fresh_writer(&reader)?;
+        let bad_region: Vec<Region> = vec!["chrNope:1-10".parse().unwrap()];
+        assert!(
+            reader
+                .par_query_to_writer(&bad_region, &mut pw, |_| Ok(true))
+                .is_err()
+        );
+        pw.write_raw_record(&[0u8; 40])?;
+        Ok(())
+    }
+
+    #[test]
+    fn cycle6_callback_ordered_apis_keep_ok_with_strict_prefix_on_cancel() -> io::Result<()> {
+        let header = make_coord_sorted_header();
+        let fix = TempBamFixture::create(&header, &make_synthetic_records(false), true)?;
+        let token = CancelToken::new();
+        let reader = ParallelReader::builder(&fix.bam_path)
+            .threads(3)
+            .plan_config(small_chunks())
+            .cancel_token(token.clone())
+            .build()?;
+        let n_chunks = reader.plan_whole_file_chunks(&token)?.len();
+        assert!(n_chunks > 4, "need several chunks, got {n_chunks}");
+
+        let mut seen = Vec::new();
+        reader.par_chunks_ordered(
+            2,
+            || (),
+            |_, s| {
+                let mut n = 0usize;
+                s.for_each_record(|_| {
+                    n += 1;
+                    Ok(())
+                })?;
+                Ok(n)
+            },
+            |idx, _| {
+                seen.push(idx);
+                if idx == 1 {
+                    token.cancel();
+                }
+                Ok(())
+            },
+        )?;
+        assert_eq!(seen, vec![0, 1], "strict prefix, no error");
+
+        token.reset();
+        let regions = whole_genome_regions();
+        let mut seen = Vec::new();
+        reader.par_fetch_regions_ordered(
+            &regions,
+            2,
+            || (),
+            |_, _, s| {
+                let mut n = 0usize;
+                s.for_each_raw_record(|_, _, _| {
+                    n += 1;
+                    Ok(())
+                })?;
+                Ok(n)
+            },
+            |idx, _| {
+                seen.push(idx);
+                if seen.len() == 2 {
+                    token.cancel();
+                }
+                Ok(())
+            },
+        )?;
+        assert_eq!(seen.len(), 2);
+        assert!(seen.windows(2).all(|w| w[0] < w[1]));
+        Ok(())
+    }
+
+    // ----- A4: ordered executor must not deadlock when user code runs rayon work -----------
+
+    fn ordered_hammer(
+        shared: &Arc<rayon::ThreadPool>,
+        window: usize,
+        from_worker: bool,
+        n_tasks: u64,
+    ) {
+        use crate::ordered::run_ordered_bounded;
+        let tasks: Vec<u64> = (0..n_tasks).collect();
+        let cancel = CancelToken::new();
+        let mut seen: Vec<(usize, u64)> = Vec::new();
+        let mut run = || {
+            run_ordered_bounded(
+                Some(shared),
+                &tasks,
+                window,
+                &cancel,
+                || false,
+                || Ok(()),
+                |_, &t| {
+                    Ok(shared.install(|| {
+                        (0..8u32)
+                            .into_par_iter()
+                            .with_max_len(1)
+                            .map(|x| u64::from(x) ^ t)
+                            .sum::<u64>()
+                    }))
+                },
+                |idx, v| {
+                    let s = shared.install(|| {
+                        (0..32u32)
+                            .into_par_iter()
+                            .with_max_len(1)
+                            .map(u64::from)
+                            .sum::<u64>()
+                    });
+                    assert_eq!(s, 496);
+                    seen.push((idx, v));
+                    Ok(())
+                },
+            )
+        };
+        let res = if from_worker {
+            shared.install(run)
+        } else {
+            run()
+        };
+        res.expect("ordered run");
+        assert_eq!(seen.len(), n_tasks as usize);
+        for (i, &(idx, v)) in seen.iter().enumerate() {
+            assert_eq!(idx, i);
+            assert_eq!(v, (0..8u64).map(|x| x ^ i as u64).sum::<u64>());
+        }
+    }
+
+    #[test]
+    fn cycle6_ordered_consumer_running_rayon_work_does_not_deadlock() {
+        for threads in [1usize, 2, 3, 4] {
+            for window in [1usize, 2, 3, 4] {
+                for from_worker in [false, true] {
+                    let shared = pool(threads);
+                    let label = format!("threads={threads} window={window} worker={from_worker}");
+                    watchdog(&label, move || {
+                        for _ in 0..20 {
+                            ordered_hammer(&shared, window, from_worker, 200);
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cycle6_filter_to_writer_with_shared_pools_does_not_deadlock() -> io::Result<()> {
+        let header = make_coord_sorted_header();
+        let fix = TempBamFixture::create(&header, &make_synthetic_records(false), true)?;
+        let (want, _) = stock_prefix(&fs::read(&fix.bam_path)?);
+        let regions = whole_genome_regions();
+        let extra = RawRecord::from_alignment_record(
+            &header,
+            &RecordBuf::builder()
+                .set_name("extra")
+                .set_flags(Flags::UNMAPPED)
+                .build(),
+        )?
+        .into_vec();
+        for threads in [1usize, 2] {
+            let shared = pool(threads);
+            let path = fix.bam_path.clone();
+            let header = header.clone();
+            let want = want.clone();
+            let regions = regions.clone();
+            let extra = extra.clone();
+            watchdog(&format!("shared pool threads={threads}"), move || {
+                let reader = ParallelReader::builder(&path)
+                    .thread_pool(shared.clone())
+                    .plan_config(small_chunks())
+                    .build()
+                    .unwrap();
+                for rep in 0..5 {
+                    for query in [false, true] {
+                        let sink = SharedSink::default();
+                        let mut pw = ParallelWriter::builder()
+                            .thread_pool(shared.clone())
+                            .batch_blocks(2)
+                            .build(sink.clone())
+                            .unwrap();
+                        pw.write_header(&header).unwrap();
+                        // A staged raw record forces the writer to compress through the pool
+                        // from inside the ordered consumer.
+                        pw.write_raw_record(&extra).unwrap();
+                        let kept = if query {
+                            reader.par_query_to_writer(&regions, &mut pw, |_| Ok(true))
+                        } else {
+                            reader.par_filter_to_writer(&mut pw, |_| Ok(true))
+                        }
+                        .unwrap();
+                        pw.finish().unwrap();
+                        let (got, errored) = stock_prefix(&sink.bytes());
+                        assert!(!errored, "rep={rep} query={query}");
+                        // Region queries only reach placed records (tid >= 0).
+                        let expected: Vec<&Vec<u8>> = want
+                            .iter()
+                            .filter(|r| !query || i32::from_le_bytes([r[0], r[1], r[2], r[3]]) >= 0)
+                            .collect();
+                        assert_eq!(kept as usize, expected.len(), "rep={rep} query={query}");
+                        assert_eq!(got.len(), expected.len() + 1);
+                        assert!(got[0] == extra);
+                        assert!(got[1..].iter().zip(&expected).all(|(a, b)| a == *b));
+                    }
+                }
+            });
+        }
+        Ok(())
+    }
+
+    // ----- A5: raw and decoded filter paths agree on invalid reference IDs ------------------
+
+    fn raw_with_tid(tid: i32, flags: u16) -> Vec<u8> {
+        let mut raw = vec![0u8; 34];
+        raw[0..4].copy_from_slice(&tid.to_le_bytes());
+        raw[4..8].copy_from_slice(&(-1i32).to_le_bytes());
+        raw[8] = 2;
+        raw[9] = 0xFF;
+        raw[14..16].copy_from_slice(&flags.to_le_bytes());
+        raw[20..24].copy_from_slice(&(-1i32).to_le_bytes());
+        raw[24..28].copy_from_slice(&(-1i32).to_le_bytes());
+        raw[32] = b'*';
+        raw
+    }
+
+    #[test]
+    fn cycle6_filter_paths_agree_for_invalid_reference_ids() {
+        let with_ref = |f: RecordFilter, r: i32| RecordFilter {
+            ref_id: Some(r),
+            ..f
+        };
+        let filters = [
+            RecordFilter::all(),
+            RecordFilter::mapped_primary(),
+            RecordFilter::mapped_primary().min_mapq(0),
+            RecordFilter::unplaced_unmapped(),
+            RecordFilter::all().only_ref_id(0),
+            RecordFilter::all().only_ref_id(7),
+            RecordFilter::all().only_ref_id(usize::MAX),
+            RecordFilter::mapped_primary().only_ref_id(usize::MAX),
+            RecordFilter::mapped_primary().only_ref_id(3),
+            with_ref(RecordFilter::all(), -2),
+            with_ref(RecordFilter::mapped_primary(), -5),
+            with_ref(RecordFilter::mapped_primary(), i32::MIN),
+        ];
+        let tids = [i32::MIN, -1_000_000, -5, -2, -1, 0, 1, 3, 7];
+        for tid in tids {
+            let raw = raw_with_tid(tid, 0);
+            let rec_ref = noodles_bam::RecordRef::new(&raw).unwrap();
+            let mut rec = Record::default();
+            crate::raw_record::raw_bytes_into_bam_record(&raw, &mut rec).unwrap();
+            for f in filters {
+                // Independent oracle: without a `ref_id` constraint the tid is irrelevant; with one,
+                // only a valid (`>= -1`) and equal tid matches.
+                let expect = f.ref_id.is_none_or(|want| want >= -1 && want == tid);
+                let ctx = format!("tid={tid} filter={f:?}");
+                assert_eq!(f.matches_raw_head(&raw), expect, "raw path: {ctx}");
+                assert_eq!(
+                    f.matches_record_ref(&rec_ref),
+                    expect,
+                    "RecordRef path: {ctx}"
+                );
+                assert_eq!(f.matches_record(&rec), expect, "Record path: {ctx}");
+            }
+        }
+        // Flag-based rejection is unaffected by a bad tid.
+        let raw = raw_with_tid(-2, Flags::UNMAPPED.bits());
+        let rec_ref = noodles_bam::RecordRef::new(&raw).unwrap();
+        assert!(!RecordFilter::mapped_primary().matches_raw_head(&raw));
+        assert!(!RecordFilter::mapped_primary().matches_record_ref(&rec_ref));
+    }
+
+    // ----- A6: mmap length validation and ReadAt over-reporting ----------------------------
+
+    #[test]
+    fn cycle6_mmap_rejects_length_beyond_real_file_size() -> io::Result<()> {
+        let header = make_coord_sorted_header();
+        let fix = TempBamFixture::create(&header, &make_synthetic_records(false), false)?;
+        let real_len = fs::metadata(&fix.bam_path)?.len();
+        let file = Arc::new(File::open(&fix.bam_path)?);
+
+        let err = BlockStream::with_options(
+            file.clone(),
+            real_len + (1 << 20),
+            IoMode::Mmap,
+            true,
+            RecordFilter::all(),
+        )
+        .map(|_| ())
+        .expect_err("oversized mmap length must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+
+        let mut reader = noodles_bam::io::Reader::new(File::open(&fix.bam_path)?);
+        let hdr = reader.read_header()?;
+        let header_end = reader.get_ref().virtual_position();
+        let err = crate::sync::plan_unindexed_file(
+            &hdr,
+            header_end,
+            file.clone(),
+            real_len + (1 << 20),
+            IoMode::Mmap,
+            true,
+            PlanConfig::default(),
+        )
+        .map(|_| ())
+        .expect_err("plan_unindexed_file must reject oversized mmap length");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+
+        // The exact length (and an empty one) still map fine.
+        let mut stream = BlockStream::with_options(
+            file.clone(),
+            real_len,
+            IoMode::Mmap,
+            true,
+            RecordFilter::all(),
+        )?;
+        let mut n = 0usize;
+        stream.stream_raw_while(header_end, bgzf::VirtualPosition::MAX, |_, _| {
+            n += 1;
+            Ok(true)
+        })?;
+        assert_eq!(n, make_synthetic_records(false).len());
+        BlockStream::with_options(file, 0, IoMode::Mmap, true, RecordFilter::all())?;
+        Ok(())
+    }
+
+    /// Claims to have read one byte more than the buffer it was given.
+    struct OverReporting(Vec<u8>);
+    impl ReadAt for OverReporting {
+        fn len(&self) -> u64 {
+            self.0.len() as u64
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.0.read_at(offset, buf)?;
+            Ok(if n == buf.len() { n + 1 } else { n })
+        }
+    }
+
+    #[test]
+    fn cycle6_read_at_over_reporting_is_an_error_not_a_panic() -> io::Result<()> {
+        let header = make_coord_sorted_header();
+        let fix = TempBamFixture::create(&header, &make_synthetic_records(false), false)?;
+        let bytes = fs::read(&fix.bam_path)?;
+        let src: Arc<dyn ReadAt> = Arc::new(OverReporting(bytes));
+
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ParallelReaderBuilder::from_source(src.clone())
+                .allow_unindexed(true)
+                .build()
+                .map(|_| ())
+        }));
+        let err = res
+            .expect("over-reporting ReadAt must not panic")
+            .expect_err("over-reporting ReadAt must be reported");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut stream = BlockStream::from_read_at(src.clone(), true, RecordFilter::all())?;
+            stream.stream_raw_while(
+                bgzf::VirtualPosition::MIN,
+                bgzf::VirtualPosition::MAX,
+                |_, _| Ok(true),
+            )
+        }));
+        match res.expect("over-reporting ReadAt must not panic") {
+            Err(e) => assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}"),
+            Ok(_) => panic!("scan over an over-reporting ReadAt must fail"),
+        }
+        Ok(())
+    }
+
+    // ----- A7: htslib-style CSI (linear offsets from mapped reads only) + placed-unmapped -----
+
+    type PlacedUnmappedFixture = (sam::Header, Vec<RecordBuf>, Vec<(usize, usize)>);
+
+    /// Sorted records: sparse mapped 100M reads, plus placed-unmapped reads that are the FIRST
+    /// record of their 16 KiB window (a mapped read follows in the same window).
+    fn placed_unmapped_fixture() -> PlacedUnmappedFixture {
+        let header = make_coord_sorted_header();
+        let bases = *b"ACGT";
+        let seq: Vec<u8> = (0..100).map(|i| bases[i & 3]).collect();
+        let qual = vec![30u8; 100];
+        let unmapped_at = [
+            (0usize, 16_450usize),
+            (0, 98_450),
+            (0, 131_090),
+            (0, 131_095),
+            (0, 180_300),
+            (1, 16_450),
+        ];
+        let mut recs: Vec<(usize, usize, RecordBuf)> = Vec::new();
+        for (rid, n) in [(0usize, 399usize), (1, 299)] {
+            for i in 0..n {
+                let pos = 100 + 500 * i;
+                // Keep every mapped read inside a single 16 KiB window.
+                if (pos - 1) >> 14 != (pos + 98) >> 14 {
+                    continue;
+                }
+                recs.push((
+                    rid,
+                    pos,
+                    RecordBuf::builder()
+                        .set_name(format!("m_{rid}_{pos}"))
+                        .set_flags(Flags::empty())
+                        .set_reference_sequence_id(rid)
+                        .set_alignment_start(Position::try_from(pos).unwrap())
+                        .set_mapping_quality(MappingQuality::new(60).unwrap())
+                        .set_cigar([Op::new(Kind::Match, 100)].into_iter().collect())
+                        .set_sequence(Sequence::from(seq.clone()))
+                        .set_quality_scores(QualityScores::from(qual.clone()))
+                        .build(),
+                ));
+            }
+        }
+        for &(rid, pos) in &unmapped_at {
+            recs.push((
+                rid,
+                pos,
+                RecordBuf::builder()
+                    .set_name(format!("u_{rid}_{pos}"))
+                    .set_flags(Flags::UNMAPPED)
+                    .set_reference_sequence_id(rid)
+                    .set_alignment_start(Position::try_from(pos).unwrap())
+                    .build(),
+            ));
+        }
+        recs.sort_by_key(|&(rid, pos, _)| (rid, pos));
+        (
+            header,
+            recs.into_iter().map(|(_, _, r)| r).collect(),
+            unmapped_at.to_vec(),
+        )
+    }
+
+    /// Builds a CSI whose bins hold every record but whose per-bin `loffset`s (and hence
+    /// `min_offset`) come from MAPPED reads only, like htslib. Returns the index and, for every
+    /// placed-unmapped record, its start virtual position.
+    fn htslib_style_csi(
+        bam: &[u8],
+    ) -> io::Result<(
+        csi::binning_index::Index<
+            csi::binning_index::index::reference_sequence::index::BinnedIndex,
+        >,
+        Vec<bgzf::VirtualPosition>,
+    )> {
+        use csi::binning_index::{
+            Indexer, ReferenceSequence as _,
+            index::{ReferenceSequence, reference_sequence::index::BinnedIndex},
+        };
+        let mut reader = noodles_bam::io::Reader::new(Cursor::new(bam));
+        let hdr = reader.read_header()?;
+        let mut full = Indexer::<BinnedIndex>::default();
+        let mut mapped_only = Indexer::<BinnedIndex>::default();
+        let mut unmapped_starts = Vec::new();
+        let mut chunk_start = reader.get_ref().virtual_position();
+        let mut rec = Record::default();
+        while reader.read_record(&mut rec)? != 0 {
+            let chunk_end = reader.get_ref().virtual_position();
+            let chunk = Chunk::new(chunk_start, chunk_end);
+            let unmapped = rec.flags().is_unmapped();
+            let start = rec.alignment_start().transpose()?.expect("placed");
+            let end = if unmapped {
+                start
+            } else {
+                rec.alignment_end().transpose()?.expect("mapped end")
+            };
+            let ctx = Some((
+                rec.reference_sequence_id().transpose()?.expect("tid"),
+                start,
+                end,
+                !unmapped,
+            ));
+            full.add_record(ctx, chunk).map_err(io::Error::other)?;
+            if unmapped {
+                unmapped_starts.push(chunk_start);
+            } else {
+                mapped_only
+                    .add_record(ctx, chunk)
+                    .map_err(io::Error::other)?;
+            }
+            chunk_start = chunk_end;
+        }
+        let n_ref = hdr.reference_sequences().len();
+        let (full, mapped_only) = (full.build(n_ref), mapped_only.build(n_ref));
+        let refs: Vec<_> = full
+            .reference_sequences()
+            .iter()
+            .zip(mapped_only.reference_sequences())
+            .map(|(f, m)| {
+                ReferenceSequence::new(f.bins().clone(), m.index().clone(), f.metadata().cloned())
+            })
+            .collect();
+        let idx = csi::binning_index::index::Index::builder()
+            .set_min_shift(14)
+            .set_depth(5)
+            .set_reference_sequences(refs)
+            .set_unplaced_unmapped_record_count(0)
+            .build();
+        Ok((idx, unmapped_starts))
+    }
+
+    /// Names of stock-scanned records overlapping any of `intervals` (`(tid, start, end)`).
+    fn overlap_oracle(path: &Path, intervals: &[(usize, usize, usize)]) -> io::Result<Vec<String>> {
+        let mut reader = File::open(path).map(noodles_bam::io::Reader::new)?;
+        reader.read_header()?;
+        let mut out = Vec::new();
+        let mut rec = Record::default();
+        while reader.read_record(&mut rec)? != 0 {
+            let (Some(Ok(tid)), Some(Ok(start))) =
+                (rec.reference_sequence_id(), rec.alignment_start())
+            else {
+                continue;
+            };
+            let end = if rec.flags().is_unmapped() {
+                start
+            } else {
+                rec.alignment_end().transpose()?.unwrap_or(start)
+            };
+            if intervals
+                .iter()
+                .any(|&(t, s, e)| t == tid && start.get() <= e && end.get() >= s)
+            {
+                out.push(rec.name().map(|n| n.to_string()).unwrap());
+            }
+        }
+        out.sort();
+        out.dedup();
+        Ok(out)
+    }
+
+    #[test]
+    fn cycle6_csi_region_queries_find_placed_unmapped_with_mapped_only_linear_offsets()
+    -> io::Result<()> {
+        use csi::binning_index::{ReferenceSequence as _, index::reference_sequence::Index as _};
+
+        let (header, records, unmapped_at) = placed_unmapped_fixture();
+        let fix = TempBamFixture::create(&header, &records, false)?;
+        let bam = fs::read(&fix.bam_path)?;
+        let (idx, unmapped_starts) = htslib_style_csi(&bam)?;
+        csi::fs::write(fix.dir.join("test.bam.csi"), &idx)?;
+
+        // Precondition: each placed-unmapped read precedes the first mapped read of its window, so
+        // the mapped-only linear offset of that window lies AFTER the placed-unmapped read.
+        let mut hidden = 0usize;
+        for (&(rid, pos), &vpos) in unmapped_at.iter().zip(
+            // `unmapped_at` is in (ref, pos) order, like the file.
+            unmapped_starts.iter(),
+        ) {
+            let rs = &idx.reference_sequences()[rid];
+            assert!(rs.metadata().is_some_and(|m| m.unmapped_record_count() > 0));
+            let loff = rs
+                .index()
+                .min_offset(14, 5, Position::try_from(pos).unwrap());
+            if loff > vpos {
+                hidden += 1;
+            }
+        }
+        assert_eq!(
+            hidden,
+            unmapped_at.len(),
+            "fixture must hide every placed-unmapped read"
+        );
+
+        let reader = ParallelReader::builder(&fix.bam_path)
+            .threads(2)
+            .filter(RecordFilter::all())
+            .build()?;
+        assert!(matches!(reader.index(), Some(noodles_bam::Index::Csi(_))));
+
+        let name_of = |rec: &noodles_bam::RecordRef<'_>| rec.name().map(|n| n.to_string());
+        let region_of = |rid: usize, s: usize, e: usize| -> Region {
+            let name = if rid == 0 { "chr1" } else { "chr2" };
+            format!("{name}:{s}-{e}").parse().unwrap()
+        };
+
+        let mut queries: Vec<(usize, usize, usize)> = unmapped_at
+            .iter()
+            .map(|&(rid, pos)| (rid, pos - 5, pos + 5))
+            .collect();
+        queries.push((0, 16_390, 16_700)); // placed-unmapped + following mapped reads
+        queries.push((0, 131_080, 131_200)); // two consecutive placed-unmapped reads
+        queries.push((1, 16_449, 16_451));
+
+        // par_query, one region at a time.
+        for &(rid, s, e) in &queries {
+            let want = overlap_oracle(&fix.bam_path, &[(rid, s, e)])?;
+            assert!(
+                want.iter().any(|n| n.starts_with('u')),
+                "oracle must see an unmapped read"
+            );
+            let mut got =
+                reader.par_query_filter_map(&region_of(rid, s, e), |rec| Ok(name_of(&rec)))?;
+            got.sort();
+            got.dedup();
+            assert_eq!(got, want, "par_query tid={rid} {s}-{e}");
+        }
+
+        // par_fetch_regions, all regions at once.
+        let regions: Vec<Region> = queries
+            .iter()
+            .map(|&(r, s, e)| region_of(r, s, e))
+            .collect();
+        let want = overlap_oracle(&fix.bam_path, &queries)?;
+        let per_task = reader.par_fetch_regions(&regions, |_task, stream| {
+            let mut names = Vec::new();
+            stream.for_each_raw_record(|_, _, rec| {
+                names.extend(name_of(rec));
+                Ok(())
+            })?;
+            Ok(names)
+        })?;
+        let mut got: Vec<String> = per_task.into_iter().flatten().collect();
+        got.sort();
+        got.dedup();
+        assert_eq!(got, want, "par_fetch_regions");
+
+        // par_query_to_writer, all regions at once.
+        let sink = SharedSink::default();
+        let mut pw = ParallelWriter::builder()
+            .compression_level(1)
+            .threads(2)
+            .build(sink.clone())?;
+        pw.write_header(reader.header())?;
+        let kept = reader.par_query_to_writer(&regions, &mut pw, |_| Ok(true))?;
+        pw.finish()?;
+        let mut stock = noodles_bam::io::Reader::new(Cursor::new(sink.bytes()));
+        stock.read_header()?;
+        let mut written = Vec::new();
+        let mut rec = Record::default();
+        while stock.read_record(&mut rec)? != 0 {
+            written.push(rec.name().map(|n| n.to_string()).unwrap());
+        }
+        assert_eq!(kept as usize, written.len());
+        let mut sorted = written.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), written.len(), "no duplicates in query output");
+        assert_eq!(sorted, want, "par_query_to_writer");
+        Ok(())
+    }
+
+    // ----- A4 (cont.): relaxed bounds, cancellation prefix, panics ---------------------------
+
+    #[test]
+    fn cycle6_ordered_consumer_need_not_be_send() -> io::Result<()> {
+        use crate::ordered::run_ordered_bounded_checked;
+        use std::{cell::RefCell, rc::Rc};
+
+        // `Rc` is neither `Send` nor `Sync`: the consumer runs on the calling thread only.
+        let header = make_coord_sorted_header();
+        let fix = TempBamFixture::create(&header, &make_synthetic_records(false), true)?;
+        let reader = ParallelReader::builder(&fix.bam_path)
+            .threads(3)
+            .plan_config(small_chunks())
+            .build()?;
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&log);
+        reader.par_chunks_ordered(
+            3,
+            || (),
+            |_, s| {
+                let mut n = 0usize;
+                s.for_each_record(|_| {
+                    n += 1;
+                    Ok(())
+                })?;
+                Ok(n)
+            },
+            move |idx, n| {
+                sink.borrow_mut().push((idx, n));
+                Ok(())
+            },
+        )?;
+        let log = log.borrow();
+        assert!(log.len() > 4);
+        assert!(log.iter().enumerate().all(|(i, &(idx, _))| i == idx));
+        assert_eq!(
+            log.iter().map(|&(_, n)| n).sum::<usize>(),
+            make_synthetic_records(false).len()
+        );
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let tasks: Vec<usize> = (0..40).collect();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let seen_in = Rc::clone(&seen);
+        let completed = run_ordered_bounded_checked(
+            Some(&pool),
+            &tasks,
+            3,
+            &CancelToken::new(),
+            || false,
+            || Ok(()),
+            |_, &t| Ok(t),
+            move |idx, v| {
+                assert_eq!(idx, v);
+                seen_in.borrow_mut().push(idx);
+                Ok(())
+            },
+        )?;
+        assert!(completed);
+        assert_eq!(*seen.borrow(), tasks);
+        Ok(())
+    }
+
+    #[test]
+    fn cycle6_ordered_cancel_gives_strict_prefix_and_reports_incomplete() {
+        use crate::ordered::run_ordered_bounded_checked;
+
+        for threads in [1usize, 2, 3] {
+            for window in [1usize, 2, 5] {
+                for stop_at in [0usize, 1, 7, 38] {
+                    let pool = rayon::ThreadPoolBuilder::new()
+                        .num_threads(threads)
+                        .build()
+                        .unwrap();
+                    let tasks: Vec<usize> = (0..40).collect();
+                    let user_cancel = std::sync::atomic::AtomicBool::new(false);
+                    let mut seen = Vec::new();
+                    let completed = run_ordered_bounded_checked(
+                        Some(&pool),
+                        &tasks,
+                        window,
+                        &CancelToken::new(),
+                        || user_cancel.load(Ordering::SeqCst),
+                        || Ok(()),
+                        |_, &t| Ok(t),
+                        |idx, v| {
+                            assert_eq!(idx, v);
+                            seen.push(idx);
+                            if idx == stop_at {
+                                user_cancel.store(true, Ordering::SeqCst);
+                            }
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                    let ctx = format!("threads={threads} window={window} stop_at={stop_at}");
+                    assert!(!completed, "{ctx}");
+                    assert_eq!(seen, (0..=stop_at).collect::<Vec<_>>(), "{ctx}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cycle6_ordered_panics_and_errors_do_not_hang() {
+        use crate::ordered::run_ordered_bounded;
+
+        for threads in [1usize, 2, 3] {
+            let shared = pool(threads);
+            watchdog(&format!("panics threads={threads}"), move || {
+                let tasks: Vec<usize> = (0..64).collect();
+                let run = |panic_in: &'static str| {
+                    let cancel = CancelToken::new();
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run_ordered_bounded(
+                            Some(&shared),
+                            &tasks,
+                            3,
+                            &cancel,
+                            || false,
+                            || Ok(()),
+                            |_, &t| {
+                                if panic_in == "producer" && t == 9 {
+                                    panic!("producer boom");
+                                }
+                                Ok(t)
+                            },
+                            |idx, _| {
+                                if panic_in == "consumer" && idx == 5 {
+                                    panic!("consumer boom");
+                                }
+                                Ok(())
+                            },
+                        )
+                    }))
+                };
+                assert!(run("producer").is_err(), "producer panic must propagate");
+                assert!(run("consumer").is_err(), "consumer panic must propagate");
+                // The pool stays usable afterwards.
+                assert!(run("none").unwrap().is_ok());
+                // First error wins and cancels the rest.
+                let cancel = CancelToken::new();
+                let err = run_ordered_bounded(
+                    Some(&shared),
+                    &tasks,
+                    3,
+                    &cancel,
+                    || false,
+                    || Ok(()),
+                    |_, &t| {
+                        if t == 20 {
+                            Err(io::Error::other("producer says no"))
+                        } else {
+                            Ok(t)
+                        }
+                    },
+                    |_, _| Ok(()),
+                )
+                .unwrap_err();
+                assert_eq!(err.to_string(), "producer says no");
+                assert!(cancel.is_cancelled());
+            });
+        }
     }
 }

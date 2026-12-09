@@ -272,7 +272,10 @@ impl ParallelWriterBuilder {
 /// Call [`Self::finish`] to write the EOF marker and observe errors. Dropping an unfinished writer
 /// still writes the EOF marker on a best-effort basis (errors are ignored), unless the sink already
 /// failed: after any I/O error from the underlying writer, every further write returns an error
-/// and nothing more is sent to the sink.
+/// and nothing more is sent to the sink. The same applies after
+/// [`ParallelReader::par_filter_to_writer`](crate::ParallelReader::par_filter_to_writer) or
+/// [`ParallelReader::par_query_to_writer`](crate::ParallelReader::par_query_to_writer) fail or are
+/// cancelled: the truncated output is never sealed with an EOF marker.
 ///
 /// # Examples
 ///
@@ -538,6 +541,13 @@ impl<W: Write> ParallelWriter<W> {
             self.bytes_written = self.bytes_written.saturating_add(bgzf_bytes.len() as u64);
         }
         Ok(())
+    }
+
+    /// Marks this writer failed after an error that left the output incomplete (cancelled or failed
+    /// parallel producers): further writes return an error, `finish` fails, and `Drop` does not
+    /// append the BGZF EOF marker. Uses the same latch as a sink I/O error.
+    pub(crate) fn mark_failed(&mut self) {
+        self.failed = true;
     }
 
     /// Compresses all staged records in parallel and flushes them to the underlying writer.

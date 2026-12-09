@@ -2,6 +2,42 @@
 
 ## 0.1.0 - Unreleased
 
+### Fixed
+
+  * bam-par/reader: `raw_records()` / `bam_records()` (and `next_into`) now deliver
+    every record before a failing chunk in file order, then the error exactly
+    once, then `None`; previously records of earlier chunks were served after the
+    error and the failing chunk's valid prefix and all later chunks were lost.
+    Cancellation yields the exact prefix, then one `io::ErrorKind::Interrupted`,
+    then `None` (it used to end like a clean EOF, possibly after gappy output).
+
+  * bam-par/reader: `par_filter_to_writer` / `par_query_to_writer` return
+    `io::ErrorKind::Interrupted` when cancelled and mark the `ParallelWriter`
+    failed on cancellation, input errors and predicate errors, so dropping it no
+    longer seals a truncated BAM with an EOF marker. The callback-style
+    `par_*_ordered` APIs keep returning `Ok` with a strict-prefix output on
+    cancellation (now documented).
+
+  * bam-par/ordered: Rework the bounded ordered executor so producers never block
+    on the consumer; the calling thread reorders and runs the consumer. This fixes
+    a deadlock when consumer/producer code runs Rayon work on the same pool and
+    removes the 5 ms polling. The `Cons: Send` bound was dropped from
+    `par_chunks_ordered`, `par_fetch_regions_ordered`, `par_query_ordered` and
+    `par_windows_ordered`.
+
+  * bam-par/filter: `RecordFilter::matches_record{,_ref}` no longer rejects records
+    with an invalid reference ID (`< -1`) unless a `ref_id` constraint is set, matching
+    the raw 32-byte path; an invalid or out-of-range `ref_id` constraint matches nothing
+    on every path.
+
+  * bam-par/block_stream: `IoMode::Mmap` rejects a length larger than the real file
+    size (`InvalidInput`) instead of risking `SIGBUS`; a `ReadAt` that reports more
+    bytes than the buffer size now yields `InvalidData` instead of panicking.
+
+  * bam-par/planner: CSI region queries back off the linear offset (like the BAI
+    path) so placed-unmapped reads that precede the first mapped read of their window
+    are found in htslib-built indices.
+
 ### Added
 
   * bam-par: Add standalone parallel BAM reader crate (`ParallelReader`) with zero
