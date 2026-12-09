@@ -2,9 +2,12 @@
 //! streams (such as `stdin`, Unix pipes, sockets, and compressed byte buffers).
 
 use std::{
+    cell::RefCell,
+    collections::VecDeque,
     fmt,
     io::{self, Read},
-    sync::Arc,
+    sync::{Arc, mpsc},
+    time::Duration,
 };
 
 use libdeflater::Decompressor;
@@ -38,14 +41,29 @@ fn read_up_to<R: Read>(reader: &mut R, dst: &mut [u8]) -> io::Result<usize> {
     Ok(filled)
 }
 
-/// Reads the next complete raw BGZF member frame from `reader` into `dst`.
-/// Returns `Ok(true)` if a block was read, or `Ok(false)` on clean EOF at a block boundary.
-fn read_bgzf_frame<R: Read>(reader: &mut R, dst: &mut Vec<u8>, coffset: u64) -> io::Result<bool> {
-    dst.resize(BGZF_HEADER_MIN_LEN, 0);
-    let head_got = read_up_to(reader, &mut dst[..BGZF_HEADER_MIN_LEN])?;
+/// Ensures `buf.len() >= n` (zero-filling only on growth, so recycled buffers never re-zero).
+#[inline]
+fn ensure_len(buf: &mut Vec<u8>, n: usize) {
+    if buf.len() < n {
+        buf.resize(n, 0);
+    }
+}
+
+/// Reads the next complete raw BGZF member frame from `reader` into `dst[base..]`, growing `dst`
+/// on demand (bytes of `dst` past the frame are left untouched).
+///
+/// Returns `Ok(Some(frame_len))` if a block was read, or `Ok(None)` on clean EOF at a block
+/// boundary.
+fn read_bgzf_frame_into<R: Read>(
+    reader: &mut R,
+    dst: &mut Vec<u8>,
+    base: usize,
+    coffset: u64,
+) -> io::Result<Option<usize>> {
+    ensure_len(dst, base + BGZF_HEADER_MIN_LEN);
+    let head_got = read_up_to(reader, &mut dst[base..base + BGZF_HEADER_MIN_LEN])?;
     if head_got == 0 {
-        dst.clear();
-        return Ok(false);
+        return Ok(None);
     }
     if head_got < BGZF_HEADER_MIN_LEN {
         return Err(io::Error::new(
@@ -53,14 +71,15 @@ fn read_bgzf_frame<R: Read>(reader: &mut R, dst: &mut Vec<u8>, coffset: u64) -> 
             format!("truncated BGZF header at offset {coffset}"),
         ));
     }
-    if dst[0] != 0x1f || dst[1] != 0x8b || dst[2] != 0x08 || dst[3] != 0x04 {
+    let head = &dst[base..base + BGZF_HEADER_MIN_LEN];
+    if head[0] != 0x1f || head[1] != 0x8b || head[2] != 0x08 || head[3] != 0x04 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("invalid BGZF header at offset {coffset}"),
         ));
     }
 
-    let xlen = usize::from(u16::from_le_bytes([dst[10], dst[11]]));
+    let xlen = usize::from(u16::from_le_bytes([head[10], head[11]]));
     let extra_end = 12usize + xlen;
     if extra_end + 8 > MAX_BGZF_BLOCK_SIZE {
         return Err(io::Error::new(
@@ -71,25 +90,23 @@ fn read_bgzf_frame<R: Read>(reader: &mut R, dst: &mut Vec<u8>, coffset: u64) -> 
 
     let mut already_read = BGZF_HEADER_MIN_LEN;
     if extra_end > BGZF_HEADER_MIN_LEN {
-        dst.resize(extra_end, 0);
-        reader.read_exact(&mut dst[BGZF_HEADER_MIN_LEN..extra_end])?;
+        ensure_len(dst, base + extra_end);
+        reader.read_exact(&mut dst[base + BGZF_HEADER_MIN_LEN..base + extra_end])?;
         already_read = extra_end;
     }
 
+    let f = &dst[base..];
     let mut bsize: Option<usize> = None;
-    if xlen == 6 && dst[12] == b'B' && dst[13] == b'C' && dst[14] == 2 && dst[15] == 0 {
-        bsize = Some(usize::from(u16::from_le_bytes([dst[16], dst[17]])));
+    if xlen == 6 && f[12] == b'B' && f[13] == b'C' && f[14] == 2 && f[15] == 0 {
+        bsize = Some(usize::from(u16::from_le_bytes([f[16], f[17]])));
     } else {
         let mut epos = 12usize;
         while epos + 4 <= extra_end {
-            let si1 = dst[epos];
-            let si2 = dst[epos + 1];
-            let slen = usize::from(u16::from_le_bytes([dst[epos + 2], dst[epos + 3]]));
+            let si1 = f[epos];
+            let si2 = f[epos + 1];
+            let slen = usize::from(u16::from_le_bytes([f[epos + 2], f[epos + 3]]));
             if si1 == b'B' && si2 == b'C' && slen == 2 && epos + 6 <= extra_end {
-                bsize = Some(usize::from(u16::from_le_bytes([
-                    dst[epos + 4],
-                    dst[epos + 5],
-                ])));
+                bsize = Some(usize::from(u16::from_le_bytes([f[epos + 4], f[epos + 5]])));
                 break;
             }
             epos += 4 + slen;
@@ -111,10 +128,10 @@ fn read_bgzf_frame<R: Read>(reader: &mut R, dst: &mut Vec<u8>, coffset: u64) -> 
     }
 
     if block_total > already_read {
-        dst.resize(block_total, 0);
-        reader.read_exact(&mut dst[already_read..block_total])?;
+        ensure_len(dst, base + block_total);
+        reader.read_exact(&mut dst[base + already_read..base + block_total])?;
     }
-    Ok(true)
+    Ok(Some(block_total))
 }
 
 /// One-block-at-a-time adapter used exclusively to parse the BAM header from `R`, preserving any
@@ -164,11 +181,13 @@ impl<R: Read> Read for HeaderBlockAdapter<'_, R> {
             return Ok(0);
         }
         while self.pos == self.len {
-            if !read_bgzf_frame(self.reader, &mut self.frame_buf, self.stream_coffset)? {
+            let Some(flen) =
+                read_bgzf_frame_into(self.reader, &mut self.frame_buf, 0, self.stream_coffset)?
+            else {
                 return Ok(0);
-            }
+            };
             let (bt, isize) = inflate_bgzf_slice(
-                &self.frame_buf,
+                &self.frame_buf[..flen],
                 self.stream_coffset,
                 &mut self.decomp,
                 &mut self.uncomp_buf,
@@ -188,12 +207,190 @@ impl<R: Read> Read for HeaderBlockAdapter<'_, R> {
     }
 }
 
+/// Default minimum for the automatically chosen `batch_blocks`.
+const MIN_DEFAULT_BATCH_BLOCKS: usize = 16;
+/// Default `batch_blocks` is `max(pool_threads * DEFAULT_BATCH_BLOCKS_PER_THREAD, MIN_DEFAULT_BATCH_BLOCKS)`.
+const DEFAULT_BATCH_BLOCKS_PER_THREAD: usize = 4;
+/// Default number of batches kept in flight ahead of the consumer.
+const DEFAULT_READ_AHEAD: usize = 3;
+
+thread_local! {
+    static DECOMPRESSOR: RefCell<Decompressor> = RefCell::new(Decompressor::new());
+}
+
+/// Location of one raw BGZF frame inside [`Bufs::raw`] and of its inflated bytes inside
+/// [`Bufs::out`].
+#[derive(Clone, Copy, Debug)]
+struct FrameMeta {
+    raw_start: usize,
+    raw_len: usize,
+    coffset: u64,
+    out_start: usize,
+    /// Uncompressed size, taken from the BGZF trailer `ISIZE` (already bounds-checked).
+    out_len: usize,
+}
+
+/// Buffers that travel `reader -> worker job -> reader -> free list`.
+#[derive(Default)]
+struct Bufs {
+    /// Contiguous raw frames. `raw.len()` is a high-water mark; the valid prefix is `raw_len`.
+    raw: Vec<u8>,
+    raw_len: usize,
+    /// Contiguous inflated blocks. `out.len()` is a high-water mark; the valid prefix is the
+    /// batch's total uncompressed size.
+    out: Vec<u8>,
+    frames: Vec<FrameMeta>,
+}
+
+/// Completed (or failed) batch sent back from a worker job.
+struct Done {
+    bufs: Bufs,
+    result: io::Result<()>,
+}
+
+/// Bookkeeping for a submitted batch.
+struct InFlight {
+    rx: mpsc::Receiver<Done>,
+    comp_bytes: u64,
+    uncomp_bytes: u64,
+    n_frames: u64,
+}
+
+/// Inflates every frame of `bufs` in parallel, each straight into its own disjoint sub-slice of
+/// `bufs.out`, verifying CRC32 (if requested) and the trailer `ISIZE`.
+fn inflate_batch(bufs: &mut Bufs, verify_crc: bool) -> io::Result<()> {
+    let total = bufs.frames.last().map_or(0, |f| f.out_start + f.out_len);
+    ensure_len(&mut bufs.out, total);
+
+    let raw: &[u8] = &bufs.raw[..bufs.raw_len];
+    let frames: &[FrameMeta] = &bufs.frames;
+
+    // Safe disjoint output windows: successive `split_at_mut` over the output buffer.
+    let mut slices: Vec<&mut [u8]> = Vec::with_capacity(frames.len());
+    let mut rest: &mut [u8] = &mut bufs.out[..total];
+    for f in frames {
+        let (head, tail) = std::mem::take(&mut rest).split_at_mut(f.out_len);
+        slices.push(head);
+        rest = tail;
+    }
+
+    slices
+        .into_par_iter()
+        .zip(frames.par_iter())
+        .try_for_each(|(dst, f)| -> io::Result<()> {
+            let frame = &raw[f.raw_start..f.raw_start + f.raw_len];
+            let (_bt, isize) = DECOMPRESSOR.with(|d| {
+                inflate_bgzf_slice(frame, f.coffset, &mut d.borrow_mut(), dst, verify_crc)
+            })?;
+            if isize != f.out_len {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "BGZF ISIZE mismatch at offset {}: expected {}, got {isize}",
+                        f.coffset, f.out_len
+                    ),
+                ));
+            }
+            Ok(())
+        })
+}
+
+/// Scans complete BAM records in `buf[off..]`, pushing the `(start, end)` of every record that
+/// passes `filter` into `ranges`. Returns `(stop_offset, passed, filtered)`; `buf[stop_offset..]`
+/// is an incomplete trailing record (possibly empty).
+fn scan_records(
+    buf: &[u8],
+    mut off: usize,
+    filter: RecordFilter,
+    ranges: &mut Vec<(usize, usize)>,
+) -> io::Result<(usize, u64, u64)> {
+    let check_filter = !filter.is_noop();
+    let total_len = buf.len();
+    let mut passed = 0u64;
+    let mut filtered = 0u64;
+
+    while total_len - off >= 4 {
+        let bs = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) as usize;
+        if bs > MAX_SANE_BAM_RECORD_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid BAM record block_size {bs}"),
+            ));
+        }
+        let rec_start = off + 4;
+        let Some(rec_end) = rec_start.checked_add(bs) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "BAM record size overflow",
+            ));
+        };
+        if rec_end > total_len {
+            break;
+        }
+        if bs < MIN_BAM_RECORD_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("BAM record length {bs} smaller than 32-byte header"),
+            ));
+        }
+        let rec_slice = &buf[rec_start..rec_end];
+        if check_filter && !filter.matches_raw_head_unchecked_len(rec_slice) {
+            filtered += 1;
+        } else {
+            validate_bam_record_bounds_ge32(rec_slice)?;
+            passed += 1;
+            ranges.push((rec_start, rec_end));
+        }
+        off = rec_end;
+    }
+    Ok((off, passed, filtered))
+}
+
+/// Appends bytes from `buf[*off..]` to `partial` (the beginning of a record, including its 4-byte
+/// `block_size`) until the record is complete. Returns `Ok(true)` once `partial` holds exactly one
+/// full record, or `Ok(false)` if `buf` ran out first.
+fn complete_partial(partial: &mut Vec<u8>, buf: &[u8], off: &mut usize) -> io::Result<bool> {
+    if partial.len() < 4 {
+        let take = (4 - partial.len()).min(buf.len() - *off);
+        partial.extend_from_slice(&buf[*off..*off + take]);
+        *off += take;
+        if partial.len() < 4 {
+            return Ok(false);
+        }
+    }
+    let bs = u32::from_le_bytes([partial[0], partial[1], partial[2], partial[3]]) as usize;
+    if bs > MAX_SANE_BAM_RECORD_SIZE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid BAM record block_size {bs}"),
+        ));
+    }
+    let total = 4 + bs;
+    if partial.len() < total {
+        let take = (total - partial.len()).min(buf.len() - *off);
+        partial.reserve(total - partial.len());
+        partial.extend_from_slice(&buf[*off..*off + take]);
+        *off += take;
+        if partial.len() < total {
+            return Ok(false);
+        }
+    }
+    if bs < MIN_BAM_RECORD_SIZE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("BAM record length {bs} smaller than 32-byte header"),
+        ));
+    }
+    Ok(true)
+}
+
 /// Builder for configuring a [`StreamReader`].
 #[derive(Clone, Debug)]
 pub struct StreamReaderBuilder {
     verify_crc: bool,
     filter: RecordFilter,
     batch_blocks: Option<usize>,
+    read_ahead: Option<usize>,
     threads: Option<usize>,
     thread_pool: Option<Arc<rayon::ThreadPool>>,
     cancel_token: Option<CancelToken>,
@@ -213,6 +410,7 @@ impl StreamReaderBuilder {
             verify_crc: true,
             filter: RecordFilter::all(),
             batch_blocks: None,
+            read_ahead: None,
             threads: None,
             thread_pool: None,
             cancel_token: None,
@@ -232,10 +430,20 @@ impl StreamReaderBuilder {
         self
     }
 
-    /// Sets how many raw BGZF blocks are buffered per parallel decompression batch
-    /// (defaults to `max(pool_threads * 2, 16)`).
+    /// Sets how many raw BGZF blocks are packaged into each parallel decompression batch
+    /// (defaults to `max(pool_threads * 4, 16)`).
     pub fn batch_blocks(mut self, batch_blocks: usize) -> Self {
         self.batch_blocks = Some(batch_blocks.max(1));
+        self
+    }
+
+    /// Sets how many batches may be in flight (read, queued or being inflated) ahead of the
+    /// consumer (defaults to 3; clamped to at least 1).
+    ///
+    /// Larger values overlap more stream I/O, inflation and consumer work at the cost of
+    /// `read_ahead + 1` batches of buffer memory.
+    pub fn read_ahead_batches(mut self, n: usize) -> Self {
+        self.read_ahead = Some(n.max(1));
         self
     }
 
@@ -297,14 +505,13 @@ impl StreamReaderBuilder {
                 rayon::ThreadPool::current_num_threads,
             )
             .max(1);
-        let batch_blocks = self.batch_blocks.unwrap_or_else(|| (n_threads * 2).max(16));
+        let batch_blocks = self.batch_blocks.unwrap_or_else(|| {
+            (n_threads * DEFAULT_BATCH_BLOCKS_PER_THREAD).max(MIN_DEFAULT_BATCH_BLOCKS)
+        });
+        let read_ahead = self.read_ahead.unwrap_or(DEFAULT_READ_AHEAD);
 
-        let mut raw_frames = Vec::with_capacity(batch_blocks);
-        let mut inflated_blocks = Vec::with_capacity(batch_blocks);
-        for _ in 0..batch_blocks {
-            raw_frames.push(Vec::with_capacity(32 * 1024));
-            inflated_blocks.push(vec![0u8; MAX_BGZF_BLOCK_SIZE]);
-        }
+        // Any complete records already inflated together with the header seed a pseudo-batch.
+        let head_tail = (!tail_buf.is_empty()).then_some(tail_buf);
 
         Ok(StreamReader {
             inner: reader,
@@ -312,19 +519,23 @@ impl StreamReaderBuilder {
             verify_crc: self.verify_crc,
             filter: self.filter,
             batch_blocks,
+            read_ahead,
             pool,
             cancel: self.cancel_token,
             progress: self.progress,
-            raw_frames,
-            frame_offsets: vec![0u64; batch_blocks],
-            inflated_blocks,
-            inflated_lens: vec![0usize; batch_blocks],
-            tail_buf,
-            batch_buf: Vec::with_capacity(batch_blocks * 16 * 1024),
+            inflight: VecDeque::with_capacity(read_ahead),
+            free: Vec::new(),
+            cur: Bufs::default(),
+            head_tail,
+            partial: Vec::new(),
+            stitch: Vec::new(),
+            stitch_ready: false,
             record_ranges: Vec::with_capacity(4096),
             record_cursor: 0,
             stream_coffset,
-            eof_reached: false,
+            read_done: false,
+            pending_err: None,
+            finished: false,
         })
     }
 }
@@ -332,28 +543,52 @@ impl StreamReaderBuilder {
 /// Pipelined multi-threaded BGZF streaming BAM reader for unseekable [`std::io::Read`] sources
 /// (`stdin`, Unix pipes, sockets, compressed buffers).
 ///
-/// Reads raw BGZF frames sequentially into batches, decompresses and CRC32-verifies batches in
-/// parallel across Rayon, stitches cross-block records, applies [`RecordFilter`], and yields
-/// records in strict stream order via either zero-copy callbacks or pull iterators.
+/// The caller's thread reads raw BGZF frames sequentially (so `R` need not be `Send`) and packages
+/// `batch_blocks` frames at a time into owned jobs that are spawned on the reader's Rayon pool
+/// (or the global pool). Each job inflates and CRC32-verifies its blocks in parallel directly into
+/// one contiguous buffer. Up to `read_ahead` batches stay in flight, so stream I/O, inflation and
+/// the consumer's own work overlap; results are consumed in strict stream order. Records are
+/// scanned in place, cross-batch records are stitched through a small side buffer, the
+/// [`RecordFilter`] is applied, and records are yielded via either zero-copy callbacks or pull
+/// iterators.
+///
+/// Defaults: `batch_blocks = max(pool_threads * 4, 16)` and `read_ahead = 3`
+/// (see [`StreamReaderBuilder::batch_blocks`] and [`StreamReaderBuilder::read_ahead_batches`]).
+///
+/// It is safe to drive a `StreamReader` from inside a worker thread of its own pool (for example
+/// within `pool.install`): the reader then keeps executing pool work while waiting instead of
+/// blocking. Dropping a `StreamReader` never waits for in-flight batches.
 pub struct StreamReader<R: Read> {
     inner: R,
     header: sam::Header,
     verify_crc: bool,
     filter: RecordFilter,
     batch_blocks: usize,
+    read_ahead: usize,
     pool: Option<Arc<rayon::ThreadPool>>,
     cancel: Option<CancelToken>,
     progress: Option<Arc<Progress>>,
-    raw_frames: Vec<Vec<u8>>,
-    frame_offsets: Vec<u64>,
-    inflated_blocks: Vec<Vec<u8>>,
-    inflated_lens: Vec<usize>,
-    tail_buf: Vec<u8>,
-    batch_buf: Vec<u8>,
+    /// Submitted batches, oldest first.
+    inflight: VecDeque<InFlight>,
+    /// Recycled buffer sets.
+    free: Vec<Bufs>,
+    /// Buffers of the batch currently being consumed (`record_ranges` index into `cur.out`).
+    cur: Bufs,
+    /// Records inflated together with the header, delivered before any later batch.
+    head_tail: Option<Vec<u8>>,
+    /// Incomplete record (starting with its 4-byte `block_size`) at the end of the stream so far.
+    partial: Vec<u8>,
+    /// A completed cross-batch record (with 4-byte prefix) that passed the filter.
+    stitch: Vec<u8>,
+    stitch_ready: bool,
     record_ranges: Vec<(usize, usize)>,
     record_cursor: usize,
     stream_coffset: u64,
-    eof_reached: bool,
+    read_done: bool,
+    /// Frame read error deferred until all earlier batches have been delivered.
+    pending_err: Option<io::Error>,
+    /// Set after an error: the reader yields no further records.
+    finished: bool,
 }
 
 impl<R: Read> fmt::Debug for StreamReader<R> {
@@ -362,8 +597,9 @@ impl<R: Read> fmt::Debug for StreamReader<R> {
             .field("verify_crc", &self.verify_crc)
             .field("filter", &self.filter)
             .field("batch_blocks", &self.batch_blocks)
+            .field("read_ahead", &self.read_ahead)
             .field("stream_coffset", &self.stream_coffset)
-            .field("eof_reached", &self.eof_reached)
+            .field("eof_reached", &self.read_done)
             .finish_non_exhaustive()
     }
 }
@@ -399,176 +635,244 @@ impl<R: Read> StreamReader<R> {
         self.cancel.as_ref().is_some_and(CancelToken::is_cancelled)
     }
 
-    fn scan_batch_buf(&mut self) -> io::Result<(u64, u64)> {
+    /// Reads frames and submits batches until `read_ahead` batches are in flight.
+    fn fill_inflight(&mut self) {
+        while self.inflight.len() < self.read_ahead && !self.read_done && !self.is_cancelled() {
+            let mut bufs = self.free.pop().unwrap_or_default();
+            bufs.raw_len = 0;
+            bufs.frames.clear();
+            let mut comp_bytes = 0u64;
+            let mut out_total = 0usize;
+
+            while bufs.frames.len() < self.batch_blocks {
+                let coffset = self.stream_coffset;
+                match read_bgzf_frame_into(&mut self.inner, &mut bufs.raw, bufs.raw_len, coffset) {
+                    Ok(Some(flen)) => {
+                        let start = bufs.raw_len;
+                        let t = &bufs.raw[start + flen - 4..start + flen];
+                        let isize = u32::from_le_bytes([t[0], t[1], t[2], t[3]]) as usize;
+                        if isize > MAX_BGZF_BLOCK_SIZE {
+                            self.pending_err = Some(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("BGZF ISIZE {isize} exceeds 64 KiB limit"),
+                            ));
+                            self.read_done = true;
+                            break;
+                        }
+                        bufs.frames.push(FrameMeta {
+                            raw_start: start,
+                            raw_len: flen,
+                            coffset,
+                            out_start: out_total,
+                            out_len: isize,
+                        });
+                        bufs.raw_len += flen;
+                        out_total += isize;
+                        self.stream_coffset = self.stream_coffset.saturating_add(flen as u64);
+                        comp_bytes += flen as u64;
+                    }
+                    Ok(None) => {
+                        self.read_done = true;
+                        break;
+                    }
+                    Err(e) => {
+                        self.pending_err = Some(e);
+                        self.read_done = true;
+                        break;
+                    }
+                }
+            }
+
+            if bufs.frames.is_empty() {
+                self.free.push(bufs);
+                break;
+            }
+
+            let n_frames = bufs.frames.len() as u64;
+            let (tx, rx) = mpsc::channel();
+            let verify_crc = self.verify_crc;
+            let job = move || {
+                let mut bufs = bufs;
+                let result = inflate_batch(&mut bufs, verify_crc);
+                // The reader may have been dropped; ignore a closed channel.
+                let _ = tx.send(Done { bufs, result });
+            };
+            match self.pool.as_deref() {
+                Some(pool) => pool.spawn(job),
+                None => rayon::spawn(job),
+            }
+            self.inflight.push_back(InFlight {
+                rx,
+                comp_bytes,
+                uncomp_bytes: out_total as u64,
+                n_frames,
+            });
+        }
+    }
+
+    /// Waits for the batch behind `rx`. When this thread is a worker of the pool that runs the
+    /// jobs, it keeps executing pool work instead of blocking (a blocking `recv` could wait on a
+    /// job that needs this very thread).
+    fn wait_done(&self, rx: &mpsc::Receiver<Done>) -> io::Result<Done> {
+        let on_worker = match self.pool.as_deref() {
+            Some(pool) => pool.current_thread_index().is_some(),
+            None => rayon::current_thread_index().is_some(),
+        };
+        let lost = || io::Error::other("BGZF inflate worker terminated unexpectedly");
+        if !on_worker {
+            return rx.recv().map_err(|_| lost());
+        }
+        let mut idle_spins = 0u32;
+        loop {
+            match rx.try_recv() {
+                Ok(done) => return Ok(done),
+                Err(mpsc::TryRecvError::Disconnected) => return Err(lost()),
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+            if matches!(rayon::yield_now(), Some(rayon::Yield::Executed)) {
+                idle_spins = 0;
+            } else {
+                idle_spins = idle_spins.saturating_add(1);
+                if idle_spins < 64 {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(Duration::from_micros(20));
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn has_record(&self) -> bool {
+        self.stitch_ready || self.record_cursor < self.record_ranges.len()
+    }
+
+    fn fail<T>(&mut self, e: io::Error) -> io::Result<T> {
+        self.finished = true;
+        self.inflight.clear();
+        self.stitch_ready = false;
         self.record_ranges.clear();
         self.record_cursor = 0;
+        Err(e)
+    }
 
+    /// Ensures at least one record is available. Returns `Ok(false)` at end of stream or on
+    /// cancellation.
+    fn advance(&mut self) -> io::Result<bool> {
+        loop {
+            if self.has_record() {
+                return Ok(true);
+            }
+            if self.finished || self.is_cancelled() {
+                return Ok(false);
+            }
+
+            // Return the exhausted batch's buffers to the free list.
+            if self.cur.raw.capacity() != 0 || self.cur.out.capacity() != 0 {
+                self.free.push(std::mem::take(&mut self.cur));
+            }
+            self.record_ranges.clear();
+            self.record_cursor = 0;
+
+            if let Some(tail) = self.head_tail.take() {
+                let total = tail.len();
+                let bufs = Bufs {
+                    out: tail,
+                    ..Bufs::default()
+                };
+                if let Err(e) = self.ingest(bufs, total, (0, 0, 0)) {
+                    return self.fail(e);
+                }
+                continue;
+            }
+
+            if self.inflight.is_empty() {
+                self.fill_inflight();
+            }
+            let Some(inf) = self.inflight.pop_front() else {
+                if !self.read_done {
+                    // Nothing could be submitted: cancellation arrived while refilling.
+                    return Ok(false);
+                }
+                if let Some(e) = self.pending_err.take() {
+                    return self.fail(e);
+                }
+                if !self.partial.is_empty() {
+                    return self.fail(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated BAM record at end of stream",
+                    ));
+                }
+                self.finished = true;
+                return Ok(false);
+            };
+            // Refill before blocking so reading, inflating and consuming overlap.
+            self.fill_inflight();
+
+            let done = match self.wait_done(&inf.rx) {
+                Ok(d) => d,
+                Err(e) => return self.fail(e),
+            };
+            if let Err(e) = done.result {
+                return self.fail(e);
+            }
+            let total = inf.uncomp_bytes as usize;
+            if let Err(e) = self.ingest(
+                done.bufs,
+                total,
+                (inf.comp_bytes, inf.uncomp_bytes, inf.n_frames),
+            ) {
+                return self.fail(e);
+            }
+        }
+    }
+
+    /// Takes ownership of an inflated batch (`bufs.out[..total]`), completes any record carried
+    /// over from earlier batches, and scans the remaining records in place.
+    fn ingest(&mut self, bufs: Bufs, total: usize, meta: (u64, u64, u64)) -> io::Result<()> {
+        self.cur = bufs;
+        let buf = &self.cur.out[..total];
         let filter = self.filter;
-        let check_filter = !filter.is_noop();
-        let total_len = self.batch_buf.len();
         let mut off = 0usize;
         let mut passed = 0u64;
         let mut filtered = 0u64;
 
-        while total_len - off >= 4 {
-            let bs = u32::from_le_bytes([
-                self.batch_buf[off],
-                self.batch_buf[off + 1],
-                self.batch_buf[off + 2],
-                self.batch_buf[off + 3],
-            ]) as usize;
-            if !(MIN_BAM_RECORD_SIZE..=MAX_SANE_BAM_RECORD_SIZE).contains(&bs) {
-                if bs < MIN_BAM_RECORD_SIZE && off + 4 + bs <= total_len {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("BAM record length {bs} smaller than 32-byte header"),
-                    ));
-                }
-                if bs > MAX_SANE_BAM_RECORD_SIZE {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("invalid BAM record block_size {bs}"),
-                    ));
-                }
+        if !self.partial.is_empty() {
+            if !complete_partial(&mut self.partial, buf, &mut off)? {
+                // The record is larger than everything seen so far; more batches are needed.
+                self.add_progress(meta, 0, 0);
+                return Ok(());
             }
-            let rec_start = off + 4;
-            let Some(rec_end) = rec_start.checked_add(bs) else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "BAM record size overflow",
-                ));
-            };
-            if rec_end > total_len {
-                break;
-            }
-            let rec_slice = &self.batch_buf[rec_start..rec_end];
-            if rec_slice.len() < MIN_BAM_RECORD_SIZE {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "BAM record length {} smaller than 32-byte header",
-                        rec_slice.len()
-                    ),
-                ));
-            }
-            if check_filter && !filter.matches_raw_head_unchecked_len(rec_slice) {
+            let rec = &self.partial[4..];
+            if !filter.is_noop() && !filter.matches_raw_head_unchecked_len(rec) {
                 filtered += 1;
+                self.partial.clear();
             } else {
-                validate_bam_record_bounds_ge32(rec_slice)?;
+                validate_bam_record_bounds_ge32(rec)?;
                 passed += 1;
-                self.record_ranges.push((rec_start, rec_end));
+                std::mem::swap(&mut self.partial, &mut self.stitch);
+                self.partial.clear();
+                self.stitch_ready = true;
             }
-            off = rec_end;
         }
 
-        if self.eof_reached && off < total_len {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "truncated BAM record at end of stream",
-            ));
+        let (stop, p, f) = scan_records(buf, off, filter, &mut self.record_ranges)?;
+        passed += p;
+        filtered += f;
+        if stop < total {
+            self.partial.extend_from_slice(&buf[stop..]);
         }
-
-        self.tail_buf.clear();
-        if off < total_len {
-            self.tail_buf.extend_from_slice(&self.batch_buf[off..]);
-        }
-
-        Ok((passed, filtered))
+        self.add_progress(meta, passed, filtered);
+        Ok(())
     }
 
-    fn fill_next_batch(&mut self) -> io::Result<bool> {
-        while self.record_cursor >= self.record_ranges.len() {
-            if self.eof_reached || self.is_cancelled() {
-                return Ok(false);
-            }
-
-            let mut n_frames = 0usize;
-            let mut batch_comp_bytes = 0u64;
-            while n_frames < self.batch_blocks {
-                let off = self.stream_coffset;
-                if !read_bgzf_frame(&mut self.inner, &mut self.raw_frames[n_frames], off)? {
-                    self.eof_reached = true;
-                    break;
-                }
-                let flen = self.raw_frames[n_frames].len() as u64;
-                self.frame_offsets[n_frames] = off;
-                self.stream_coffset = self.stream_coffset.saturating_add(flen);
-                batch_comp_bytes = batch_comp_bytes.saturating_add(flen);
-                n_frames += 1;
-            }
-
-            if n_frames == 0 {
-                if self.tail_buf.is_empty() {
-                    return Ok(false);
-                }
-                self.batch_buf.clear();
-                self.batch_buf.append(&mut self.tail_buf);
-                let (passed, filtered) = self.scan_batch_buf()?;
-                if let Some(p) = &self.progress
-                    && (passed | filtered) != 0
-                {
-                    p.add_batch(0, 0, 0, 0, passed, filtered);
-                }
-                return Ok(self.record_cursor < self.record_ranges.len());
-            }
-
-            let verify_crc = self.verify_crc;
-            let raw_frames = &self.raw_frames[..n_frames];
-            let offsets = &self.frame_offsets[..n_frames];
-            let inflated = &mut self.inflated_blocks[..n_frames];
-            let lens = &mut self.inflated_lens[..n_frames];
-            let mut work = || {
-                raw_frames
-                    .par_iter()
-                    .zip(offsets.par_iter())
-                    .zip(inflated.par_iter_mut())
-                    .zip(lens.par_iter_mut())
-                    .try_for_each_init(
-                        Decompressor::new,
-                        |decomp, (((frame, &coffset), dst), out_len)| -> io::Result<()> {
-                            let (_bt, isize) =
-                                inflate_bgzf_slice(frame, coffset, decomp, dst, verify_crc)?;
-                            *out_len = isize;
-                            Ok(())
-                        },
-                    )
-            };
-            match self.pool.as_deref() {
-                Some(pool) => pool.install(work)?,
-                None => work()?,
-            }
-
-            let mut batch_uncomp_bytes = 0u64;
-            for &l in &self.inflated_lens[..n_frames] {
-                batch_uncomp_bytes = batch_uncomp_bytes.saturating_add(l as u64);
-            }
-
-            self.batch_buf.clear();
-            self.batch_buf
-                .reserve(self.tail_buf.len() + batch_uncomp_bytes as usize);
-            self.batch_buf.extend_from_slice(&self.tail_buf);
-            self.tail_buf.clear();
-            for i in 0..n_frames {
-                let len = self.inflated_lens[i];
-                if len > 0 {
-                    self.batch_buf
-                        .extend_from_slice(&self.inflated_blocks[i][..len]);
-                }
-            }
-
-            let (passed, filtered) = self.scan_batch_buf()?;
-            if let Some(p) = &self.progress {
-                p.add_batch(
-                    batch_comp_bytes,
-                    batch_uncomp_bytes,
-                    n_frames as u64,
-                    0,
-                    passed,
-                    filtered,
-                );
-            }
+    #[inline]
+    fn add_progress(&self, (comp, uncomp, blocks): (u64, u64, u64), passed: u64, filtered: u64) {
+        if let Some(p) = &self.progress
+            && (comp | uncomp | blocks | passed | filtered) != 0
+        {
+            p.add_batch(comp, uncomp, blocks, 0, passed, filtered);
         }
-        Ok(true)
     }
 
     /// Streams every matching record in strict file order, passing both raw validated BAM bytes
@@ -578,22 +882,26 @@ impl<R: Read> StreamReader<R> {
         F: FnMut(&[u8], RecordRef<'_>) -> io::Result<()>,
     {
         loop {
+            if self.stitch_ready {
+                if self.is_cancelled() {
+                    return Ok(());
+                }
+                self.stitch_ready = false;
+                let raw = &self.stitch[4..];
+                let rec = RecordRef::new(raw).ok_or_else(short_record_err)?;
+                f(raw, rec)?;
+            }
             while self.record_cursor < self.record_ranges.len() {
                 if self.is_cancelled() {
                     return Ok(());
                 }
                 let (s, e) = self.record_ranges[self.record_cursor];
                 self.record_cursor += 1;
-                let raw = &self.batch_buf[s..e];
-                let rec = RecordRef::new(raw).ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "BAM record shorter than 32 bytes",
-                    )
-                })?;
+                let raw = &self.cur.out[s..e];
+                let rec = RecordRef::new(raw).ok_or_else(short_record_err)?;
                 f(raw, rec)?;
             }
-            if !self.fill_next_batch()? {
+            if !self.advance()? {
                 break;
             }
         }
@@ -610,15 +918,16 @@ impl<R: Read> StreamReader<R> {
 
     #[inline]
     fn next_validated_slice(&mut self) -> io::Result<Option<&[u8]>> {
-        if self.record_cursor >= self.record_ranges.len() && !self.fill_next_batch()? {
+        if self.is_cancelled() || (!self.has_record() && !self.advance()?) {
             return Ok(None);
         }
-        if self.is_cancelled() {
-            return Ok(None);
+        if self.stitch_ready {
+            self.stitch_ready = false;
+            return Ok(Some(&self.stitch[4..]));
         }
         let (s, e) = self.record_ranges[self.record_cursor];
         self.record_cursor += 1;
-        Ok(Some(&self.batch_buf[s..e]))
+        Ok(Some(&self.cur.out[s..e]))
     }
 
     /// Pulls the next matching validated BAM record into `dst` (reusing `dst`'s allocation).
@@ -685,4 +994,12 @@ impl<R: Read> Iterator for StreamBamRecords<'_, R> {
             Err(e) => Some(Err(e)),
         }
     }
+}
+
+#[cold]
+fn short_record_err() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "BAM record shorter than 32 bytes",
+    )
 }

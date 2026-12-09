@@ -8431,3 +8431,601 @@ fn test_read_at_stream_reader_ordered_regions_pipelines_and_pull_iters() -> io::
 
     Ok(())
 }
+
+// ---------------------------------------------------------------------------------------------
+// StreamReader read-ahead pipeline tests
+// ---------------------------------------------------------------------------------------------
+
+mod stream_pipeline {
+    use super::*;
+    use crate::{
+        RecordRefExt,
+        writer::{BGZF_EOF, compress_bgzf_block, parse_compression_level},
+    };
+    use std::{
+        io::Read,
+        process::{Command, Stdio},
+        time::Duration,
+    };
+
+    /// Fixture: uncompressed BAM bytes plus the byte offsets of each record.
+    struct Fixture {
+        uncompressed: Vec<u8>,
+        /// `(start, end)` of every record including its 4-byte `block_size`.
+        records: Vec<(usize, usize)>,
+    }
+
+    impl Fixture {
+        fn new() -> io::Result<Self> {
+            let header = make_coord_sorted_header();
+            let mut records = make_synthetic_records(true);
+            // Records larger than one 64 KiB BGZF block (huge aux payloads).
+            for (i, n) in [70_000usize, 200_000].into_iter().enumerate() {
+                let mut data = Data::default();
+                data.insert(Tag::from(*b"XL"), Value::from("Q".repeat(n)));
+                records.insert(
+                    300 + i * 400,
+                    RecordBuf::builder()
+                        .set_name(format!("big_aux_{i}"))
+                        .set_flags(Flags::default())
+                        .set_reference_sequence_id(0)
+                        .set_alignment_start(Position::try_from(10).unwrap())
+                        .set_mapping_quality(MappingQuality::try_from(60).unwrap())
+                        .set_cigar([Op::new(Kind::Match, 20)].into_iter().collect())
+                        .set_sequence(Sequence::from(vec![b'A'; 20]))
+                        .set_quality_scores(QualityScores::from(vec![30u8; 20]))
+                        .set_data(data)
+                        .build(),
+                );
+            }
+
+            let inflate = |bytes: Vec<u8>| -> io::Result<Vec<u8>> {
+                let mut out = Vec::new();
+                bgzf::io::Reader::new(Cursor::new(bytes)).read_to_end(&mut out)?;
+                Ok(out)
+            };
+
+            let mut hw = Writer::new(Vec::new());
+            hw.write_header(&header)?;
+            let header_len = inflate(hw.into_inner().finish()?)?.len();
+
+            let mut w = Writer::new(Vec::new());
+            w.write_header(&header)?;
+            for rec in &records {
+                w.write_alignment_record(&header, rec)?;
+            }
+            let uncompressed = inflate(w.into_inner().finish()?)?;
+
+            let mut spans = Vec::new();
+            let mut off = header_len;
+            while off < uncompressed.len() {
+                let bs = u32::from_le_bytes(uncompressed[off..off + 4].try_into().unwrap());
+                let end = off + 4 + bs as usize;
+                spans.push((off, end));
+                off = end;
+            }
+            assert_eq!(off, uncompressed.len());
+            assert_eq!(spans.len(), records.len());
+            assert!(spans.iter().any(|&(s, e)| e - s > 65_536));
+            Ok(Self {
+                uncompressed,
+                records: spans,
+            })
+        }
+
+        fn raw(&self, i: usize) -> &[u8] {
+            let (s, e) = self.records[i];
+            &self.uncompressed[s + 4..e]
+        }
+
+        /// Expected raw records (without the size prefix) passing `filter`, in order.
+        fn expected(&self, filter: RecordFilter) -> Vec<Vec<u8>> {
+            (0..self.records.len())
+                .map(|i| self.raw(i))
+                .filter(|raw| {
+                    filter.is_noop()
+                        || noodles_bam::RecordRef::new(raw)
+                            .unwrap()
+                            .matches_filter(filter)
+                })
+                .map(<[u8]>::to_vec)
+                .collect()
+        }
+    }
+
+    /// Re-chunks `data` into BGZF blocks of at most `chunk` uncompressed bytes (plus an EOF block).
+    fn bgzf_from(data: &[u8], chunk: usize) -> Vec<u8> {
+        let mut comp = libdeflater::Compressor::new(parse_compression_level(3).unwrap());
+        let mut out = Vec::new();
+        let mut blk = Vec::new();
+        for c in data.chunks(chunk) {
+            compress_bgzf_block(&mut comp, c, &mut blk).unwrap();
+            out.extend_from_slice(&blk);
+        }
+        out.extend_from_slice(&BGZF_EOF);
+        out
+    }
+
+    /// `(start, end)` of every BGZF frame in `bytes`.
+    fn frame_spans(bytes: &[u8]) -> Vec<(usize, usize)> {
+        let mut v = Vec::new();
+        let mut off = 0;
+        while off < bytes.len() {
+            let bsize = u16::from_le_bytes([bytes[off + 16], bytes[off + 17]]) as usize + 1;
+            v.push((off, off + bsize));
+            off += bsize;
+        }
+        v
+    }
+
+    struct TinyReads<'a> {
+        slice: &'a [u8],
+        pos: usize,
+        step: usize,
+    }
+    impl io::Read for TinyReads<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.pos >= self.slice.len() || buf.is_empty() {
+                return Ok(0);
+            }
+            self.step = (self.step + 5) % 17 + 1; // 1..=17 byte short reads
+            let take = (self.slice.len() - self.pos).min(buf.len()).min(self.step);
+            buf[..take].copy_from_slice(&self.slice[self.pos..self.pos + take]);
+            self.pos += take;
+            Ok(take)
+        }
+    }
+
+    fn pool(n: usize) -> Arc<rayon::ThreadPool> {
+        Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(n)
+                .build()
+                .unwrap(),
+        )
+    }
+
+    fn collect_cb<R: io::Read>(sr: &mut StreamReader<R>) -> io::Result<Vec<Vec<u8>>> {
+        let mut v = Vec::new();
+        sr.for_each_raw_record(|raw, rec| {
+            assert_eq!(
+                rec.flags().bits(),
+                noodles_bam::RecordRef::new(raw).unwrap().flags().bits()
+            );
+            v.push(raw.to_vec());
+            Ok(())
+        })?;
+        Ok(v)
+    }
+
+    /// Collects records until the first error; returns the records and the error if any.
+    fn collect_until_err<R: io::Read>(
+        sr: &mut StreamReader<R>,
+    ) -> (Vec<Vec<u8>>, Option<io::Error>) {
+        let mut v = Vec::new();
+        for r in sr.raw_records() {
+            match r {
+                Ok(r) => v.push(r.as_bytes().to_vec()),
+                Err(e) => return (v, Some(e)),
+            }
+        }
+        (v, None)
+    }
+
+    fn filters() -> [RecordFilter; 2] {
+        [
+            RecordFilter::all(),
+            RecordFilter::mapped_primary().min_mapq(10),
+        ]
+    }
+
+    #[test]
+    fn test_stream_reader_parity_vs_stock_batch_and_read_ahead_matrix() -> io::Result<()> {
+        let fx = Fixture::new()?;
+        let p = pool(3);
+        // Stock noodles reader as the ground truth for the unfiltered/filtered sequences.
+        let stock_bytes = bgzf_from(&fx.uncompressed, 65_280);
+        let header = make_coord_sorted_header();
+        let mut stock = noodles_bam::io::Reader::new(Cursor::new(&stock_bytes));
+        let _ = stock.read_header()?;
+        let mut rec = Record::default();
+        let mut stock_all = Vec::new();
+        let mut stock_filtered = Vec::new();
+        while stock.read_record(&mut rec)? != 0 {
+            let raw = RawRecord::from_alignment_record(&header, &rec)?.into_vec();
+            if rec.matches_filter(filters()[1]) {
+                stock_filtered.push(raw.clone());
+            }
+            stock_all.push(raw);
+        }
+        assert_eq!(stock_all, fx.expected(RecordFilter::all()));
+        assert_eq!(stock_filtered, fx.expected(filters()[1]));
+
+        for chunk in [65_280usize, 4_000] {
+            let bytes = bgzf_from(&fx.uncompressed, chunk);
+            let n_blocks = frame_spans(&bytes).len() as u64;
+            for batch_blocks in [1usize, 2, 7] {
+                for read_ahead in [1usize, 4] {
+                    for (fi, filter) in filters().into_iter().enumerate() {
+                        let expected = if fi == 0 { &stock_all } else { &stock_filtered };
+                        let progress = Progress::new();
+                        let mk = || {
+                            StreamReader::builder()
+                                .thread_pool(Arc::clone(&p))
+                                .batch_blocks(batch_blocks)
+                                .read_ahead_batches(read_ahead)
+                                .filter(filter)
+                                .progress(Arc::clone(&progress))
+                                .build(Cursor::new(&bytes))
+                        };
+                        let got = collect_cb(&mut mk()?)?;
+                        let ctx = format!("chunk={chunk} bb={batch_blocks} ra={read_ahead} f={fi}");
+                        assert_eq!(got.len(), expected.len(), "{ctx}");
+                        assert!(got == *expected, "{ctx}");
+
+                        // Progress totals are independent of batching.
+                        let snap = progress.snapshot();
+                        assert_eq!(snap.comp_bytes_done, bytes.len() as u64, "{ctx}");
+                        assert_eq!(
+                            snap.uncomp_bytes_inflated,
+                            fx.uncompressed.len() as u64,
+                            "{ctx}"
+                        );
+                        assert_eq!(snap.blocks_inflated, n_blocks, "{ctx}");
+                        assert_eq!(snap.records_passed, expected.len() as u64, "{ctx}");
+                        assert_eq!(
+                            snap.records_filtered,
+                            (stock_all.len() - expected.len()) as u64,
+                            "{ctx}"
+                        );
+
+                        // Pull APIs return identical records.
+                        let mut sr = mk()?;
+                        let pulled: Vec<Vec<u8>> = sr
+                            .raw_records()
+                            .map(|r| r.map(RawRecord::into_vec))
+                            .collect::<io::Result<_>>()?;
+                        assert!(pulled == *expected, "{ctx}");
+                        let mut sr = mk()?;
+                        let mut raw = RawRecord::default();
+                        let mut n = 0;
+                        while sr.next_raw_record_into(&mut raw)? {
+                            assert_eq!(raw.as_bytes(), expected[n].as_slice(), "{ctx}");
+                            n += 1;
+                        }
+                        assert_eq!(n, expected.len(), "{ctx}");
+                        assert_eq!(mk()?.records().count(), expected.len(), "{ctx}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_stream_reader_records_spanning_batches_and_larger_than_batch() -> io::Result<()> {
+        let fx = Fixture::new()?;
+        let expected = fx.expected(RecordFilter::all());
+        // 97-byte blocks: nearly every record (and the >64 KiB ones in thousands of blocks) spans
+        // many block and batch boundaries. 65,280-byte blocks with batch_blocks = 1 make a single
+        // record (> 64 KiB) larger than a whole batch.
+        for (chunk, batch_blocks, read_ahead) in [
+            (97usize, 1usize, 3usize),
+            (97, 5, 2),
+            (65_280, 1, 4),
+            (1_001, 2, 1),
+        ] {
+            let bytes = bgzf_from(&fx.uncompressed, chunk);
+            let mut sr = StreamReader::builder()
+                .threads(2)
+                .batch_blocks(batch_blocks)
+                .read_ahead_batches(read_ahead)
+                .build(Cursor::new(&bytes))?;
+            let got = collect_cb(&mut sr)?;
+            assert!(
+                got == expected,
+                "chunk={chunk} bb={batch_blocks} ra={read_ahead}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_stream_reader_one_to_seventeen_byte_reads() -> io::Result<()> {
+        let fx = Fixture::new()?;
+        let bytes = bgzf_from(&fx.uncompressed, 30_000);
+        for filter in filters() {
+            let mut sr = StreamReader::builder()
+                .threads(2)
+                .batch_blocks(3)
+                .read_ahead_batches(3)
+                .filter(filter)
+                .build(TinyReads {
+                    slice: &bytes,
+                    pos: 0,
+                    step: 0,
+                })?;
+            assert!(collect_cb(&mut sr)? == fx.expected(filter));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_stream_reader_late_errors_arrive_in_stream_order() -> io::Result<()> {
+        let fx = Fixture::new()?;
+        let expected = fx.expected(RecordFilter::all());
+        let bytes = bgzf_from(&fx.uncompressed, 8_000);
+        let frames = frame_spans(&bytes);
+        let late = frames.len() - 6;
+        assert!(late > 20);
+
+        let mut corrupt_crc = bytes.clone();
+        corrupt_crc[frames[late].1 - 8] ^= 0xFF;
+        let mut corrupt_magic = bytes.clone();
+        corrupt_magic[frames[late].0] ^= 0xFF;
+        let mut oversize_isize = bytes.clone();
+        oversize_isize[frames[late].1 - 4..frames[late].1]
+            .copy_from_slice(&70_000u32.to_le_bytes());
+        let mut wrong_isize = bytes.clone();
+        wrong_isize[frames[late].1 - 4..frames[late].1].copy_from_slice(&7_999u32.to_le_bytes());
+
+        for (name, bad) in [
+            ("crc", corrupt_crc),
+            ("magic", corrupt_magic),
+            ("isize>64k", oversize_isize),
+            ("isize mismatch", wrong_isize),
+        ] {
+            for (batch_blocks, read_ahead) in [(1usize, 1usize), (2, 4), (7, 3)] {
+                let mut sr = StreamReader::builder()
+                    .threads(3)
+                    .batch_blocks(batch_blocks)
+                    .read_ahead_batches(read_ahead)
+                    .build(Cursor::new(&bad))?;
+                let (got, err) = collect_until_err(&mut sr);
+                let ctx = format!("{name} bb={batch_blocks} ra={read_ahead}");
+                let err = err.unwrap_or_else(|| panic!("{ctx}: expected an error"));
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{ctx}: {err}");
+                // Everything delivered is a strict prefix of the true stream, and every record
+                // that lies entirely before the failing batch was delivered before the error.
+                assert!(got.len() < expected.len(), "{ctx}");
+                assert!(got[..] == expected[..got.len()], "{ctx}");
+                // The (tiny) BAM header consumes block 0; batches then start at block 1.
+                let bad_batch_start = (1 + (late - 1) / batch_blocks * batch_blocks) * 8_000;
+                let guaranteed = fx
+                    .records
+                    .iter()
+                    .take_while(|&&(_, e)| e + 4 <= bad_batch_start)
+                    .count();
+                assert!(
+                    got.len() + 1 >= guaranteed,
+                    "{ctx}: {} < {guaranteed}",
+                    got.len()
+                );
+                assert!(!got.is_empty(), "{ctx}");
+                // After an error the reader stops cleanly (no panic, no further records).
+                assert!(sr.raw_records().next().is_none(), "{ctx}");
+                assert!(sr.for_each_record(|_| Ok(())).is_ok(), "{ctx}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_stream_reader_truncated_final_record_is_unexpected_eof() -> io::Result<()> {
+        let fx = Fixture::new()?;
+        let n = fx.records.len();
+        let last_len = fx.records[n - 1].1 - fx.records[n - 1].0;
+        // Cut 1 byte, 10 bytes, down to 2 leftover size-prefix bytes, and down to the bare prefix.
+        for cut in [1usize, 10, last_len - 2, last_len - 4] {
+            for (batch_blocks, read_ahead, chunk) in [(1usize, 2usize, 65_280usize), (3, 4, 5_000)]
+            {
+                let data = &fx.uncompressed[..fx.uncompressed.len() - cut];
+                let bytes = bgzf_from(data, chunk);
+                let mut sr = StreamReader::builder()
+                    .threads(2)
+                    .batch_blocks(batch_blocks)
+                    .read_ahead_batches(read_ahead)
+                    .build(Cursor::new(&bytes))?;
+                let (got, err) = collect_until_err(&mut sr);
+                let err = err.expect("truncated record must error");
+                assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof, "cut={cut}");
+                assert!(err.to_string().contains("truncated BAM record"), "{err}");
+                assert_eq!(got.len(), n - 1, "cut={cut}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_stream_reader_concatenated_and_mid_stream_eof_blocks() -> io::Result<()> {
+        let fx = Fixture::new()?;
+        let expected = fx.expected(RecordFilter::all());
+        let split = fx.uncompressed.len() / 2;
+        let mut bytes = Vec::new();
+        // Empty blocks before, between and after data, plus a stream concatenated mid-record.
+        for part in [&fx.uncompressed[..split], &fx.uncompressed[split..]] {
+            let mut comp = libdeflater::Compressor::new(parse_compression_level(3).unwrap());
+            let mut blk = Vec::new();
+            for (i, c) in part.chunks(6_000).enumerate() {
+                if i % 4 == 0 {
+                    bytes.extend_from_slice(&BGZF_EOF);
+                }
+                compress_bgzf_block(&mut comp, c, &mut blk).unwrap();
+                bytes.extend_from_slice(&blk);
+            }
+            bytes.extend_from_slice(&BGZF_EOF);
+            bytes.extend_from_slice(&BGZF_EOF);
+        }
+        bytes.extend_from_slice(&BGZF_EOF);
+        for (batch_blocks, read_ahead) in [(1usize, 1usize), (2, 4), (7, 2), (64, 3)] {
+            let mut sr = StreamReader::builder()
+                .threads(2)
+                .batch_blocks(batch_blocks)
+                .read_ahead_batches(read_ahead)
+                .build(Cursor::new(&bytes))?;
+            assert!(
+                collect_cb(&mut sr)? == expected,
+                "bb={batch_blocks} ra={read_ahead}"
+            );
+        }
+        // Header-only stream with nothing but EOF blocks afterwards yields no records.
+        let hdr_only = bgzf_from(&fx.uncompressed[..fx.records[0].0], 65_280);
+        let mut sr = StreamReader::new(Cursor::new(&hdr_only))?;
+        assert_eq!(sr.records().count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_stream_reader_cancellation_mid_stream() -> io::Result<()> {
+        let fx = Fixture::new()?;
+        let bytes = bgzf_from(&fx.uncompressed, 8_000);
+        for (batch_blocks, read_ahead) in [(1usize, 4usize), (3, 2)] {
+            let tok = CancelToken::new();
+            let mut sr = StreamReader::builder()
+                .threads(2)
+                .cancel_token(tok.clone())
+                .batch_blocks(batch_blocks)
+                .read_ahead_batches(read_ahead)
+                .build(Cursor::new(&bytes))?;
+            let mut seen = 0usize;
+            sr.for_each_record(|_| {
+                seen += 1;
+                if seen == 5 {
+                    tok.cancel();
+                }
+                Ok(())
+            })?;
+            assert_eq!(seen, 5);
+            // Stays cancelled for the pull API; resetting the token resumes in order.
+            assert!(sr.raw_records().next().is_none());
+            tok.reset();
+            let rest = collect_cb(&mut sr)?;
+            assert_eq!(rest.len(), fx.records.len() - 5);
+            assert!(rest[..] == fx.expected(RecordFilter::all())[5..]);
+        }
+
+        // Cancelled before the first pull: nothing is delivered and nothing panics.
+        let tok = CancelToken::new();
+        let mut sr = StreamReader::builder()
+            .cancel_token(tok.clone())
+            .build(Cursor::new(&bytes))?;
+        tok.cancel();
+        assert_eq!(sr.records().count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_stream_reader_drop_mid_stream_with_jobs_in_flight() -> io::Result<()> {
+        let fx = Fixture::new()?;
+        let bytes = bgzf_from(&fx.uncompressed, 4_000);
+        let p = pool(2);
+        for _ in 0..20 {
+            let mut sr = StreamReader::builder()
+                .thread_pool(Arc::clone(&p))
+                .batch_blocks(2)
+                .read_ahead_batches(8)
+                .build(Cursor::new(bytes.clone()))?;
+            let mut rec = Record::default();
+            for _ in 0..3 {
+                assert!(sr.next_bam_record(&mut rec)?);
+            }
+            drop(sr); // 8 batches are in flight; must neither block nor panic.
+        }
+        // Dropped before the first pull, and into_inner with jobs in flight.
+        let sr = StreamReader::builder()
+            .thread_pool(Arc::clone(&p))
+            .build(Cursor::new(bytes.clone()))?;
+        drop(sr);
+        let mut sr = StreamReader::builder()
+            .thread_pool(Arc::clone(&p))
+            .batch_blocks(1)
+            .build(Cursor::new(bytes))?;
+        assert!(sr.records().next().is_some());
+        let _inner: Cursor<Vec<u8>> = sr.into_inner();
+        // The pool is still healthy afterwards.
+        assert_eq!(p.install(|| 21 * 2), 42);
+        // A private pool dropped together with the reader while jobs are queued.
+        let sr = StreamReader::builder()
+            .threads(1)
+            .batch_blocks(1)
+            .read_ahead_batches(8)
+            .build(Cursor::new(bgzf_from(&fx.uncompressed, 4_000)))?;
+        drop(sr);
+        Ok(())
+    }
+
+    #[test]
+    fn test_stream_reader_real_pipe_source() -> io::Result<()> {
+        let fx = Fixture::new()?;
+        let bytes = bgzf_from(&fx.uncompressed, 20_000);
+        let dir = std::env::temp_dir().join(format!(
+            "noodles_bam_par_pipe_{}_{}",
+            std::process::id(),
+            TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir)?;
+        let path = dir.join("pipe.bam");
+        fs::write(&path, &bytes)?;
+
+        let filter = RecordFilter::mapped_primary().min_mapq(10);
+        for (batch_blocks, read_ahead) in [(1usize, 1usize), (4, 3)] {
+            let mut child = Command::new("cat")
+                .arg(&path)
+                .stdout(Stdio::piped())
+                .spawn()?;
+            let stdout = child.stdout.take().expect("piped stdout");
+            let mut sr = StreamReader::builder()
+                .threads(2)
+                .batch_blocks(batch_blocks)
+                .read_ahead_batches(read_ahead)
+                .filter(filter)
+                .build(stdout)?;
+            let got = collect_cb(&mut sr)?;
+            assert!(got == fx.expected(filter));
+            assert!(child.wait()?.success());
+        }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_stream_reader_inside_pool_install_on_single_thread_pool() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let res = (|| -> io::Result<()> {
+                let fx = Fixture::new()?;
+                let expected = fx.expected(RecordFilter::all());
+                let bytes = bgzf_from(&fx.uncompressed, 6_000);
+                let p = pool(1);
+                // Consumer running on the only worker of the pool that inflates its batches.
+                let got = p.install(|| -> io::Result<Vec<Vec<u8>>> {
+                    let mut sr = StreamReader::builder()
+                        .thread_pool(Arc::clone(&p))
+                        .batch_blocks(2)
+                        .read_ahead_batches(3)
+                        .build(Cursor::new(&bytes))?;
+                    collect_cb(&mut sr)
+                })?;
+                assert!(got == expected);
+                // Pull API and a late CRC error inside install as well.
+                let (n, err) = p.install(|| {
+                    let mut bad = bytes.clone();
+                    let frames = frame_spans(&bad);
+                    bad[frames[frames.len() - 5].1 - 8] ^= 0xFF;
+                    let mut sr = StreamReader::builder()
+                        .thread_pool(Arc::clone(&p))
+                        .batch_blocks(1)
+                        .build(Cursor::new(&bad))?;
+                    let (got, err) = collect_until_err(&mut sr);
+                    Ok::<_, io::Error>((got.len(), err))
+                })?;
+                assert!(n > 0 && err.is_some());
+                Ok(())
+            })();
+            let _ = tx.send(res);
+        });
+        rx.recv_timeout(Duration::from_secs(120))
+            .expect("deadlock: StreamReader inside pool.install did not finish")
+            .unwrap();
+    }
+}
