@@ -43,8 +43,8 @@ use noodles_sam::{
 
 use crate::{
     AuxValueRef, BlockStream, CancelToken, Indel, IoMode, MultiBamReader, ParallelReader,
-    PileupConfig, PlanConfig, PlanStats, Progress, RawRecord, RecordFilter, RecordRefExt,
-    plan_regions_for_sites,
+    ParallelWriter, PileupConfig, PlanConfig, PlanStats, Progress, RawRecord, ReadAt, RecordFilter,
+    RecordRefExt, StreamReader, plan_regions_for_sites,
 };
 
 static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -7860,6 +7860,574 @@ fn test_fold_apis_and_multi_site_single_contig_planner_parity() -> io::Result<()
     }
     got_site_fold.sort_unstable();
     assert_eq!(got_site_fold, exp_site_cols);
+
+    Ok(())
+}
+
+// ---------- Cycle 5: Core BAM I/O tests ----------
+
+#[test]
+fn test_decode_quality_ascii_avx2_vs_scalar_and_record_ext() -> io::Result<()> {
+    use crate::ext::{decode_bam_quality_ascii_into, decode_bam_quality_ascii_scalar};
+
+    let mut avx = Vec::new();
+    let mut scalar = Vec::new();
+    for len in [0usize, 1, 7, 15, 16, 31, 32, 33, 63, 64, 97, 151, 260] {
+        let mut raw_qual = Vec::with_capacity(len);
+        for i in 0..len {
+            let val = match i % 5 {
+                0 => 0u8,
+                1 => (i % 42) as u8,
+                2 => 93,
+                3 => 120,
+                _ => 255,
+            };
+            raw_qual.push(val);
+        }
+
+        decode_bam_quality_ascii_into(&raw_qual, &mut avx);
+        decode_bam_quality_ascii_scalar(&raw_qual, &mut scalar);
+        assert_eq!(avx, scalar, "mismatch at len={len}");
+        assert!(avx.iter().all(|&b| (33..=126).contains(&b)));
+    }
+
+    // Build a full record with CIGAR + sequence + missing/present quality scores and verify
+    // RecordRefExt on noodles_bam::Record, RecordRef, and RawRecord.
+    let header = make_coord_sorted_header();
+    let rec_buf = RecordBuf::builder()
+        .set_reference_sequence_id(0)
+        .set_alignment_start(Position::try_from(1200).unwrap())
+        .set_flags(Flags::SEGMENTED | Flags::PROPERLY_SEGMENTED)
+        .set_mapping_quality(MappingQuality::try_from(42).unwrap())
+        .set_cigar(
+            [
+                Op::new(Kind::SoftClip, 4),
+                Op::new(Kind::Match, 50),
+                Op::new(Kind::Insertion, 3),
+                Op::new(Kind::Deletion, 7),
+                Op::new(Kind::Match, 10),
+            ]
+            .into_iter()
+            .collect(),
+        )
+        .set_sequence(Sequence::from(vec![b'A'; 67]))
+        .set_quality_scores((0u8..67u8).map(|q| q.min(60)).collect())
+        .set_data(
+            [(Tag::EDIT_DISTANCE, Value::UInt8(2))]
+                .into_iter()
+                .collect(),
+        )
+        .build();
+
+    let raw_rec = RawRecord::from_alignment_record(&header, &rec_buf)?;
+    let mut bam_rec = Record::default();
+    raw_rec.read_into_bam_record(&mut bam_rec)?;
+    // Reuse buffer a second time on a different record.
+    let rec_buf2 = RecordBuf::default();
+    let raw_rec2 = RawRecord::from_alignment_record(&header, &rec_buf2)?;
+    raw_rec2.read_into_bam_record(&mut bam_rec)?;
+    assert!(bam_rec.flags().is_unmapped());
+    raw_rec.read_into_bam_record(&mut bam_rec)?;
+
+    let rref = raw_rec.as_record_ref();
+    assert_eq!(bam_rec.alignment_span_fast()?, Some(67));
+    assert_eq!(rref.alignment_span_fast()?, Some(67));
+    assert_eq!(raw_rec.alignment_span_fast()?, Some(67));
+
+    // Query span = 4S + 50M + 3I + 10M = 67 (Deletion excluded)
+    assert_eq!(bam_rec.query_alignment_span_fast()?, Some(67));
+    assert_eq!(rref.query_alignment_span_fast()?, Some(67));
+    assert_eq!(raw_rec.query_alignment_span_fast()?, Some(67));
+
+    assert_eq!(
+        bam_rec.alignment_end_fast().transpose()?,
+        Some(Position::try_from(1266).unwrap())
+    );
+    assert_eq!(bam_rec.aux_int(*b"NM")?, raw_rec.aux_int(*b"NM")?);
+
+    let filter = RecordFilter::mapped_primary().min_mapq(30);
+    assert!(bam_rec.matches_filter(filter));
+    assert!(raw_rec.matches_filter(filter));
+    assert!(rref.matches_filter(filter));
+    assert!(!bam_rec.matches_filter(RecordFilter::mapped_primary().min_mapq(50)));
+
+    let (mut q_bam, mut q_raw, mut q_ref) = (Vec::new(), Vec::new(), Vec::new());
+    bam_rec.decode_quality_ascii_into(&mut q_bam);
+    raw_rec.decode_quality_ascii_into(&mut q_raw);
+    rref.decode_quality_ascii_into(&mut q_ref);
+    assert_eq!(q_bam, q_raw);
+    assert_eq!(q_bam, q_ref);
+
+    let (mut qs_bam, mut qs_raw) = (String::new(), String::new());
+    bam_rec.decode_quality_ascii_string_into(&mut qs_bam);
+    raw_rec.decode_quality_ascii_string_into(&mut qs_raw);
+    assert_eq!(qs_bam.as_bytes(), q_bam.as_slice());
+    assert_eq!(qs_raw.as_bytes(), q_raw.as_slice());
+
+    // Missing quality sentinel (empty Vec / all-0xFF raw).
+    let no_qual_buf = RecordBuf::builder()
+        .set_sequence(Sequence::from(b"ACGT".as_slice()))
+        .build();
+    let no_qual_raw = RawRecord::from_alignment_record(&header, &no_qual_buf)?;
+    let no_qual_bam = no_qual_raw.to_bam_record()?;
+    no_qual_raw.decode_quality_ascii_into(&mut q_raw);
+    no_qual_bam.decode_quality_ascii_into(&mut q_bam);
+    assert!(q_raw.is_empty());
+    assert!(q_bam.is_empty());
+
+    Ok(())
+}
+
+#[test]
+fn test_parallel_writer_roundtrip_edge_cases_and_compress_fallback() -> io::Result<()> {
+    use crate::writer::{MAX_BGZF_UNCOMPRESSED_SIZE, compress_bgzf_block, parse_compression_level};
+
+    // Invalid compression level rejected cleanly.
+    assert!(
+        ParallelWriter::builder()
+            .compression_level(13)
+            .build(Vec::new())
+            .is_err()
+    );
+
+    // 1. Empty BAM (header + 0 records) produces valid BGZF + 28-byte EOF marker.
+    let header = make_coord_sorted_header();
+    let mut pw_empty = ParallelWriter::new(Vec::new());
+    pw_empty.write_header(&header)?;
+    let empty_bytes = pw_empty.finish()?;
+    assert!(empty_bytes.ends_with(b"\x1b\x00\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00"));
+    let mut check_reader = noodles_bam::io::Reader::new(Cursor::new(&empty_bytes));
+    let _hdr = check_reader.read_header()?;
+    let mut dummy = Record::default();
+    assert_eq!(check_reader.read_record(&mut dummy)?, 0);
+
+    // 2. Round-trip across compression levels 0, 1, 6, 12 mixing write_record + write_raw_record + Drop.
+    let records = make_synthetic_records(true);
+    let mut raw_records = Vec::with_capacity(records.len());
+    for rec in &records {
+        raw_records.push(RawRecord::from_alignment_record(&header, rec)?);
+    }
+
+    for lvl in [0u32, 1, 6, 12] {
+        let mut pw = ParallelWriter::builder()
+            .compression_level(lvl)
+            .threads(2)
+            .batch_blocks(2)
+            .build(Vec::new())?;
+        pw.write_header(&header)?;
+        for (i, (rec_buf, raw)) in records.iter().zip(raw_records.iter()).enumerate() {
+            if i % 2 == 0 {
+                pw.write_raw_record(raw.as_bytes())?;
+            } else {
+                let bam_r = raw.to_bam_record()?;
+                if i % 4 == 1 {
+                    pw.write_record(&header, &bam_r)?;
+                } else {
+                    pw.write_alignment_record(&header, rec_buf)?;
+                }
+            }
+        }
+        let written_len = pw.bytes_written();
+        let bam_bytes = pw.finish()?;
+        assert!(written_len <= bam_bytes.len() as u64 && bam_bytes.len() > 28);
+
+        let mut stock = noodles_bam::io::Reader::new(Cursor::new(&bam_bytes));
+        let _ = stock.read_header()?;
+        let mut decoded = Vec::new();
+        let mut r = Record::default();
+        while stock.read_record(&mut r)? != 0 {
+            decoded.push(RawRecord::from_alignment_record(&header, &r)?.into_vec());
+        }
+        assert_eq!(decoded.len(), raw_records.len(), "level={lvl}");
+        for (got, exp) in decoded.iter().zip(raw_records.iter()) {
+            assert_eq!(got.as_slice(), exp.as_bytes());
+        }
+    }
+
+    // 3. Oversized single BAM record (> 65,280 bytes uncompressed, spanning >1 BGZF block).
+    let long_len = 72_000usize;
+    let big_rec = RecordBuf::builder()
+        .set_reference_sequence_id(0)
+        .set_alignment_start(Position::try_from(1000).unwrap())
+        .set_flags(Flags::empty())
+        .set_cigar([Op::new(Kind::Match, long_len)].into_iter().collect())
+        .set_sequence(Sequence::from(vec![b'G'; long_len]))
+        .set_quality_scores(vec![30u8; long_len].into())
+        .build();
+    let big_raw = RawRecord::from_alignment_record(&header, &big_rec)?;
+    assert!(big_raw.as_bytes().len() > MAX_BGZF_UNCOMPRESSED_SIZE);
+
+    let mut pw_big = ParallelWriter::new(Vec::new());
+    pw_big.write_header(&header)?;
+    pw_big.write_raw_record(big_raw.as_bytes())?;
+    let big_bytes = pw_big.finish()?;
+
+    let mut sr_big = StreamReader::new(Cursor::new(&big_bytes))?;
+    let pulled_big: Vec<RawRecord> = sr_big.raw_records().collect::<io::Result<Vec<_>>>()?;
+    assert_eq!(pulled_big.len(), 1);
+    assert_eq!(pulled_big[0].as_bytes(), big_raw.as_bytes());
+
+    // 4. Deterministic pseudo-random incompressible 65,280-byte payload forces level-0 stored fallback cleanly.
+    let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+    let mut incomp = vec![0u8; MAX_BGZF_UNCOMPRESSED_SIZE];
+    let (chunks8, _) = incomp.as_chunks_mut::<8>();
+    for chunk in chunks8 {
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        chunk.copy_from_slice(&rng.to_le_bytes());
+    }
+    let mut comp = libdeflater::Compressor::new(parse_compression_level(12)?);
+    let mut blk = Vec::new();
+    compress_bgzf_block(&mut comp, &incomp, &mut blk)?;
+    assert!(blk.len() <= crate::block_stream::MAX_BGZF_BLOCK_SIZE);
+
+    let mut out = vec![0u8; crate::block_stream::MAX_BGZF_BLOCK_SIZE];
+    let mut dec = libdeflater::Decompressor::new();
+    let (_bt, isize) = crate::block_stream::inflate_bgzf_slice(&blk, 0, &mut dec, &mut out, true)?;
+    assert_eq!(isize, incomp.len());
+    assert_eq!(&out[..isize], incomp.as_slice());
+
+    // 5. Drop finalizes buffered records cleanly.
+    let shared_sink = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    struct SharedVecWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl io::Write for SharedVecWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    {
+        let mut pw_drop = ParallelWriter::new(SharedVecWriter(Arc::clone(&shared_sink)));
+        pw_drop.write_header(&header)?;
+        pw_drop.write_raw_record(raw_records[0].as_bytes())?;
+    }
+    let dropped_bytes = shared_sink.lock().unwrap().clone();
+    let dropped_cnt = StreamReader::new(Cursor::new(dropped_bytes))?
+        .records()
+        .count();
+    assert_eq!(dropped_cnt, 1);
+
+    Ok(())
+}
+
+#[test]
+fn test_read_at_stream_reader_ordered_regions_pipelines_and_pull_iters() -> io::Result<()> {
+    struct FragmentedReadAt {
+        data: Arc<[u8]>,
+        max_read: usize,
+        calls: AtomicUsize,
+    }
+    impl ReadAt for FragmentedReadAt {
+        fn len(&self) -> u64 {
+            self.data.as_ref().len() as u64
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let data: &[u8] = &self.data;
+            let off = offset as usize;
+            if off >= data.len() || buf.is_empty() {
+                return Ok(0);
+            }
+            let take = (data.len() - off).min(buf.len()).min(self.max_read);
+            buf[..take].copy_from_slice(&data[off..off + take]);
+            Ok(take)
+        }
+    }
+
+    struct TinyChunkRead<'a> {
+        slice: &'a [u8],
+        pos: usize,
+        step: usize,
+    }
+    impl io::Read for TinyChunkRead<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.pos >= self.slice.len() || buf.is_empty() {
+                return Ok(0);
+            }
+            self.step = (self.step + 3) % 17 + 1; // 1..=17 byte short reads
+            let take = (self.slice.len() - self.pos).min(buf.len()).min(self.step);
+            buf[..take].copy_from_slice(&self.slice[self.pos..self.pos + take]);
+            self.pos += take;
+            Ok(take)
+        }
+    }
+
+    let header = make_coord_sorted_header();
+    let records = make_synthetic_records(true);
+    let fix = TempBamFixture::create(&header, &records, true)?;
+    let raw_bam: Arc<[u8]> = Arc::from(fs::read(&fix.bam_path)?);
+    let idx = Arc::new(noodles_bam::Index::Bai(noodles_bam::bai::fs::read(
+        &fix.bai_path,
+    )?));
+
+    // Sequential reference baseline using noodles-bam.
+    let mut seq_all = Vec::new();
+    let mut seq_filtered = Vec::new();
+    let filter = RecordFilter::mapped_primary().min_mapq(10);
+    {
+        let mut r = noodles_bam::io::Reader::new(Cursor::new(raw_bam.as_ref()));
+        let _ = r.read_header()?;
+        let mut rec = Record::default();
+        while r.read_record(&mut rec)? != 0 {
+            let key = (
+                rec.name().map(|n| n.to_vec()),
+                rec.flags(),
+                rec.alignment_start().transpose()?.map(|p| p.get()),
+                rec.reference_sequence_id().transpose()?,
+            );
+            seq_all.push(key.clone());
+            if rec.matches_filter(filter) {
+                seq_filtered.push(key);
+            }
+        }
+    }
+
+    // 1. ReadAt custom source (fragmented <= 137-byte reads) across unindexed, indexed, ordered, depth, and BlockStream::from_read_at.
+    let frag = Arc::new(FragmentedReadAt {
+        data: Arc::clone(&raw_bam),
+        max_read: 137,
+        calls: AtomicUsize::new(0),
+    });
+    let frag_dyn: Arc<dyn ReadAt> = Arc::clone(&frag) as Arc<dyn ReadAt>;
+    let reader_unidx = ParallelReader::from_source_unindexed(Arc::clone(&frag_dyn))?;
+    let mut direct_bs =
+        BlockStream::from_read_at(Arc::clone(&frag_dyn), true, RecordFilter::all())?;
+    let mut direct_bs_cnt = 0usize;
+    direct_bs.stream_range(
+        reader_unidx.header_end(),
+        noodles_bgzf::VirtualPosition::MAX,
+        |_| {
+            direct_bs_cnt += 1;
+            Ok(())
+        },
+    )?;
+    assert_eq!(direct_bs_cnt, seq_all.len());
+    assert!(frag.calls.load(Ordering::Relaxed) > 0);
+
+    let reader_src = crate::ParallelReaderBuilder::from_source(frag_dyn)
+        .index(Arc::clone(&idx))
+        .filter(filter)
+        .plan_config(PlanConfig::default().with_target_chunk_bytes(8 * 1024))
+        .build()?;
+    let reg: Region = "chr1:1-150000".parse().unwrap();
+    let file_reader = ParallelReader::builder(&fix.bam_path)
+        .filter(filter)
+        .plan_config(PlanConfig::default().with_target_chunk_bytes(8 * 1024))
+        .build()?;
+    assert_eq!(reader_src.par_depth(&reg)?, file_reader.par_depth(&reg)?);
+
+    // 2. par_filter_to_writer + par_query_to_writer parity (including overlapping regions deduplication).
+    let mut pw_filt = ParallelWriter::builder()
+        .compression_level(1)
+        .batch_blocks(2)
+        .build(Vec::new())?;
+    pw_filt.write_header(reader_src.header())?;
+    let kept_cnt = reader_src.par_filter_to_writer(&mut pw_filt, |_| Ok(true))?;
+    let filt_bytes = pw_filt.finish()?;
+    assert_eq!(kept_cnt as usize, seq_filtered.len());
+
+    // Verify exact order + record parity via Pull Iterator on filtered BAM.
+    let filt_unidx =
+        ParallelReader::from_source_unindexed(Arc::new(filt_bytes.clone()) as Arc<dyn ReadAt>)?;
+    let mut got_filtered = Vec::new();
+    for res in filt_unidx.bam_records()? {
+        let rec = res?;
+        got_filtered.push((
+            rec.name().map(|n| n.to_vec()),
+            rec.flags(),
+            rec.alignment_start().transpose()?.map(|p| p.get()),
+            rec.reference_sequence_id().transpose()?,
+        ));
+    }
+    assert_eq!(got_filtered, seq_filtered);
+
+    // Also test early drop of ParallelRawRecords and next_into reuse.
+    let mut raw_iter = filt_unidx.raw_records()?;
+    let mut reusable_raw = RawRecord::default();
+    assert!(raw_iter.next_into(&mut reusable_raw)?);
+    drop(raw_iter);
+
+    // Overlapping and multi-contig regions in par_query_to_writer must emit each overlapping record once in genomic order.
+    let overlap_regions: Vec<Region> = vec![
+        "chr1:5000-20000".parse().unwrap(),
+        "chr1:5050-20100".parse().unwrap(),
+        "chr1:12000-35000".parse().unwrap(),
+        "chr2:1-80000".parse().unwrap(),
+    ];
+    let mut expected_overlap = Vec::new();
+    {
+        let intervals: Vec<(usize, usize, usize)> = vec![(0, 5000, 35000), (1, 1, 80000)];
+        let mut r = noodles_bam::io::Reader::new(Cursor::new(raw_bam.as_ref()));
+        let _ = r.read_header()?;
+        let mut rec = Record::default();
+        while r.read_record(&mut rec)? != 0 {
+            if !rec.matches_filter(filter) {
+                continue;
+            }
+            let Some(Ok(tid)) = rec.reference_sequence_id() else {
+                continue;
+            };
+            let Some(Ok(start)) = rec.alignment_start() else {
+                continue;
+            };
+            let end = rec.alignment_end_fast().transpose()?.unwrap_or(start);
+            let s = start.get();
+            let e = end.get();
+            if intervals
+                .iter()
+                .any(|&(rtid, rs, re)| rtid == tid && e >= rs && s <= re)
+            {
+                expected_overlap.push((tid, s, rec.flags(), rec.name().map(|n| n.to_vec())));
+            }
+        }
+    }
+
+    let mut pw_sub = ParallelWriter::new(Vec::new());
+    pw_sub.write_header(file_reader.header())?;
+    let sub_written =
+        file_reader.par_query_to_writer(&overlap_regions, &mut pw_sub, |_| Ok(true))?;
+    let sub_bytes = pw_sub.finish()?;
+    assert_eq!(sub_written as usize, expected_overlap.len());
+
+    // Check StreamReader over TinyChunkRead (1..=17B short reads) and concatenated BGZF EOF streams.
+    {
+        let mut sr_sub = StreamReader::builder()
+            .batch_blocks(2)
+            .build(TinyChunkRead {
+                slice: &sub_bytes,
+                pos: 0,
+                step: 1,
+            })?;
+        let mut got_sub = Vec::new();
+        let mut rec = Record::default();
+        while sr_sub.next_bam_record(&mut rec)? {
+            let tid = rec.reference_sequence_id().transpose()?.unwrap();
+            let s = rec.alignment_start().transpose()?.unwrap().get();
+            got_sub.push((tid, s, rec.flags(), rec.name().map(|n| n.to_vec())));
+        }
+        assert_eq!(got_sub, expected_overlap);
+    }
+
+    // Concatenated BGZF EOF blocks inside StreamReader (append another BGZF payload stream after first EOF marker).
+    {
+        let mut concat_bytes = sub_bytes.clone();
+        let raw_extra = RawRecord::from_alignment_record(
+            &header,
+            &RecordBuf::builder()
+                .set_flags(Flags::UNMAPPED)
+                .set_name(b"concat_tail")
+                .build(),
+        )?;
+        let mut pw2 = ParallelWriter::new(Vec::new());
+        pw2.write_raw_record(raw_extra.as_bytes())?;
+        concat_bytes.extend_from_slice(&pw2.finish()?);
+
+        let mut sr_concat = StreamReader::builder()
+            .batch_blocks(2)
+            .build(TinyChunkRead {
+                slice: &concat_bytes,
+                pos: 0,
+                step: 2,
+            })?;
+        let all_concat: Vec<RawRecord> = sr_concat.raw_records().collect::<io::Result<Vec<_>>>()?;
+        assert_eq!(all_concat.len(), expected_overlap.len() + 1);
+        assert_eq!(
+            all_concat
+                .last()
+                .unwrap()
+                .as_record_ref()
+                .name()
+                .map(|n| n.as_ref()),
+            Some(b"concat_tail".as_slice())
+        );
+    }
+
+    // 3. Multi-block SAM header in StreamReader.
+    {
+        let mut big_hdr_builder = sam::Header::builder();
+        for c in 0..350usize {
+            big_hdr_builder = big_hdr_builder.add_comment(format!(
+                "multi_block_comment_line_{c:04}_padding_padding_padding"
+            ));
+        }
+        big_hdr_builder = big_hdr_builder.add_reference_sequence(
+            "chr1",
+            Map::<ReferenceSequence>::new(const { NonZero::new(200_000).unwrap() }),
+        );
+        let big_hdr = big_hdr_builder.build();
+        let mut pw_hdr = ParallelWriter::new(Vec::new());
+        pw_hdr.write_header(&big_hdr)?;
+        let r0 = RawRecord::from_alignment_record(&big_hdr, &RecordBuf::default())?;
+        pw_hdr.write_raw_record(r0.as_bytes())?;
+        let hdr_bam = pw_hdr.finish()?;
+        let mut sr_hdr = StreamReader::new(TinyChunkRead {
+            slice: &hdr_bam,
+            pos: 0,
+            step: 3,
+        })?;
+        assert_eq!(sr_hdr.header().comments().len(), 350);
+        assert_eq!(sr_hdr.records().count(), 1);
+    }
+
+    // 4. Corrupt CRC32 detection, truncated BGZF/record errors, and CancelToken in StreamReader.
+    {
+        let mut corrupt = filt_bytes.clone();
+        let crc_idx = corrupt.len() - 28 - 6;
+        corrupt[crc_idx] ^= 0xFF;
+        let mut sr_bad = StreamReader::builder()
+            .verify_crc(true)
+            .build(Cursor::new(&corrupt))?;
+        assert!(sr_bad.for_each_record(|_| Ok(())).is_err());
+
+        let trunc = &filt_bytes[..filt_bytes.len() - 33];
+        let mut sr_trunc = StreamReader::new(Cursor::new(trunc))?;
+        assert!(sr_trunc.for_each_record(|_| Ok(())).is_err());
+
+        let tok = CancelToken::new();
+        let mut sr_cancel = StreamReader::builder()
+            .cancel_token(tok.clone())
+            .batch_blocks(1)
+            .build(Cursor::new(&raw_bam))?;
+        let mut seen = 0usize;
+        sr_cancel.for_each_record(|_| {
+            seen += 1;
+            if seen == 5 {
+                tok.cancel();
+            }
+            Ok(())
+        })?;
+        assert!(seen < seq_all.len());
+    }
+
+    // 5. Ordered region streaming (max_in_flight = 1, 2, 16).
+    for max_in_flight in [1usize, 2, 16] {
+        let mut seen_order = Vec::new();
+        let mut count_ord = 0usize;
+        file_reader.par_fetch_regions_ordered(
+            &overlap_regions,
+            max_in_flight,
+            || (),
+            |_, _, rs| {
+                let mut n = 0usize;
+                rs.for_each_record(|_, _| {
+                    n += 1;
+                    Ok(())
+                })?;
+                Ok(n)
+            },
+            |task_idx, n| {
+                seen_order.push(task_idx);
+                count_ord += n;
+                Ok(())
+            },
+        )?;
+        assert!(seen_order.windows(2).all(|w| w[0] < w[1]));
+        assert!(count_ord >= expected_overlap.len());
+    }
 
     Ok(())
 }

@@ -197,7 +197,7 @@ pub(crate) fn find_next_bgzf_block(
                 .min(full.len());
             full.get(search_start as usize..end_idx).unwrap_or(&[])
         }
-        BlockSource::File { .. } => {
+        BlockSource::File { .. } | BlockSource::Custom { .. } => {
             if comp_scratch.len() < win_len {
                 comp_scratch.resize(win_len, 0);
             }
@@ -389,7 +389,7 @@ fn extend_sync_lookahead(
             let slice = mapped.as_slice().get(c as usize..).unwrap_or(&[]);
             inflate_bgzf_slice(slice, c, decomp, uncomp_scratch, verify_crc)
         }
-        BlockSource::File { .. } => {
+        BlockSource::File { .. } | BlockSource::Custom { .. } => {
             let win_end = comp_win_start.saturating_add(*comp_win_valid as u64);
             let need_reload = *comp_win_start == u64::MAX
                 || c < *comp_win_start

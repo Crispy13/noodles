@@ -342,4 +342,21 @@ impl RecordFilter {
             rec.template_length(),
         )
     }
+
+    /// Evaluates every predicate directly against an owned [`noodles_bam::Record`].
+    #[inline]
+    pub fn matches_record(self, rec: &noodles_bam::Record) -> bool {
+        let ref_id = match rec.reference_sequence_id() {
+            Some(Ok(id)) => Some(id),
+            Some(Err(_)) => return false,
+            None => None,
+        };
+        self.matches_decoded(
+            rec.flags(),
+            rec.mapping_quality(),
+            ref_id,
+            rec.sequence().len(),
+            rec.template_length(),
+        )
+    }
 }

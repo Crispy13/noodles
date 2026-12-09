@@ -11,9 +11,10 @@ use std::{
 };
 
 use noodles_bam_par::{
-    AuxValueRef, CancelToken, IoMode, MultiBamReader, ParallelReader, PileupConfig, PlanConfig,
-    PlanStats, Progress, RawRecord, RecordFilter, RecordRefExt, discover_associated_index,
-    merge_bgzf_chunks, plan_regions, plan_regions_for_sites, plan_whole_file, plan_windows,
+    AuxValueRef, CancelToken, IoMode, MultiBamReader, ParallelReader, ParallelWriter, PileupConfig,
+    PlanConfig, PlanStats, Progress, RawRecord, ReadAt, RecordFilter, RecordRefExt, StreamReader,
+    discover_associated_index, merge_bgzf_chunks, plan_regions, plan_regions_for_sites,
+    plan_whole_file, plan_windows,
 };
 use noodles_core::Region;
 
@@ -40,9 +41,9 @@ fn public_api_end_to_end_contract() -> io::Result<()> {
         filter
     );
 
-    let idx = discover_associated_index(&fix.bam_path)?.expect("associated .bai");
+    let idx = Arc::new(discover_associated_index(&fix.bam_path)?.expect("associated .bai"));
     let reader = ParallelReader::builder(&fix.bam_path)
-        .index(Arc::new(idx))
+        .index(Arc::clone(&idx))
         .thread_pool(Arc::clone(&pool))
         .io_mode(IoMode::Pread)
         .filter(filter)
@@ -407,6 +408,68 @@ fn public_api_end_to_end_contract() -> io::Result<()> {
     assert!(snap.blocks_inflated > 0);
     assert!(snap.records_passed > 0);
     assert!(snap.records_filtered > 0);
+
+    // Core BAM I/O additions: ParallelWriter, par_filter_to_writer, par_query_to_writer,
+    // ReadAt, StreamReader, ordered region streaming, pull iterators, and RecordRefExt on bam::Record.
+    let raw_bytes = Arc::new(std::fs::read(&fix.bam_path)?);
+    let src_reader = ParallelReader::from_source(Arc::clone(&raw_bytes) as Arc<dyn ReadAt>, idx)?;
+
+    let filtered_path = fix.dir.join("filtered_out.bam");
+    let mut pw = ParallelWriter::builder()
+        .compression_level(1)
+        .thread_pool(Arc::clone(&pool))
+        .build_from_path(&filtered_path)?;
+    pw.write_header(src_reader.header())?;
+    let written = src_reader.par_filter_to_writer(&mut pw, |rec| Ok(rec.matches_filter(filter)))?;
+    pw.finish()?;
+    assert_eq!(written, fold_sum as u64);
+
+    let streamed_count = StreamReader::builder()
+        .thread_pool(Arc::clone(&pool))
+        .filter(filter)
+        .build(std::fs::File::open(&filtered_path)?)?
+        .records()
+        .collect::<io::Result<Vec<_>>>()?;
+    assert_eq!(streamed_count.len(), fold_sum);
+    if let Some(first_bam_rec) = streamed_count.first() {
+        let mut qbuf = Vec::new();
+        first_bam_rec.decode_quality_ascii_into(&mut qbuf);
+        let mut sbuf = String::new();
+        first_bam_rec.decode_sequence_string_into(&mut sbuf);
+        assert_eq!(sbuf.len(), first_bam_rec.sequence().len());
+        let _ = first_bam_rec.query_alignment_span_fast()?;
+    }
+
+    let subset_buf = Vec::new();
+    let mut pw_sub = ParallelWriter::new(subset_buf);
+    pw_sub.write_header(src_reader.header())?;
+    let sub_kept =
+        src_reader.par_query_to_writer(std::slice::from_ref(&reg), &mut pw_sub, |_| Ok(true))?;
+    let subset_bytes = pw_sub.finish()?;
+    let subset_unindexed =
+        ParallelReader::from_source_unindexed(Arc::new(subset_bytes) as Arc<dyn ReadAt>)?;
+    let pulled_sub: usize = subset_unindexed.bam_records()?.count();
+    assert_eq!(pulled_sub as u64, sub_kept);
+
+    let mut ord_reg_cnt = 0usize;
+    src_reader.par_query_ordered(
+        &reg,
+        4,
+        || (),
+        |_, _, rs| {
+            let mut c = 0usize;
+            rs.for_each_record(|_, _| {
+                c += 1;
+                Ok(())
+            })?;
+            Ok(c)
+        },
+        |_, c| {
+            ord_reg_cnt += c;
+            Ok(())
+        },
+    )?;
+    assert!(ord_reg_cnt >= sub_kept as usize);
 
     Ok(())
 }

@@ -4,7 +4,7 @@ use std::io;
 #[cfg(target_arch = "x86_64")]
 use std::sync::OnceLock;
 
-use noodles_bam::RecordRef;
+use noodles_bam::{Record, RecordRef};
 use noodles_core::Position;
 
 use crate::{
@@ -13,6 +13,7 @@ use crate::{
 };
 
 const REF_CONSUMING_CIGAR_MASK: u32 = (1 << 0) | (1 << 2) | (1 << 3) | (1 << 7) | (1 << 8);
+const QUERY_CONSUMING_CIGAR_MASK: u32 = (1 << 0) | (1 << 1) | (1 << 4) | (1 << 7) | (1 << 8);
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
@@ -23,6 +24,16 @@ fn has_avx2() -> bool {
 
 #[inline]
 pub(crate) fn alignment_span_fast_raw(raw: &[u8]) -> io::Result<Option<usize>> {
+    cigar_span_fast_raw(raw, REF_CONSUMING_CIGAR_MASK)
+}
+
+#[inline]
+pub(crate) fn query_alignment_span_fast_raw(raw: &[u8]) -> io::Result<Option<usize>> {
+    cigar_span_fast_raw(raw, QUERY_CONSUMING_CIGAR_MASK)
+}
+
+#[inline]
+fn cigar_span_fast_raw(raw: &[u8], mask: u32) -> io::Result<Option<usize>> {
     debug_assert!(raw.len() >= 32);
     let l_read_name = usize::from(raw[8]);
     let n_cigar_op = usize::from(u16::from_le_bytes([raw[12], raw[13]]));
@@ -44,14 +55,18 @@ pub(crate) fn alignment_span_fast_raw(raw: &[u8]) -> io::Result<Option<usize>> {
                 format!("invalid BAM CIGAR op code {code}"),
             ));
         }
-        if ((REF_CONSUMING_CIGAR_MASK >> code) & 1) == 0 {
+        if ((mask >> code) & 1) == 0 {
             return Ok(None);
         }
         let op_len = (word >> 4) as usize;
         return Ok((op_len > 0).then_some(op_len));
     }
     let cigar_end = cigar_start + n_cigar_op * 4;
-    alignment_span_fast_bytes(&raw[cigar_start..cigar_end])
+    if mask == REF_CONSUMING_CIGAR_MASK {
+        alignment_span_fast_bytes(&raw[cigar_start..cigar_end])
+    } else {
+        query_alignment_span_fast_bytes(&raw[cigar_start..cigar_end])
+    }
 }
 
 #[inline]
@@ -66,30 +81,28 @@ pub(crate) fn alignment_span_fast_bytes(bytes: &[u8]) -> io::Result<Option<usize
         return Ok(None);
     }
     if bytes.len() == 4 {
-        let word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-        let code = word & 0x0F;
-        if code > 8 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid BAM CIGAR op code {code}"),
-            ));
-        }
-        if ((REF_CONSUMING_CIGAR_MASK >> code) & 1) == 0 {
-            return Ok(None);
-        }
-        let op_len = (word >> 4) as usize;
-        return Ok(if op_len == 0 { None } else { Some(op_len) });
+        return cigar_span_scalar_masked(bytes, REF_CONSUMING_CIGAR_MASK);
     }
     #[cfg(target_arch = "x86_64")]
     if bytes.len() >= 64 && has_avx2() {
         // SAFETY: guarded by `has_avx2()` runtime feature check.
         return unsafe { alignment_span_avx2(bytes) };
     }
-    alignment_span_scalar(bytes)
+    cigar_span_scalar_masked(bytes, REF_CONSUMING_CIGAR_MASK)
+}
+
+#[inline]
+pub(crate) fn query_alignment_span_fast_bytes(bytes: &[u8]) -> io::Result<Option<usize>> {
+    cigar_span_scalar_masked(bytes, QUERY_CONSUMING_CIGAR_MASK)
 }
 
 #[inline]
 pub(crate) fn alignment_span_scalar(bytes: &[u8]) -> io::Result<Option<usize>> {
+    cigar_span_scalar_masked(bytes, REF_CONSUMING_CIGAR_MASK)
+}
+
+#[inline]
+fn cigar_span_scalar_masked(bytes: &[u8], mask: u32) -> io::Result<Option<usize>> {
     let (chunks, remainder) = bytes.as_chunks::<4>();
     if !remainder.is_empty() {
         return Err(io::Error::new(
@@ -108,7 +121,7 @@ pub(crate) fn alignment_span_scalar(bytes: &[u8]) -> io::Result<Option<usize>> {
                 format!("invalid BAM CIGAR op code {code}"),
             ));
         }
-        if ((REF_CONSUMING_CIGAR_MASK >> code) & 1) != 0 {
+        if ((mask >> code) & 1) != 0 {
             let op_len = (word >> 4) as usize;
             span = span.checked_add(op_len).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "BAM alignment span overflow")
@@ -293,6 +306,103 @@ pub(crate) fn decode_bam_sequence_string_into(packed: &[u8], base_count: usize, 
     *dst = unsafe { String::from_utf8_unchecked(bytes) };
 }
 
+/// Scalar fallback encoding raw Phred scores to FASTQ ASCII (`+33`, clamped at Phred `93` / `~`).
+#[inline]
+pub(crate) fn decode_bam_quality_ascii_scalar(raw_qual: &[u8], dst: &mut Vec<u8>) {
+    dst.clear();
+    if raw_qual.is_empty() {
+        return;
+    }
+    dst.reserve(raw_qual.len());
+    let out = dst.as_mut_ptr();
+    // SAFETY: `dst.reserve(raw_qual.len())` guarantees capacity for `raw_qual.len()` bytes; every
+    // element `0..raw_qual.len()` is initialized before `set_len`.
+    unsafe {
+        for (i, &q) in raw_qual.iter().enumerate() {
+            *out.add(i) = q.min(93) + 33;
+        }
+        dst.set_len(raw_qual.len());
+    }
+}
+
+/// AVX2 encoder translating 32 raw Phred scores per iteration into FASTQ ASCII (`+33`, max `~`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn decode_bam_quality_ascii_avx2(raw_qual: &[u8], dst: &mut Vec<u8>) {
+    use std::arch::x86_64::*;
+
+    dst.clear();
+    if raw_qual.is_empty() {
+        return;
+    }
+    dst.reserve(raw_qual.len());
+    let vec_iters = raw_qual.len() / 32;
+    let out = dst.as_mut_ptr();
+
+    // SAFETY: `dst.reserve(raw_qual.len())` guarantees writable bytes for `0..raw_qual.len()`, and
+    // every element is initialized before `set_len`.
+    unsafe {
+        let max_phred = _mm256_set1_epi8(93);
+        let offset_33 = _mm256_set1_epi8(33);
+        for i in 0..vec_iters {
+            let v = _mm256_loadu_si256(raw_qual.as_ptr().add(i * 32) as *const __m256i);
+            let clamped = _mm256_min_epu8(v, max_phred);
+            let ascii = _mm256_add_epi8(clamped, offset_33);
+            _mm256_storeu_si256(out.add(i * 32) as *mut __m256i, ascii);
+        }
+        for (i, &q) in raw_qual.iter().enumerate().skip(vec_iters * 32) {
+            *out.add(i) = q.min(93) + 33;
+        }
+        dst.set_len(raw_qual.len());
+    }
+}
+
+/// Batch-encodes raw Phred quality scores into FASTQ ASCII (`+33`, clamped at `~` / 126).
+#[inline]
+pub(crate) fn decode_bam_quality_ascii_into(raw_qual: &[u8], dst: &mut Vec<u8>) {
+    #[cfg(target_arch = "x86_64")]
+    if raw_qual.len() >= 32 && has_avx2() {
+        // SAFETY: guarded by `has_avx2()` runtime feature check.
+        unsafe { decode_bam_quality_ascii_avx2(raw_qual, dst) };
+        return;
+    }
+    decode_bam_quality_ascii_scalar(raw_qual, dst);
+}
+
+/// Batch-encodes raw Phred quality scores as FASTQ ASCII into a reusable `String` buffer.
+#[inline]
+pub(crate) fn decode_bam_quality_ascii_string_into(raw_qual: &[u8], dst: &mut String) {
+    let mut bytes = std::mem::take(dst).into_bytes();
+    decode_bam_quality_ascii_into(raw_qual, &mut bytes);
+    // SAFETY: every output byte is `q.min(93) + 33`, which lies in `33..=126` (valid ASCII).
+    *dst = unsafe { String::from_utf8_unchecked(bytes) };
+}
+
+#[inline]
+pub(crate) fn alignment_end_from_parts(
+    start: Option<io::Result<Position>>,
+    cigar_bytes: &[u8],
+) -> Option<io::Result<Position>> {
+    let start = match start.transpose() {
+        Ok(pos) => pos?,
+        Err(e) => return Some(Err(e)),
+    };
+
+    match alignment_span_fast_bytes(cigar_bytes) {
+        Ok(Some(span)) => {
+            let Some(end) = start.get().checked_add(span - 1) else {
+                return Some(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "alignment end position overflow",
+                )));
+            };
+            Position::new(end).map(Ok)
+        }
+        Ok(None) => Some(Ok(start)),
+        Err(e) => Some(Err(e)),
+    }
+}
+
 /// High-performance zero-allocation extensions on [`RecordRef`].
 ///
 /// Upstream `sam::alignment::Record::alignment_end` delegates through
@@ -326,6 +436,10 @@ pub trait RecordRefExt {
     /// raw CIGAR bytes without allocating `Box<dyn Cigar>`.
     fn alignment_span_fast(&self) -> io::Result<Option<usize>>;
 
+    /// Returns the query alignment span (`M`, `I`, `S`, `=`, `X`) directly from
+    /// raw CIGAR bytes without allocating `Box<dyn Cigar>`.
+    fn query_alignment_span_fast(&self) -> io::Result<Option<usize>>;
+
     /// Calculates the 1-based inclusive alignment end position without heap allocation.
     fn alignment_end_fast(&self) -> Option<io::Result<Position>>;
 
@@ -350,6 +464,12 @@ pub trait RecordRefExt {
     /// Batch-decodes the record sequence into an existing `String` without iterator overhead or
     /// reallocation once warmed up.
     fn decode_sequence_string_into(&self, dst: &mut String);
+
+    /// Batch-encodes the record's quality scores as Phred+33 FASTQ ASCII into `dst` (empty when missing).
+    fn decode_quality_ascii_into(&self, dst: &mut Vec<u8>);
+
+    /// Batch-encodes the record's quality scores as Phred+33 FASTQ ASCII into an existing `String`.
+    fn decode_quality_ascii_string_into(&self, dst: &mut String);
 }
 
 impl RecordRefExt for RecordRef<'_> {
@@ -359,25 +479,13 @@ impl RecordRefExt for RecordRef<'_> {
     }
 
     #[inline]
-    fn alignment_end_fast(&self) -> Option<io::Result<Position>> {
-        let start = match self.alignment_start().transpose() {
-            Ok(pos) => pos?,
-            Err(e) => return Some(Err(e)),
-        };
+    fn query_alignment_span_fast(&self) -> io::Result<Option<usize>> {
+        query_alignment_span_fast_bytes(self.cigar().as_bytes())
+    }
 
-        match self.alignment_span_fast() {
-            Ok(Some(span)) => {
-                let Some(end) = start.get().checked_add(span - 1) else {
-                    return Some(Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "alignment end position overflow",
-                    )));
-                };
-                Position::new(end).map(Ok)
-            }
-            Ok(None) => Some(Ok(start)),
-            Err(e) => Some(Err(e)),
-        }
+    #[inline]
+    fn alignment_end_fast(&self) -> Option<io::Result<Position>> {
+        alignment_end_from_parts(self.alignment_start(), self.cigar().as_bytes())
     }
 
     #[inline(always)]
@@ -415,5 +523,79 @@ impl RecordRefExt for RecordRef<'_> {
     fn decode_sequence_string_into(&self, dst: &mut String) {
         let seq = self.sequence();
         decode_bam_sequence_string_into(seq.as_bytes(), seq.len(), dst);
+    }
+
+    #[inline]
+    fn decode_quality_ascii_into(&self, dst: &mut Vec<u8>) {
+        decode_bam_quality_ascii_into(self.quality_scores().as_bytes(), dst);
+    }
+
+    #[inline]
+    fn decode_quality_ascii_string_into(&self, dst: &mut String) {
+        decode_bam_quality_ascii_string_into(self.quality_scores().as_bytes(), dst);
+    }
+}
+
+impl RecordRefExt for Record {
+    #[inline]
+    fn alignment_span_fast(&self) -> io::Result<Option<usize>> {
+        alignment_span_fast_bytes(self.cigar().as_bytes())
+    }
+
+    #[inline]
+    fn query_alignment_span_fast(&self) -> io::Result<Option<usize>> {
+        query_alignment_span_fast_bytes(self.cigar().as_bytes())
+    }
+
+    #[inline]
+    fn alignment_end_fast(&self) -> Option<io::Result<Position>> {
+        alignment_end_from_parts(self.alignment_start(), self.cigar().as_bytes())
+    }
+
+    #[inline(always)]
+    fn matches_filter(&self, filter: RecordFilter) -> bool {
+        filter.matches_record(self)
+    }
+
+    #[inline]
+    fn aux_raw(&self, tag: [u8; 2]) -> io::Result<Option<AuxValueRef<'_>>> {
+        find_aux_raw(self.data().as_bytes(), tag)
+    }
+
+    #[inline]
+    fn aux_int(&self, tag: [u8; 2]) -> io::Result<Option<i64>> {
+        find_aux_int(self.data().as_bytes(), tag)
+    }
+
+    #[inline]
+    fn aux_str(&self, tag: [u8; 2]) -> io::Result<Option<&[u8]>> {
+        find_aux_str(self.data().as_bytes(), tag)
+    }
+
+    #[inline]
+    fn aux_float(&self, tag: [u8; 2]) -> io::Result<Option<f32>> {
+        find_aux_float(self.data().as_bytes(), tag)
+    }
+
+    #[inline]
+    fn decode_sequence_into(&self, dst: &mut Vec<u8>) {
+        let seq = self.sequence();
+        decode_bam_sequence_into(seq.as_bytes(), seq.len(), dst);
+    }
+
+    #[inline]
+    fn decode_sequence_string_into(&self, dst: &mut String) {
+        let seq = self.sequence();
+        decode_bam_sequence_string_into(seq.as_bytes(), seq.len(), dst);
+    }
+
+    #[inline]
+    fn decode_quality_ascii_into(&self, dst: &mut Vec<u8>) {
+        decode_bam_quality_ascii_into(self.quality_scores().as_bytes(), dst);
+    }
+
+    #[inline]
+    fn decode_quality_ascii_string_into(&self, dst: &mut String) {
+        decode_bam_quality_ascii_string_into(self.quality_scores().as_bytes(), dst);
     }
 }

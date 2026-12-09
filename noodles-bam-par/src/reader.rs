@@ -19,8 +19,10 @@ use noodles_sam::{self as sam, alignment::record::Flags};
 use rayon::prelude::*;
 
 use crate::{
+    RawRecord,
     block_stream::{
-        BlockSource, BlockStream, COMP_READAHEAD_BYTES, IoMode, SMALL_SEEK_READAHEAD_BYTES,
+        BlockSource, BlockStream, COMP_READAHEAD_BYTES, IoMode, ReadAt, ReadAtCursor,
+        SMALL_SEEK_READAHEAD_BYTES,
     },
     ext::alignment_span_fast_raw,
     filter::RecordFilter,
@@ -31,16 +33,38 @@ use crate::{
     planner::{
         ByteChunk, PlanConfig, RegionTask, WindowTask, find_unmapped_start_vpos,
         plan_regions_for_sites_with_filter, plan_regions_with_filter,
-        plan_whole_file_with_tail_sync, plan_windows_all,
+        plan_whole_file_with_tail_sync, plan_windows_all, resolve_closed_region,
     },
     progress::{CancelToken, Progress},
+    raw_record::raw_bytes_into_bam_record,
     sync::plan_unindexed_range,
+    writer::{
+        MAX_BGZF_UNCOMPRESSED_SIZE, ParallelWriter, compress_bgzf_block, compress_bgzf_slices,
+        parse_compression_level,
+    },
 };
+
+enum ReaderInput {
+    Path(PathBuf),
+    Source(Arc<dyn ReadAt>),
+}
+
+impl fmt::Debug for ReaderInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Path(path) => f.debug_tuple("Path").field(path).finish(),
+            Self::Source(src) => f
+                .debug_struct("Source")
+                .field("len", &src.len())
+                .finish_non_exhaustive(),
+        }
+    }
+}
 
 /// Builder for configuring a [`ParallelReader`].
 #[derive(Debug)]
 pub struct ParallelReaderBuilder {
-    path: PathBuf,
+    input: ReaderInput,
     index: Option<Arc<BamIndex>>,
     allow_unindexed: bool,
     ignore_index: bool,
@@ -59,7 +83,27 @@ impl ParallelReaderBuilder {
     /// Creates a builder for the BAM file at `path` (auto-discovers `.bai` or `.csi` unless [`Self::allow_unindexed`] is set).
     pub fn new<P: Into<PathBuf>>(path: P) -> Self {
         Self {
-            path: path.into(),
+            input: ReaderInput::Path(path.into()),
+            index: None,
+            allow_unindexed: false,
+            ignore_index: false,
+            threads: None,
+            thread_pool: None,
+            verify_crc: true,
+            io_mode: IoMode::Pread,
+            filter: RecordFilter::all(),
+            plan_config: PlanConfig::default(),
+            pileup_config: PileupConfig::default(),
+            cancel_token: None,
+            progress: None,
+        }
+    }
+
+    /// Creates a builder from a pluggable [`ReadAt`] source (supply `.index(...)` for region queries
+    /// or `.allow_unindexed(true)` for whole-stream scans).
+    pub fn from_source(source: Arc<dyn ReadAt>) -> Self {
+        Self {
+            input: ReaderInput::Source(source),
             index: None,
             allow_unindexed: false,
             ignore_index: false,
@@ -173,17 +217,33 @@ impl ParallelReaderBuilder {
         self
     }
 
-    /// Opens the BAM file, reads its SAM header once, optionally loads `.bai`/`.csi`, and builds [`ParallelReader`].
+    /// Opens the BAM source, reads its SAM header once, optionally loads `.bai`/`.csi`, and builds [`ParallelReader`].
     pub fn build(self) -> io::Result<ParallelReader> {
-        let file = Arc::new(File::open(&self.path)?);
-        let file_len = file.metadata()?.len();
-
-        let (header, header_end) = {
-            let hdr_file = file.try_clone()?;
-            let mut reader = bam::io::Reader::new(hdr_file);
-            let header = reader.read_header()?;
-            let header_end = reader.get_ref().virtual_position();
-            (header, header_end)
+        let (source, file_len, header, header_end, path_for_idx) = match self.input {
+            ReaderInput::Path(path) => {
+                let file = Arc::new(File::open(&path)?);
+                let file_len = file.metadata()?.len();
+                let (header, header_end) = {
+                    let hdr_file = file.try_clone()?;
+                    let mut reader = bam::io::Reader::new(hdr_file);
+                    let header = reader.read_header()?;
+                    let header_end = reader.get_ref().virtual_position();
+                    (header, header_end)
+                };
+                let source = BlockSource::open(file, file_len, self.io_mode)?;
+                (source, file_len, header, header_end, Some(path))
+            }
+            ReaderInput::Source(reader) => {
+                let source = BlockSource::from_custom(reader);
+                let file_len = source.file_len();
+                let (header, header_end) = {
+                    let mut bam_reader = bam::io::Reader::new(ReadAtCursor::new(source.clone()));
+                    let header = bam_reader.read_header()?;
+                    let header_end = bam_reader.get_ref().virtual_position();
+                    (header, header_end)
+                };
+                (source, file_len, header, header_end, None)
+            }
         };
 
         let index = if self.ignore_index {
@@ -191,23 +251,30 @@ impl ParallelReaderBuilder {
         } else {
             match self.index {
                 Some(idx) => Some(idx),
-                None => match discover_associated_index(&self.path)? {
-                    Some(idx) => Some(Arc::new(idx)),
+                None => match path_for_idx {
+                    Some(ref path) => match discover_associated_index(path)? {
+                        Some(idx) => Some(Arc::new(idx)),
+                        None if self.allow_unindexed => None,
+                        None => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::NotFound,
+                                format!(
+                                    "no associated .bai or .csi index found for {} (use allow_unindexed(true) for unindexed scans)",
+                                    path.display()
+                                ),
+                            ));
+                        }
+                    },
                     None if self.allow_unindexed => None,
                     None => {
                         return Err(io::Error::new(
                             io::ErrorKind::NotFound,
-                            format!(
-                                "no associated .bai or .csi index found for {} (use allow_unindexed(true) for unindexed scans)",
-                                self.path.display()
-                            ),
+                            "no .bai or .csi index provided for custom ReadAt source (supply .index(...) or allow_unindexed(true))",
                         ));
                     }
                 },
             }
         };
-
-        let source = BlockSource::open(file, file_len, self.io_mode)?;
 
         let pool = match self.thread_pool {
             Some(pool) => Some(pool),
@@ -336,6 +403,20 @@ impl ParallelReader {
     /// Opens an indexed or unindexed (even unsorted) BAM file for whole-file parallel scanning.
     pub fn from_path_unindexed<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         ParallelReaderBuilder::new(path.as_ref())
+            .allow_unindexed(true)
+            .build()
+    }
+
+    /// Creates a [`ParallelReader`] over a pluggable [`ReadAt`] source with an explicit index.
+    pub fn from_source(source: Arc<dyn ReadAt>, index: Arc<BamIndex>) -> io::Result<Self> {
+        ParallelReaderBuilder::from_source(source)
+            .index(index)
+            .build()
+    }
+
+    /// Creates an unindexed [`ParallelReader`] over a pluggable [`ReadAt`] source for whole-stream scans.
+    pub fn from_source_unindexed(source: Arc<dyn ReadAt>) -> io::Result<Self> {
+        ParallelReaderBuilder::from_source(source)
             .allow_unindexed(true)
             .build()
     }
@@ -1366,6 +1447,252 @@ impl ParallelReader {
         )
     }
 
+    /// Streams matching `(task_index, item)` results across coalesced `regions` to `consumer` in
+    /// deterministic planning order while buffering at most `max_in_flight` results.
+    pub fn par_fetch_regions_ordered<S, T, Init, Prod, Cons>(
+        &self,
+        regions: &[Region],
+        max_in_flight: usize,
+        init: Init,
+        producer: Prod,
+        mut consumer: Cons,
+    ) -> io::Result<()>
+    where
+        T: Send,
+        Init: Fn() -> S + Sync,
+        Prod: Fn(&mut S, &RegionTask, &mut RegionRecordStream<'_>) -> io::Result<T> + Sync,
+        Cons: FnMut(usize, T) -> io::Result<()> + Send,
+    {
+        let index = self.require_index()?;
+        if self.cancel_token.is_cancelled() || regions.is_empty() {
+            return Ok(());
+        }
+        self.source.advise_random();
+        let (mut tasks, _) = self.install(|| {
+            plan_regions_with_filter(
+                &self.header,
+                index,
+                regions,
+                self.plan_config,
+                self.excludes_unmapped(),
+                self.adaptive_min_tasks(),
+            )
+        })?;
+        tasks.sort_unstable_by_key(|t| t.task_index);
+        let call_cancel = CancelToken::new();
+
+        run_ordered_bounded(
+            self.pool.as_deref(),
+            &tasks,
+            max_in_flight,
+            &call_cancel,
+            || self.cancel_token.is_cancelled(),
+            || {
+                self.checkout_stream(Some(&call_cancel))
+                    .map(|stream| (init(), stream))
+            },
+            |(state, stream), task| {
+                let mut rs = RegionRecordStream { stream, task };
+                producer(state, task, &mut rs)
+            },
+            |idx, item| consumer(tasks[idx].task_index, item),
+        )
+    }
+
+    /// Streams bounded-memory ordered tasks across a single `region` (convenience wrapper over
+    /// [`Self::par_fetch_regions_ordered`]).
+    pub fn par_query_ordered<S, T, Init, Prod, Cons>(
+        &self,
+        region: &Region,
+        max_in_flight: usize,
+        init: Init,
+        producer: Prod,
+        consumer: Cons,
+    ) -> io::Result<()>
+    where
+        T: Send,
+        Init: Fn() -> S + Sync,
+        Prod: Fn(&mut S, &RegionTask, &mut RegionRecordStream<'_>) -> io::Result<T> + Sync,
+        Cons: FnMut(usize, T) -> io::Result<()> + Send,
+    {
+        self.par_fetch_regions_ordered(
+            std::slice::from_ref(region),
+            max_in_flight,
+            init,
+            producer,
+            consumer,
+        )
+    }
+
+    /// Filters all records matching this reader's [`RecordFilter`] and user `predicate` in parallel
+    /// (inflating, filtering, and BGZF-deflating across workers), writing valid BGZF blocks into
+    /// `writer` in strict file order and returning the number of kept records.
+    ///
+    /// Call `writer.write_header(reader.header())` before invoking this method, and call
+    /// `writer.finish()` or `writer.try_finish()` when finished writing to `writer`.
+    pub fn par_filter_to_writer<W: io::Write + Send, F>(
+        &self,
+        writer: &mut ParallelWriter<W>,
+        predicate: F,
+    ) -> io::Result<u64>
+    where
+        F: Fn(RecordRef<'_>) -> io::Result<bool> + Sync,
+    {
+        writer.flush()?;
+        let comp_lvl = parse_compression_level(writer.compression_level())?;
+        let max_in_flight = (self.pool_num_threads() * 2).max(8);
+        let mut total_kept = 0u64;
+
+        self.par_chunks_ordered(
+            max_in_flight,
+            || BamBlockPacker::new(comp_lvl),
+            |packer, stream| {
+                let mut kept = 0u64;
+                let mut comp_out = Vec::new();
+                stream.for_each_raw_record(|raw, rec| {
+                    if predicate(rec)? {
+                        kept += 1;
+                        packer.push_raw(raw, &mut comp_out)?;
+                    }
+                    Ok(())
+                })?;
+                packer.finish_chunk(&mut comp_out)?;
+                Ok((kept, comp_out))
+            },
+            |_, (kept, comp_out)| {
+                total_kept = total_kept.saturating_add(kept);
+                writer.write_compressed_bytes(&comp_out)
+            },
+        )?;
+
+        Ok(total_kept)
+    }
+
+    /// Extracts all deduplicated records overlapping `regions` and matching [`RecordFilter`] +
+    /// `predicate`, performing inflate, overlap checks, and BGZF deflate in parallel per worker and
+    /// writing blocks in strict genomic order into `writer`.
+    ///
+    /// Returns the total number of written records. Overlapping or adjacent `regions` are merged
+    /// cleanly so every matching record is written **at most once**. Call
+    /// `writer.write_header(reader.header())` before and `writer.finish()` / `writer.try_finish()`
+    /// after writing.
+    pub fn par_query_to_writer<W: io::Write + Send, F>(
+        &self,
+        regions: &[Region],
+        writer: &mut ParallelWriter<W>,
+        predicate: F,
+    ) -> io::Result<u64>
+    where
+        F: Fn(RecordRef<'_>) -> io::Result<bool> + Sync,
+    {
+        if regions.is_empty() || self.cancel_token.is_cancelled() {
+            return Ok(0);
+        }
+        let _ = self.require_index()?;
+
+        let mut spans: Vec<(usize, usize, usize)> = Vec::with_capacity(regions.len());
+        for region in regions {
+            let (ref_id, start, end) = resolve_closed_region(&self.header, region)?;
+            spans.push((ref_id, start.get(), end.get()));
+        }
+        spans.sort_unstable();
+
+        let mut merged_regions: Vec<Region> = Vec::with_capacity(spans.len());
+        let mut prev_end_for_target: Vec<usize> = Vec::with_capacity(spans.len());
+        let ref_seqs = self.header.reference_sequences();
+        let mut cur: Option<(usize, usize, usize)> = None;
+        let mut last_contig_end: Option<(usize, usize)> = None;
+
+        for (ref_id, start, end) in spans {
+            match &mut cur {
+                Some((c_ref, _, c_end)) if *c_ref == ref_id && start <= *c_end + 1 => {
+                    *c_end = (*c_end).max(end);
+                }
+                _ => {
+                    if let Some((p_ref, p_start, p_end)) = cur.take() {
+                        push_merged_region(
+                            ref_seqs,
+                            p_ref,
+                            p_start,
+                            p_end,
+                            &mut last_contig_end,
+                            &mut merged_regions,
+                            &mut prev_end_for_target,
+                        )?;
+                    }
+                    cur = Some((ref_id, start, end));
+                }
+            }
+        }
+        if let Some((p_ref, p_start, p_end)) = cur {
+            push_merged_region(
+                ref_seqs,
+                p_ref,
+                p_start,
+                p_end,
+                &mut last_contig_end,
+                &mut merged_regions,
+                &mut prev_end_for_target,
+            )?;
+        }
+
+        writer.flush()?;
+        let comp_lvl = parse_compression_level(writer.compression_level())?;
+        let max_in_flight = (self.pool_num_threads() * 2).max(8);
+        let mut total_kept = 0u64;
+
+        self.par_fetch_regions_ordered(
+            &merged_regions,
+            max_in_flight,
+            || BamBlockPacker::new(comp_lvl),
+            |packer, _task, stream| {
+                let mut kept = 0u64;
+                let mut comp_out = Vec::new();
+                stream.for_each_raw_record(|orig_idx, raw, _rec| {
+                    let prev_end = prev_end_for_target[orig_idx];
+                    if prev_end > 0 {
+                        let raw_pos = i32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+                        if raw_pos >= 0 && (raw_pos as usize + 1) <= prev_end {
+                            return Ok(());
+                        }
+                    }
+                    let rec = RecordRef::new(raw).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "truncated BAM record")
+                    })?;
+                    if predicate(rec)? {
+                        kept += 1;
+                        packer.push_raw(raw, &mut comp_out)?;
+                    }
+                    Ok(())
+                })?;
+                packer.finish_chunk(&mut comp_out)?;
+                Ok((kept, comp_out))
+            },
+            |_, (kept, comp_out)| {
+                total_kept = total_kept.saturating_add(kept);
+                writer.write_compressed_bytes(&comp_out)
+            },
+        )?;
+
+        Ok(total_kept)
+    }
+
+    /// Returns a pull-based iterator yielding owned [`RawRecord`]s across the whole file in strict
+    /// file order, decoding batches of chunks in parallel across Rayon on demand with bounded
+    /// memory (zero leaked background threads if dropped early).
+    pub fn raw_records(&self) -> io::Result<ParallelRawRecords<'_>> {
+        ParallelRawRecords::new(self)
+    }
+
+    /// Returns a pull-based iterator yielding owned [`noodles_bam::Record`]s across the whole file
+    /// in strict file order, decoding batches of chunks in parallel on demand (zero leaked threads
+    /// if dropped early).
+    pub fn bam_records(&self) -> io::Result<ParallelBamRecords<'_>> {
+        Ok(ParallelBamRecords {
+            inner: self.raw_records()?,
+        })
+    }
+
     /// Fetches arbitrary BED/genomic regions using coalesced, byte-balanced `.bai`/`.csi` scheduling
     /// and zero-allocation [`crate::RecordRefExt::alignment_end_fast`].
     ///
@@ -1705,7 +2032,7 @@ impl ChunkStream<'_> {
     }
 
     /// Streams every matching record in this chunk, passing both the raw binary bytes
-    /// (for 1-copy [`RawRecord`](crate::RawRecord)) and zero-copy [`RecordRef`].
+    /// (for 1-copy [`RawRecord`]) and zero-copy [`RecordRef`].
     pub fn for_each_raw_record<F>(&mut self, mut f: F) -> io::Result<()>
     where
         F: FnMut(&[u8], RecordRef<'_>) -> io::Result<()>,
@@ -2296,4 +2623,267 @@ pub(crate) fn flatten_window_vecs<T>(parts: Vec<Vec<T>>) -> Vec<T> {
         out.append(&mut part);
     }
     out
+}
+
+fn push_merged_region(
+    ref_seqs: &noodles_sam::header::ReferenceSequences,
+    ref_id: usize,
+    start: usize,
+    end: usize,
+    last_contig_end: &mut Option<(usize, usize)>,
+    merged_regions: &mut Vec<Region>,
+    prev_end_for_target: &mut Vec<usize>,
+) -> io::Result<()> {
+    let (name, _) = ref_seqs.get_index(ref_id).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("missing reference sequence entry for index {ref_id}"),
+        )
+    })?;
+    let s_pos =
+        Position::try_from(start).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let e_pos =
+        Position::try_from(end).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let prev_end = match *last_contig_end {
+        Some((prev_ref, prev_e)) if prev_ref == ref_id => prev_e,
+        _ => 0,
+    };
+    *last_contig_end = Some((ref_id, end));
+    merged_regions.push(Region::new(name.clone(), s_pos..=e_pos));
+    prev_end_for_target.push(prev_end);
+    Ok(())
+}
+
+struct BamBlockPacker {
+    compressor: libdeflater::Compressor,
+    uncomp: Vec<u8>,
+    block_scratch: Vec<u8>,
+}
+
+impl BamBlockPacker {
+    fn new(level: libdeflater::CompressionLvl) -> Self {
+        Self {
+            compressor: libdeflater::Compressor::new(level),
+            uncomp: Vec::with_capacity(MAX_BGZF_UNCOMPRESSED_SIZE + 4096),
+            block_scratch: Vec::with_capacity(crate::block_stream::MAX_BGZF_BLOCK_SIZE),
+        }
+    }
+
+    fn push_raw(&mut self, raw: &[u8], comp_out: &mut Vec<u8>) -> io::Result<()> {
+        let len_u32 = u32::try_from(raw.len()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "BAM record exceeds u32::MAX")
+        })?;
+        self.uncomp.extend_from_slice(&len_u32.to_le_bytes());
+        self.uncomp.extend_from_slice(raw);
+
+        let mut offset = 0usize;
+        while self.uncomp.len() - offset >= MAX_BGZF_UNCOMPRESSED_SIZE {
+            let end = offset + MAX_BGZF_UNCOMPRESSED_SIZE;
+            compress_bgzf_block(
+                &mut self.compressor,
+                &self.uncomp[offset..end],
+                &mut self.block_scratch,
+            )?;
+            comp_out.extend_from_slice(&self.block_scratch);
+            offset = end;
+        }
+        if offset > 0 {
+            let rem = self.uncomp.len() - offset;
+            self.uncomp.copy_within(offset.., 0);
+            self.uncomp.truncate(rem);
+        }
+        Ok(())
+    }
+
+    fn finish_chunk(&mut self, comp_out: &mut Vec<u8>) -> io::Result<()> {
+        if !self.uncomp.is_empty() {
+            compress_bgzf_slices(
+                &mut self.compressor,
+                &self.uncomp,
+                &mut self.block_scratch,
+                comp_out,
+            )?;
+            self.uncomp.clear();
+        }
+        Ok(())
+    }
+}
+
+/// Pull-based bounded-memory iterator yielding owned [`RawRecord`]s in strict file order,
+/// inflating and filtering chunks in parallel batches across Rayon on demand.
+pub struct ParallelRawRecords<'a> {
+    reader: &'a ParallelReader,
+    chunks: Vec<ByteChunk>,
+    next_chunk_idx: usize,
+    batch_size: usize,
+    slab: Vec<u8>,
+    ranges: Vec<(usize, usize)>,
+    range_idx: usize,
+    call_cancel: CancelToken,
+}
+
+impl<'a> ParallelRawRecords<'a> {
+    fn new(reader: &'a ParallelReader) -> io::Result<Self> {
+        reader.source.advise_sequential();
+        let eof_c = reader.file_len.min((1u64 << 48) - 1);
+        let eof_vpos = VirtualPosition::new(eof_c, 0).unwrap_or(VirtualPosition::MAX);
+        let iter_cfg = PlanConfig {
+            target_chunk_bytes: reader.plan_config.target_chunk_bytes.min(512 * 1024),
+            ..reader.plan_config
+        };
+        let call_cancel = CancelToken::new();
+        let mut chunks = reader.install(|| match &reader.index {
+            Some(idx) => plan_whole_file_with_tail_sync(
+                &reader.header,
+                reader.header_end,
+                &reader.source,
+                idx,
+                reader.verify_crc,
+                iter_cfg,
+                Some(&call_cancel),
+            ),
+            None => plan_unindexed_range(
+                &reader.header,
+                reader.header_end,
+                eof_vpos,
+                &reader.source,
+                reader.verify_crc,
+                iter_cfg,
+                Some(&call_cancel),
+            ),
+        })?;
+        chunks.sort_unstable_by_key(|c| c.chunk_index);
+        let batch_size = reader.pool_num_threads().max(1);
+
+        Ok(Self {
+            reader,
+            chunks,
+            next_chunk_idx: 0,
+            batch_size,
+            slab: Vec::with_capacity(batch_size * 512 * 1024),
+            ranges: Vec::with_capacity(4096),
+            range_idx: 0,
+            call_cancel,
+        })
+    }
+
+    fn fill_next_batch(&mut self) -> io::Result<bool> {
+        while self.range_idx >= self.ranges.len() {
+            if self.next_chunk_idx >= self.chunks.len() || self.reader.cancel_token.is_cancelled() {
+                return Ok(false);
+            }
+            let end = (self.next_chunk_idx + self.batch_size).min(self.chunks.len());
+            let batch = &self.chunks[self.next_chunk_idx..end];
+            self.next_chunk_idx = end;
+
+            type ChunkSlabBatch = io::Result<(Vec<u8>, Vec<(usize, usize)>)>;
+            let reader = self.reader;
+            let call_cancel = &self.call_cancel;
+            let per_chunk: Vec<ChunkSlabBatch> = reader.install(|| {
+                batch
+                    .par_iter()
+                    .map_init(
+                        || reader.checkout_stream(Some(call_cancel)),
+                        |stream_res, chunk| {
+                            let stream = match stream_res {
+                                Ok(s) => s,
+                                Err(e) => {
+                                    return Err(io::Error::new(e.kind(), e.to_string()));
+                                }
+                            };
+                            let mut chunk_slab = Vec::with_capacity(
+                                (chunk.estimated_comp_bytes as usize)
+                                    .saturating_mul(2)
+                                    .min(4 * 1024 * 1024),
+                            );
+                            let mut chunk_ranges = Vec::new();
+                            stream.stream_raw_while(chunk.start, chunk.end, |raw, _| {
+                                let s = chunk_slab.len();
+                                chunk_slab.extend_from_slice(raw);
+                                chunk_ranges.push((s, chunk_slab.len()));
+                                Ok(true)
+                            })?;
+                            Ok((chunk_slab, chunk_ranges))
+                        },
+                    )
+                    .collect()
+            });
+
+            self.slab.clear();
+            self.ranges.clear();
+            self.range_idx = 0;
+
+            for item in per_chunk {
+                let (chunk_slab, chunk_ranges) = item?;
+                let base = self.slab.len();
+                self.slab.extend_from_slice(&chunk_slab);
+                self.ranges.reserve(chunk_ranges.len());
+                for (s, e) in chunk_ranges {
+                    self.ranges.push((base + s, base + e));
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    #[inline]
+    fn next_raw_slice(&mut self) -> io::Result<Option<&[u8]>> {
+        if self.range_idx >= self.ranges.len() && !self.fill_next_batch()? {
+            return Ok(None);
+        }
+        let (s, e) = self.ranges[self.range_idx];
+        self.range_idx += 1;
+        Ok(Some(&self.slab[s..e]))
+    }
+
+    /// Pulls the next matching validated record into `dst` (reusing `dst`'s allocation).
+    pub fn next_into(&mut self, dst: &mut RawRecord) -> io::Result<bool> {
+        let Some(slice) = self.next_raw_slice()? else {
+            return Ok(false);
+        };
+        dst.copy_from_validated_slice(slice);
+        Ok(true)
+    }
+}
+
+impl Iterator for ParallelRawRecords<'_> {
+    type Item = io::Result<RawRecord>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self.next_raw_slice() {
+            Ok(Some(slice)) => Some(Ok(RawRecord::from_validated_slice(slice))),
+            Ok(None) => None,
+            Err(e) => Some(Err(e)),
+        }
+    }
+}
+
+/// Pull-based bounded-memory iterator yielding owned [`noodles_bam::Record`]s in strict file
+/// order, decoding batches of chunks in parallel on demand (zero leaked threads on early drop).
+pub struct ParallelBamRecords<'a> {
+    inner: ParallelRawRecords<'a>,
+}
+
+impl ParallelBamRecords<'_> {
+    /// Pulls the next matching record into `dst` (reusing `dst`'s buffer).
+    pub fn next_into(&mut self, dst: &mut bam::Record) -> io::Result<bool> {
+        let Some(slice) = self.inner.next_raw_slice()? else {
+            return Ok(false);
+        };
+        raw_bytes_into_bam_record(slice, dst)?;
+        Ok(true)
+    }
+}
+
+impl Iterator for ParallelBamRecords<'_> {
+    type Item = io::Result<bam::Record>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let mut rec = bam::Record::default();
+        match self.next_into(&mut rec) {
+            Ok(true) => Some(Ok(rec)),
+            Ok(false) => None,
+            Err(e) => Some(Err(e)),
+        }
+    }
 }

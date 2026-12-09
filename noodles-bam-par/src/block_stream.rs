@@ -2,8 +2,9 @@
 
 use std::{
     cell::RefCell,
+    fmt,
     fs::File,
-    io,
+    io::{self, Read, Seek, SeekFrom},
     ops::ControlFlow,
     sync::{
         Arc,
@@ -131,8 +132,64 @@ impl Drop for MappedFile {
     }
 }
 
-/// Shared backing store for compressed BAM bytes (`File` or `MappedFile`).
-#[derive(Clone, Debug)]
+/// Pluggable thread-safe random-access compressed byte source (e.g. in-memory buffers,
+/// custom VFS, or remote object-store range readers).
+pub trait ReadAt: Send + Sync {
+    /// Returns the total byte length of the compressed BAM stream.
+    fn len(&self) -> u64;
+
+    /// Returns `true` if the source is empty.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Reads up to `buf.len()` bytes starting at compressed byte `offset`.
+    ///
+    /// Returning `Ok(0)` indicates EOF or out-of-range `offset`. Short reads (`0 < n < buf.len()`)
+    /// are permitted and retried by callers as needed.
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize>;
+}
+
+impl ReadAt for Vec<u8> {
+    #[inline]
+    fn len(&self) -> u64 {
+        self.len() as u64
+    }
+
+    #[inline]
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        read_at_slice(self.as_slice(), offset, buf)
+    }
+}
+
+impl ReadAt for Arc<[u8]> {
+    #[inline]
+    fn len(&self) -> u64 {
+        (**self).len() as u64
+    }
+
+    #[inline]
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        read_at_slice(self.as_ref(), offset, buf)
+    }
+}
+
+#[inline]
+fn read_at_slice(slice: &[u8], offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+    let Ok(off) = usize::try_from(offset) else {
+        return Ok(0);
+    };
+    if off >= slice.len() || buf.is_empty() {
+        return Ok(0);
+    }
+    let avail = slice.len() - off;
+    let take = avail.min(buf.len());
+    buf[..take].copy_from_slice(&slice[off..off + take]);
+    Ok(take)
+}
+
+/// Shared backing store for compressed BAM bytes (`File`, `MappedFile`, or pluggable `ReadAt`).
+#[derive(Clone)]
 pub(crate) enum BlockSource {
     File {
         source_id: u64,
@@ -145,9 +202,59 @@ pub(crate) enum BlockSource {
         mapped: Arc<MappedFile>,
         file_len: u64,
     },
+    Custom {
+        source_id: u64,
+        reader: Arc<dyn ReadAt>,
+        file_len: u64,
+    },
+}
+
+impl fmt::Debug for BlockSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::File {
+                source_id,
+                file_len,
+                ..
+            } => f
+                .debug_struct("BlockSource::File")
+                .field("source_id", source_id)
+                .field("file_len", file_len)
+                .finish_non_exhaustive(),
+            #[cfg(unix)]
+            Self::Mmap {
+                source_id,
+                file_len,
+                ..
+            } => f
+                .debug_struct("BlockSource::Mmap")
+                .field("source_id", source_id)
+                .field("file_len", file_len)
+                .finish_non_exhaustive(),
+            Self::Custom {
+                source_id,
+                file_len,
+                ..
+            } => f
+                .debug_struct("BlockSource::Custom")
+                .field("source_id", source_id)
+                .field("file_len", file_len)
+                .finish_non_exhaustive(),
+        }
+    }
 }
 
 impl BlockSource {
+    pub(crate) fn from_custom(reader: Arc<dyn ReadAt>) -> Self {
+        let source_id = NEXT_SOURCE_ID.fetch_add(1, Ordering::Relaxed);
+        let file_len = reader.len();
+        Self::Custom {
+            source_id,
+            reader,
+            file_len,
+        }
+    }
+
     pub(crate) fn open(file: Arc<File>, file_len: u64, mode: IoMode) -> io::Result<Self> {
         let source_id = NEXT_SOURCE_ID.fetch_add(1, Ordering::Relaxed);
         match mode {
@@ -181,7 +288,7 @@ impl BlockSource {
     #[inline(always)]
     pub(crate) fn id(&self) -> u64 {
         match self {
-            Self::File { source_id, .. } => *source_id,
+            Self::File { source_id, .. } | Self::Custom { source_id, .. } => *source_id,
             #[cfg(unix)]
             Self::Mmap { source_id, .. } => *source_id,
         }
@@ -190,7 +297,7 @@ impl BlockSource {
     #[inline(always)]
     pub(crate) fn file_len(&self) -> u64 {
         match self {
-            Self::File { file_len, .. } => *file_len,
+            Self::File { file_len, .. } | Self::Custom { file_len, .. } => *file_len,
             #[cfg(unix)]
             Self::Mmap { file_len, .. } => *file_len,
         }
@@ -199,7 +306,7 @@ impl BlockSource {
     #[inline(always)]
     pub(crate) fn is_mmap(&self) -> bool {
         match self {
-            Self::File { .. } => false,
+            Self::File { .. } | Self::Custom { .. } => false,
             #[cfg(unix)]
             Self::Mmap { .. } => true,
         }
@@ -226,17 +333,16 @@ impl BlockSource {
         }
         let target = (len - offset).min(dst.len() as u64) as usize;
         match self {
-            Self::File { file, .. } => {
-                let mut filled = 0usize;
-                while filled < target {
-                    let n = read_at_pos(file, offset + filled as u64, &mut dst[filled..target])?;
-                    if n == 0 {
-                        break;
-                    }
-                    filled += n;
-                }
-                Ok(filled)
-            }
+            Self::File { file, .. } => read_window_loop(
+                target,
+                |off, buf| read_at_pos(file, offset + off as u64, buf),
+                dst,
+            ),
+            Self::Custom { reader, .. } => read_window_loop(
+                target,
+                |off, buf| reader.read_at(offset + off as u64, buf),
+                dst,
+            ),
             #[cfg(unix)]
             Self::Mmap { mapped, .. } => {
                 let start = offset as usize;
@@ -245,6 +351,62 @@ impl BlockSource {
                 Ok(target)
             }
         }
+    }
+}
+
+#[inline]
+fn read_window_loop<F>(target: usize, mut read_chunk: F, dst: &mut [u8]) -> io::Result<usize>
+where
+    F: FnMut(usize, &mut [u8]) -> io::Result<usize>,
+{
+    let mut filled = 0usize;
+    while filled < target {
+        let n = match read_chunk(filled, &mut dst[filled..target]) {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    Ok(filled)
+}
+
+/// Synchronous `Read + Seek` cursor over a [`BlockSource`] for reading BAM headers from any [`ReadAt`].
+pub(crate) struct ReadAtCursor {
+    source: BlockSource,
+    pos: u64,
+}
+
+impl ReadAtCursor {
+    pub(crate) fn new(source: BlockSource) -> Self {
+        Self { source, pos: 0 }
+    }
+}
+
+impl Read for ReadAtCursor {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.source.read_window(self.pos, buf)?;
+        self.pos = self.pos.saturating_add(n as u64);
+        Ok(n)
+    }
+}
+
+impl Seek for ReadAtCursor {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let len = self.source.file_len();
+        let next = match pos {
+            SeekFrom::Start(off) => Some(off),
+            SeekFrom::Current(delta) => self.pos.checked_add_signed(delta),
+            SeekFrom::End(delta) => len.checked_add_signed(delta),
+        }
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "seek before start of stream")
+        })?;
+        self.pos = next;
+        Ok(self.pos)
     }
 }
 
@@ -545,6 +707,16 @@ impl BlockStream {
         filter: RecordFilter,
     ) -> io::Result<Self> {
         let source = BlockSource::open(file, file_len, io_mode)?;
+        Self::from_source(source, verify_crc, filter, None, None, None)
+    }
+
+    /// Creates a new reusable stream over any pluggable [`ReadAt`] source.
+    pub fn from_read_at(
+        reader: Arc<dyn ReadAt>,
+        verify_crc: bool,
+        filter: RecordFilter,
+    ) -> io::Result<Self> {
+        let source = BlockSource::from_custom(reader);
         Self::from_source(source, verify_crc, filter, None, None, None)
     }
 
@@ -1242,7 +1414,7 @@ impl BlockStream {
                     self.verify_crc,
                 )?
             }
-            BlockSource::File { .. } => {
+            BlockSource::File { .. } | BlockSource::Custom { .. } => {
                 let buf_off = (coffset - self.comp_file_pos) as usize;
                 let slice = &self.comp_buf[buf_off..self.comp_valid];
                 inflate_bgzf_slice(

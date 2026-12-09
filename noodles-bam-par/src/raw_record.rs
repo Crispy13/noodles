@@ -14,7 +14,11 @@ use crate::{
     RecordRefExt,
     aux::{AuxValueRef, find_aux_float, find_aux_int, find_aux_raw, find_aux_str},
     block_stream::validate_bam_record_bounds,
-    ext::{alignment_span_fast_raw, decode_bam_sequence_into, decode_bam_sequence_string_into},
+    ext::{
+        alignment_span_fast_raw, decode_bam_quality_ascii_into,
+        decode_bam_quality_ascii_string_into, decode_bam_sequence_into,
+        decode_bam_sequence_string_into, query_alignment_span_fast_raw,
+    },
     filter::RecordFilter,
 };
 
@@ -102,10 +106,59 @@ impl RawRecord {
         (packed, l_seq)
     }
 
+    #[inline(always)]
+    fn raw_quality_scores(&self) -> &[u8] {
+        if self.0.len() < 32 {
+            return &[];
+        }
+        let l_read_name = usize::from(self.0[8]);
+        let n_cigar_op = usize::from(u16::from_le_bytes([self.0[12], self.0[13]]));
+        let l_seq = i32::from_le_bytes([self.0[16], self.0[17], self.0[18], self.0[19]]);
+        if l_seq <= 0 {
+            return &[];
+        }
+        let l_seq = l_seq as usize;
+        let qual_start = 32 + l_read_name + n_cigar_op * 4 + l_seq.div_ceil(2);
+        let qual = self.0.get(qual_start..qual_start + l_seq).unwrap_or(&[]);
+        if qual.iter().all(|&b| b == 0xff) {
+            &[]
+        } else {
+            qual
+        }
+    }
+
     /// Validates and clones raw BAM record bytes into an owned [`RawRecord`].
     pub fn from_raw_bytes(bytes: &[u8]) -> io::Result<Self> {
         validate_bam_record_bounds(bytes)?;
         Ok(Self(bytes.to_vec()))
+    }
+
+    /// Encodes any [`noodles_sam::alignment::Record`] into a validated [`RawRecord`].
+    pub fn from_alignment_record(
+        header: &sam::Header,
+        record: &dyn sam::alignment::Record,
+    ) -> io::Result<Self> {
+        use sam::alignment::io::Write as _;
+
+        let mut framed = Vec::with_capacity(128);
+        let mut writer = bam::io::Writer::from(&mut framed);
+        writer.write_alignment_record(header, record)?;
+        if framed.len() < 4 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "encoded BAM record missing block_size",
+            ));
+        }
+        let block_size = u32::from_le_bytes([framed[0], framed[1], framed[2], framed[3]]) as usize;
+        if framed.len() != 4 + block_size {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "encoded BAM record block_size mismatch",
+            ));
+        }
+        let payload = framed.split_off(4);
+        validate_bam_record_bounds(&payload)?;
+        Ok(Self(payload))
     }
 
     /// Reuses an existing buffer to store a copy of validated raw BAM record bytes.
@@ -143,21 +196,15 @@ impl RawRecord {
         RecordRef::new(&self.0).unwrap_or_else(Self::fallback_record_ref)
     }
 
+    /// Decodes this raw record into an existing [`noodles_bam::Record`], reusing its buffer.
+    pub fn read_into_bam_record(&self, dst: &mut Record) -> io::Result<()> {
+        raw_bytes_into_bam_record(&self.0, dst)
+    }
+
     /// Converts into an owned [`noodles_bam::Record`] via single binary framing read (no field decode/re-encode).
     pub fn to_bam_record(&self) -> io::Result<Record> {
-        let len_u32 = u32::try_from(self.0.len()).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidData, "BAM record exceeds u32::MAX")
-        })?;
         let mut rec = Record::default();
-        let chain = Cursor::new(len_u32.to_le_bytes()).chain(Cursor::new(self.0.as_slice()));
-        let mut reader = bam::io::Reader::from(chain);
-        let n = reader.read_record(&mut rec)?;
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "empty BAM raw record",
-            ));
-        }
+        self.read_into_bam_record(&mut rec)?;
         Ok(rec)
     }
 
@@ -242,6 +289,17 @@ impl RecordRefExt for RawRecord {
     }
 
     #[inline]
+    fn query_alignment_span_fast(&self) -> io::Result<Option<usize>> {
+        if self.0.len() < 32 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "BAM record shorter than 32 bytes",
+            ));
+        }
+        query_alignment_span_fast_raw(&self.0)
+    }
+
+    #[inline]
     fn alignment_end_fast(&self) -> Option<io::Result<Position>> {
         self.as_record_ref().alignment_end_fast()
     }
@@ -282,4 +340,30 @@ impl RecordRefExt for RawRecord {
         let (packed, l_seq) = self.raw_packed_sequence();
         decode_bam_sequence_string_into(packed, l_seq, dst);
     }
+
+    #[inline]
+    fn decode_quality_ascii_into(&self, dst: &mut Vec<u8>) {
+        decode_bam_quality_ascii_into(self.raw_quality_scores(), dst);
+    }
+
+    #[inline]
+    fn decode_quality_ascii_string_into(&self, dst: &mut String) {
+        decode_bam_quality_ascii_string_into(self.raw_quality_scores(), dst);
+    }
+}
+
+#[inline]
+pub(crate) fn raw_bytes_into_bam_record(raw: &[u8], dst: &mut Record) -> io::Result<()> {
+    let len_u32 = u32::try_from(raw.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "BAM record exceeds u32::MAX"))?;
+    let chain = Cursor::new(len_u32.to_le_bytes()).chain(Cursor::new(raw));
+    let mut reader = bam::io::Reader::from(chain);
+    let n = reader.read_record(dst)?;
+    if n == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "empty BAM raw record",
+        ));
+    }
+    Ok(())
 }
