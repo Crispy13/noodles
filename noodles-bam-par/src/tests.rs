@@ -8439,7 +8439,7 @@ fn test_read_at_stream_reader_ordered_regions_pipelines_and_pull_iters() -> io::
 mod stream_pipeline {
     use super::*;
     use crate::{
-        RecordRefExt,
+        RecordRefExt, StreamReaderBuilder,
         writer::{BGZF_EOF, compress_bgzf_block, parse_compression_level},
     };
     use std::{
@@ -9027,5 +9027,2161 @@ mod stream_pipeline {
         rx.recv_timeout(Duration::from_secs(120))
             .expect("deadlock: StreamReader inside pool.install did not finish")
             .unwrap();
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Error paths, malformed framing and builder/Debug coverage
+    // -----------------------------------------------------------------------------------------
+
+    /// Fails with `kind` once `fail_at` bytes were served (or serves EOF if the data ends first).
+    struct FailingRead<'a> {
+        data: &'a [u8],
+        pos: usize,
+        fail_at: usize,
+        max_chunk: usize,
+        kind: io::ErrorKind,
+    }
+    impl io::Read for FailingRead<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.pos >= self.fail_at {
+                return Err(io::Error::new(self.kind, "injected read failure"));
+            }
+            let end = self.data.len().min(self.fail_at);
+            if self.pos >= end || buf.is_empty() {
+                return Ok(0);
+            }
+            let take = (end - self.pos).min(buf.len()).min(self.max_chunk);
+            buf[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
+            self.pos += take;
+            Ok(take)
+        }
+    }
+
+    /// Returns `Interrupted` before every real read.
+    struct InterruptingRead<'a> {
+        data: &'a [u8],
+        pos: usize,
+        flip: bool,
+        interrupts: usize,
+    }
+    impl io::Read for InterruptingRead<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.flip = !self.flip;
+            if self.flip {
+                self.interrupts += 1;
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            let take = (self.data.len() - self.pos).min(buf.len()).min(11);
+            buf[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
+            self.pos += take;
+            Ok(take)
+        }
+    }
+
+    /// Records of `fx` that end at or before uncompressed offset `limit`.
+    fn records_before(fx: &Fixture, limit: usize) -> usize {
+        fx.records.iter().filter(|&&(_, e)| e <= limit).count()
+    }
+
+    /// Rebuilds a standard BGZF `frame` with extra subfields placed before and after `BC`.
+    fn reframe_with_extra(frame: &[u8], before: &[u8], after: &[u8]) -> Vec<u8> {
+        let payload = &frame[18..frame.len() - 8];
+        let trailer = &frame[frame.len() - 8..];
+        let xlen = before.len() + 6 + after.len();
+        let total = 12 + xlen + payload.len() + 8;
+        let bsize = u16::try_from(total - 1).unwrap();
+        let mut v = Vec::with_capacity(total);
+        v.extend_from_slice(&frame[..10]);
+        v.extend_from_slice(&u16::try_from(xlen).unwrap().to_le_bytes());
+        v.extend_from_slice(before);
+        v.extend_from_slice(b"BC\x02\x00");
+        v.extend_from_slice(&bsize.to_le_bytes());
+        v.extend_from_slice(after);
+        v.extend_from_slice(payload);
+        v.extend_from_slice(trailer);
+        v
+    }
+
+    /// An 18-byte BGZF header with the given `XLEN` and 6 extra bytes `extra6`.
+    fn header18(xlen: u16, extra6: [u8; 6]) -> Vec<u8> {
+        let mut v = vec![0x1f, 0x8b, 0x08, 0x04, 0, 0, 0, 0, 0, 0xff];
+        v.extend_from_slice(&xlen.to_le_bytes());
+        v.extend_from_slice(&extra6);
+        v
+    }
+
+    fn splice_frame(bytes: &[u8], frames: &[(usize, usize)], k: usize, repl: &[u8]) -> Vec<u8> {
+        let mut v = bytes[..frames[k].0].to_vec();
+        v.extend_from_slice(repl);
+        v.extend_from_slice(&bytes[frames[k].1..]);
+        v
+    }
+
+    #[test]
+    fn test_stream_reader_read_error_mid_stream_propagates_in_order() -> io::Result<()> {
+        let fx = Fixture::new()?;
+        let expected = fx.expected(RecordFilter::all());
+        let bytes = bgzf_from(&fx.uncompressed, 8_000);
+        let frames = frame_spans(&bytes);
+        let n = frames.len();
+        let total = fx.uncompressed.len();
+
+        // k = failing frame index (n = failure exactly where EOF was expected).
+        for k in [5usize, n / 2, n - 3, n - 1, n] {
+            for d in [0usize, 7, 17, 18, 40] {
+                let in_range = frames.get(k).is_some_and(|f| f.0 + d < f.1);
+                if !in_range && !(k == n && d == 0) {
+                    continue;
+                }
+                let fail_at = frames.get(k).map_or(bytes.len(), |f| f.0) + d;
+                for (batch_blocks, read_ahead, max_chunk) in
+                    [(1usize, 1usize, usize::MAX), (3, 3, 1_000), (64, 2, 13)]
+                {
+                    let ctx = format!("k={k} d={d} bb={batch_blocks} ra={read_ahead}");
+                    let mut sr = StreamReader::builder()
+                        .threads(2)
+                        .batch_blocks(batch_blocks)
+                        .read_ahead_batches(read_ahead)
+                        .build(FailingRead {
+                            data: &bytes,
+                            pos: 0,
+                            fail_at,
+                            max_chunk,
+                            kind: io::ErrorKind::ConnectionReset,
+                        })?;
+                    let (got, err) = collect_until_err(&mut sr);
+                    let err = err.unwrap_or_else(|| panic!("{ctx}: expected the read error"));
+                    assert_eq!(err.kind(), io::ErrorKind::ConnectionReset, "{ctx}: {err}");
+                    assert_eq!(err.to_string(), "injected read failure", "{ctx}");
+                    // Everything inflated from the frames before the failure arrives first, in
+                    // order, and nothing after the error.
+                    let want = records_before(&fx, (k * 8_000).min(total));
+                    assert_eq!(got.len(), want, "{ctx}");
+                    assert!(got[..] == expected[..want], "{ctx}");
+                    assert!(sr.raw_records().next().is_none(), "{ctx}");
+                }
+            }
+        }
+
+        // Failures while the header is being read surface from `build`.
+        for fail_at in [0usize, 5, 17, 18, 25, 60] {
+            let err = StreamReader::new(FailingRead {
+                data: &bytes,
+                pos: 0,
+                fail_at,
+                max_chunk: 9,
+                kind: io::ErrorKind::TimedOut,
+            })
+            .map(|_| ())
+            .unwrap_err();
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::TimedOut,
+                "fail_at={fail_at}: {err}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_stream_reader_interrupted_reads_are_retried() -> io::Result<()> {
+        let fx = Fixture::new()?;
+        let bytes = bgzf_from(&fx.uncompressed, 20_000);
+        let mut sr =
+            StreamReader::builder()
+                .threads(2)
+                .batch_blocks(2)
+                .build(InterruptingRead {
+                    data: &bytes,
+                    pos: 0,
+                    flip: false,
+                    interrupts: 0,
+                })?;
+        assert!(collect_cb(&mut sr)? == fx.expected(RecordFilter::all()));
+        assert!(sr.into_inner().interrupts > 100);
+        Ok(())
+    }
+
+    #[test]
+    fn test_stream_reader_truncated_or_malformed_header_errors() -> io::Result<()> {
+        let fx = Fixture::new()?;
+        let header_len = fx.records[0].0;
+        let good = bgzf_from(&fx.uncompressed, 8_000);
+        let frames = frame_spans(&good);
+
+        let build_err = |bytes: &[u8]| -> io::Error {
+            StreamReader::new(Cursor::new(bytes.to_vec()))
+                .map(|_| ())
+                .expect_err("build must fail")
+        };
+
+        // Empty input and BGZF headers cut short.
+        assert_eq!(build_err(&[]).kind(), io::ErrorKind::UnexpectedEof);
+        for cut in [1usize, 5, 17] {
+            let err = build_err(&good[..cut]);
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof, "cut={cut}");
+            assert!(err.to_string().contains("truncated BGZF header"), "{err}");
+        }
+        // Cut inside the extra field (non-standard XLEN) and inside the compressed body.
+        let wide = reframe_with_extra(&good[..frames[0].1], b"XX\x04\x00abcd", b"");
+        for cut in [19usize, 22, wide.len() - 1] {
+            let err = build_err(&wide[..cut]);
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof, "cut={cut}");
+        }
+        for cut in [19usize, 40, frames[0].1 - 9, frames[0].1 - 1] {
+            assert_eq!(
+                build_err(&good[..cut]).kind(),
+                io::ErrorKind::UnexpectedEof,
+                "cut={cut}"
+            );
+        }
+
+        // A valid BGZF stream whose BAM header is cut short or wrong.
+        let bam_prefix = |n: usize| bgzf_from(&fx.uncompressed[..n], 65_280);
+        for n in [0usize, 3, 4, 7, 8] {
+            let err = build_err(&bam_prefix(n));
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof, "n={n}: {err}");
+        }
+        // Cut inside the SAM text / reference dictionary: an error, never a panic or a hang.
+        for n in [20usize, header_len - 1] {
+            let err = build_err(&bam_prefix(n));
+            assert!(
+                matches!(
+                    err.kind(),
+                    io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData
+                ),
+                "n={n}: {err}"
+            );
+        }
+        let mut bad_magic = fx.uncompressed[..header_len].to_vec();
+        bad_magic[..4].copy_from_slice(b"SAM\x01");
+        assert_eq!(
+            build_err(&bgzf_from(&bad_magic, 65_280)).kind(),
+            io::ErrorKind::InvalidData
+        );
+        let mut no_text_ref = fx.uncompressed[..header_len].to_vec();
+        no_text_ref[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(StreamReader::new(Cursor::new(bgzf_from(&no_text_ref, 65_280))).is_err());
+
+        // Malformed first BGZF frames are reported by `build`.
+        let rest = &good[frames[0].1..];
+        let with_first = |frame: Vec<u8>| -> io::Error {
+            let mut v = frame;
+            v.extend_from_slice(rest);
+            build_err(&v)
+        };
+        let err = with_first(
+            b"\x1f\x8b\x08\x08"
+                .iter()
+                .copied()
+                .chain([0u8; 20])
+                .collect(),
+        );
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("invalid BGZF header"), "{err}");
+        let err = with_first(header18(6, *b"XX\x02\x00\x1b\x00"));
+        assert!(err.to_string().contains("missing BC subfield"), "{err}");
+        let err = with_first(header18(0xFFFF, [0; 6]));
+        assert!(err.to_string().contains("invalid BGZF XLEN"), "{err}");
+        let err = with_first(header18(6, *b"BC\x02\x00\x0a\x00"));
+        assert!(err.to_string().contains("invalid BGZF BSIZE"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn test_stream_reader_malformed_bgzf_frames_mid_stream() -> io::Result<()> {
+        let fx = Fixture::new()?;
+        let expected = fx.expected(RecordFilter::all());
+        let bytes = bgzf_from(&fx.uncompressed, 8_000);
+        let frames = frame_spans(&bytes);
+        let k = frames.len() - 8;
+        let want = records_before(&fx, k * 8_000);
+        assert!(want > 0 && want < expected.len());
+
+        // (name, replacement for frame k, expected message part, expected kind)
+        let cases: Vec<(&str, Vec<u8>, &str, io::ErrorKind)> = vec![
+            (
+                "missing BC (XLEN=6, wrong ID)",
+                header18(6, *b"XX\x02\x00\x1b\x00"),
+                "missing BC subfield",
+                io::ErrorKind::InvalidData,
+            ),
+            (
+                "BC with SLEN != 2",
+                header18(6, *b"BC\x03\x00\x1b\x00"),
+                "missing BC subfield",
+                io::ErrorKind::InvalidData,
+            ),
+            (
+                "no extra field (XLEN=0)",
+                header18(0, [0x41; 6]),
+                "missing BC subfield",
+                io::ErrorKind::InvalidData,
+            ),
+            (
+                "XLEN too large",
+                header18(0xFFFF, [0; 6]),
+                "invalid BGZF XLEN",
+                io::ErrorKind::InvalidData,
+            ),
+            (
+                "XLEN just over the limit",
+                header18(65_517, [0; 6]),
+                "invalid BGZF XLEN",
+                io::ErrorKind::InvalidData,
+            ),
+            (
+                "BSIZE smaller than the header",
+                header18(6, *b"BC\x02\x00\x0a\x00"),
+                "invalid BGZF BSIZE",
+                io::ErrorKind::InvalidData,
+            ),
+            (
+                "bad gzip magic",
+                {
+                    let mut f = bytes[frames[k].0..frames[k].1].to_vec();
+                    f[1] = 0x8c;
+                    f
+                },
+                "invalid BGZF header",
+                io::ErrorKind::InvalidData,
+            ),
+            (
+                "ISIZE above 64 KiB",
+                {
+                    let mut f = bytes[frames[k].0..frames[k].1].to_vec();
+                    let l = f.len();
+                    f[l - 4..].copy_from_slice(&65_537u32.to_le_bytes());
+                    f
+                },
+                "exceeds 64 KiB",
+                io::ErrorKind::InvalidData,
+            ),
+        ];
+        for (name, repl, msg, kind) in cases {
+            let bad = splice_frame(&bytes, &frames, k, &repl);
+            for (batch_blocks, read_ahead) in [(1usize, 1usize), (4, 3), (64, 2)] {
+                let ctx = format!("{name} bb={batch_blocks} ra={read_ahead}");
+                let mut sr = StreamReader::builder()
+                    .threads(2)
+                    .batch_blocks(batch_blocks)
+                    .read_ahead_batches(read_ahead)
+                    .build(Cursor::new(&bad))?;
+                let (got, err) = collect_until_err(&mut sr);
+                let err = err.unwrap_or_else(|| panic!("{ctx}: expected an error"));
+                assert_eq!(err.kind(), kind, "{ctx}: {err}");
+                assert!(err.to_string().contains(msg), "{ctx}: {err}");
+                // Frame-level errors are detected at read time, so every record from the frames
+                // before it is delivered first.
+                if !name.starts_with("ISIZE") {
+                    assert_eq!(got.len(), want, "{ctx}");
+                }
+                assert!(got[..] == expected[..got.len()], "{ctx}");
+            }
+        }
+
+        // Truncated tails: partial header, partial extra, partial body.
+        let wide = reframe_with_extra(&bytes[frames[k].0..frames[k].1], b"XX\x04\x00abcd", b"");
+        let tails: Vec<(&str, Vec<u8>)> = vec![
+            (
+                "cut in header",
+                bytes[frames[k].0..frames[k].0 + 10].to_vec(),
+            ),
+            ("cut at 17", bytes[frames[k].0..frames[k].0 + 17].to_vec()),
+            ("cut in body", bytes[frames[k].0..frames[k].1 - 5].to_vec()),
+            ("cut in wide extra", wide[..20].to_vec()),
+            ("cut in wide body", wide[..wide.len() - 3].to_vec()),
+        ];
+        for (name, tail) in tails {
+            let mut data = bytes[..frames[k].0].to_vec();
+            data.extend_from_slice(&tail);
+            for (batch_blocks, read_ahead) in [(1usize, 1usize), (5, 3)] {
+                let ctx = format!("{name} bb={batch_blocks} ra={read_ahead}");
+                let mut sr = StreamReader::builder()
+                    .threads(2)
+                    .batch_blocks(batch_blocks)
+                    .read_ahead_batches(read_ahead)
+                    .build(Cursor::new(&data))?;
+                let (got, err) = collect_until_err(&mut sr);
+                let err = err.unwrap_or_else(|| panic!("{ctx}: expected an error"));
+                assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof, "{ctx}: {err}");
+                assert_eq!(got.len(), want, "{ctx}");
+                assert!(got[..] == expected[..want], "{ctx}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_stream_reader_non_standard_extra_field_layouts() -> io::Result<()> {
+        let fx = Fixture::new()?;
+        let expected = fx.expected(RecordFilter::all());
+        let bytes = bgzf_from(&fx.uncompressed, 8_000);
+        let frames = frame_spans(&bytes);
+
+        // (before BC, after BC): XLEN != 6 with BC in first, middle and last position, with
+        // empty, odd-sized and larger unknown subfields.
+        let layouts: [(&[u8], &[u8]); 6] = [
+            (b"XX\x02\x00ab", b""),
+            (b"", b"ZZ\x03\x00xyz"),
+            (b"AA\x00\x00", b"BB\x01\x00c"),
+            (b"XX\x04\x00abcd", b"Yy\x00\x00"),
+            (b"QQ\x00\x00", b""), // zero-length subfield
+            (b"\x00\x00\x08\x00abcdefgh", b"\x01\x02\x00\x00"),
+        ];
+        for (idx, (before, after)) in layouts.into_iter().enumerate() {
+            // Every frame (including the one carrying the BAM header) re-framed.
+            let mut all = Vec::new();
+            let mut all_ends = Vec::new();
+            for &(s, e) in &frames {
+                all.extend_from_slice(&reframe_with_extra(&bytes[s..e], before, after));
+                all_ends.push(all.len());
+            }
+            // Only one mid-stream frame re-framed, the rest standard.
+            let mid = splice_frame(
+                &bytes,
+                &frames,
+                frames.len() / 2,
+                &reframe_with_extra(
+                    &bytes[frames[frames.len() / 2].0..frames[frames.len() / 2].1],
+                    before,
+                    after,
+                ),
+            );
+            for (name, data) in [("all", &all), ("mid", &mid)] {
+                for (batch_blocks, read_ahead) in [(1usize, 1usize), (3, 3), (64, 2)] {
+                    let ctx = format!("layout={idx} {name} bb={batch_blocks} ra={read_ahead}");
+                    let mut sr = StreamReader::builder()
+                        .threads(2)
+                        .batch_blocks(batch_blocks)
+                        .read_ahead_batches(read_ahead)
+                        .build(TinyReads {
+                            slice: data,
+                            pos: 0,
+                            step: 0,
+                        })?;
+                    assert!(collect_cb(&mut sr)? == expected, "{ctx}");
+                }
+            }
+            // CRC is still verified for re-framed blocks.
+            let late = frames.len() - 6;
+            let mut bad = all.clone();
+            bad[all_ends[late] - 8] ^= 0xFF;
+            let mut sr = StreamReader::builder()
+                .threads(2)
+                .build(Cursor::new(&bad))?;
+            let (_, err) = collect_until_err(&mut sr);
+            assert!(
+                err.is_some_and(|e| e.to_string().contains("CRC32")),
+                "layout={idx}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_stream_reader_corrupt_record_framing_errors() -> io::Result<()> {
+        let fx = Fixture::new()?;
+        let expected = fx.expected(RecordFilter::all());
+        let header_len = fx.records[0].0;
+        let header = &fx.uncompressed[..header_len];
+        let run = |data: &[u8],
+                   chunk: usize,
+                   bb: usize|
+         -> io::Result<(Vec<Vec<u8>>, Option<io::Error>)> {
+            let bytes = bgzf_from(data, chunk);
+            let mut sr = StreamReader::builder()
+                .threads(2)
+                .batch_blocks(bb)
+                .read_ahead_batches(2)
+                .build(Cursor::new(bytes))?;
+            Ok(collect_until_err(&mut sr))
+        };
+
+        // Garbage right behind the header, in the same block (seeds the header pseudo-batch).
+        let mut bad_bounds = Vec::new();
+        bad_bounds.extend_from_slice(&32u32.to_le_bytes());
+        bad_bounds.extend_from_slice(&[0u8; 32]);
+        bad_bounds[4 + 8] = 200; // l_read_name far beyond the record
+        let tails: Vec<(&str, Vec<u8>, io::ErrorKind, &str)> = vec![
+            (
+                "bs=10 complete",
+                [10u32.to_le_bytes().to_vec(), vec![0u8; 10]].concat(),
+                io::ErrorKind::InvalidData,
+                "smaller than 32-byte header",
+            ),
+            (
+                "bs=u32::MAX",
+                [u32::MAX.to_le_bytes().to_vec(), vec![0u8; 40]].concat(),
+                io::ErrorKind::InvalidData,
+                "invalid BAM record block_size",
+            ),
+            ("bad bounds", bad_bounds, io::ErrorKind::InvalidData, ""),
+            (
+                "bs=1000 but only 10 bytes follow",
+                [1000u32.to_le_bytes().to_vec(), vec![0u8; 10]].concat(),
+                io::ErrorKind::UnexpectedEof,
+                "truncated BAM record",
+            ),
+            (
+                "2 stray bytes",
+                vec![1, 2],
+                io::ErrorKind::UnexpectedEof,
+                "truncated BAM record",
+            ),
+        ];
+        for (name, tail, kind, msg) in tails {
+            let data = [header, tail.as_slice()].concat();
+            let (got, err) = run(&data, 65_280, 2)?;
+            let err = err.unwrap_or_else(|| panic!("{name}: expected an error"));
+            assert_eq!(err.kind(), kind, "{name}: {err}");
+            assert!(err.to_string().contains(msg), "{name}: {err}");
+            assert!(got.is_empty(), "{name}");
+        }
+
+        // Records whose size prefix / body straddles the header-block boundary, so completing the
+        // carried-over partial record fails.
+        let straddle: Vec<(&str, Vec<u8>, Vec<u8>, &str)> = vec![
+            (
+                "prefix ff ff | ff ff",
+                vec![0xff, 0xff],
+                [vec![0xff, 0xff], vec![0; 40]].concat(),
+                "invalid BAM record block_size",
+            ),
+            (
+                "bs=20 split after 2 bytes",
+                vec![20, 0],
+                [vec![0, 0], vec![0; 20]].concat(),
+                "smaller than 32-byte header",
+            ),
+            (
+                "bs=20 split after 10 bytes",
+                [20u32.to_le_bytes().to_vec(), vec![0; 6]].concat(),
+                vec![0; 14],
+                "smaller than 32-byte header",
+            ),
+        ];
+        for (name, first, second, msg) in straddle {
+            let mut comp = libdeflater::Compressor::new(parse_compression_level(3).unwrap());
+            let mut blk = Vec::new();
+            let mut bytes = Vec::new();
+            for part in [[header, first.as_slice()].concat(), second] {
+                compress_bgzf_block(&mut comp, &part, &mut blk).unwrap();
+                bytes.extend_from_slice(&blk);
+            }
+            bytes.extend_from_slice(&BGZF_EOF);
+            for bb in [1usize, 2] {
+                let mut sr = StreamReader::builder()
+                    .threads(2)
+                    .batch_blocks(bb)
+                    .build(Cursor::new(&bytes))?;
+                let (got, err) = collect_until_err(&mut sr);
+                let err = err.unwrap_or_else(|| panic!("{name}: expected an error"));
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{name}: {err}");
+                assert!(err.to_string().contains(msg), "{name}: {err}");
+                assert!(got.is_empty());
+            }
+        }
+
+        // Corrupt a late record in an otherwise valid stream, with several block layouts so the
+        // damaged prefix both sits inside a batch and straddles batch boundaries.
+        let idx = fx.records.len() - 10;
+        let rec_start = fx.records[idx].0;
+        let patches: Vec<(&str, usize, Vec<u8>, io::ErrorKind)> = vec![
+            (
+                "bs=u32::MAX",
+                rec_start,
+                u32::MAX.to_le_bytes().to_vec(),
+                io::ErrorKind::InvalidData,
+            ),
+            (
+                "bs=3",
+                rec_start,
+                3u32.to_le_bytes().to_vec(),
+                io::ErrorKind::InvalidData,
+            ),
+            (
+                "bs=31",
+                rec_start,
+                31u32.to_le_bytes().to_vec(),
+                io::ErrorKind::InvalidData,
+            ),
+            (
+                "l_read_name=255",
+                rec_start + 4 + 8,
+                vec![255],
+                io::ErrorKind::InvalidData,
+            ),
+            (
+                "l_seq huge",
+                rec_start + 4 + 16,
+                0x7fff_fff0u32.to_le_bytes().to_vec(),
+                io::ErrorKind::InvalidData,
+            ),
+            (
+                "bs=100MB never completes",
+                rec_start,
+                100_000_000u32.to_le_bytes().to_vec(),
+                io::ErrorKind::UnexpectedEof,
+            ),
+        ];
+        for (name, at, patch, kind) in patches {
+            let mut data = fx.uncompressed.clone();
+            data[at..at + patch.len()].copy_from_slice(&patch);
+            for (chunk, bb) in [
+                (65_280usize, 1usize),
+                (8_000, 2),
+                (8_000, 7),
+                (97, 5),
+                (rec_start % 8_000 + 3, 1),
+            ] {
+                let ctx = format!("{name} chunk={chunk} bb={bb}");
+                let (got, err) = run(&data, chunk, bb)?;
+                let err = err.unwrap_or_else(|| panic!("{ctx}: expected an error"));
+                assert_eq!(err.kind(), kind, "{ctx}: {err}");
+                assert!(
+                    got.len() <= idx && got[..] == expected[..got.len()],
+                    "{ctx}"
+                );
+                if kind == io::ErrorKind::UnexpectedEof {
+                    assert_eq!(got.len(), idx, "{ctx}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_stream_reader_crc_verification_toggle() -> io::Result<()> {
+        let fx = Fixture::new()?;
+        let expected = fx.expected(RecordFilter::all());
+        let bytes = bgzf_from(&fx.uncompressed, 8_000);
+        let frames = frame_spans(&bytes);
+
+        // Corrupt only the stored CRC32 (data stays valid): header block and a late block.
+        for k in [0usize, frames.len() - 6] {
+            let mut bad = bytes.clone();
+            bad[frames[k].1 - 8] ^= 0x55;
+
+            let mut strict = match StreamReader::new(Cursor::new(&bad)) {
+                Ok(sr) => sr,
+                Err(e) => {
+                    assert_eq!(k, 0);
+                    assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+                    assert!(e.to_string().contains("CRC32"), "{e}");
+                    let sr = StreamReader::builder()
+                        .verify_crc(false)
+                        .build(Cursor::new(&bad))?;
+                    assert!(format!("{sr:?}").contains("verify_crc: false"));
+                    let mut sr = sr;
+                    assert!(collect_cb(&mut sr)? == expected);
+                    continue;
+                }
+            };
+            let (_, err) = collect_until_err(&mut strict);
+            let err = err.expect("CRC mismatch must be reported by default");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(err.to_string().contains("CRC32"), "{err}");
+
+            let mut lax = StreamReader::builder()
+                .verify_crc(false)
+                .threads(2)
+                .batch_blocks(3)
+                .build(Cursor::new(&bad))?;
+            assert!(collect_cb(&mut lax)? == expected, "k={k}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_stream_reader_pools_builder_options_and_debug() -> io::Result<()> {
+        let fx = Fixture::new()?;
+        let expected = fx.expected(RecordFilter::all());
+        let bytes = bgzf_from(&fx.uncompressed, 10_000);
+        let shared = pool(2);
+
+        // Global pool (no `threads`/`thread_pool`), private pools and a shared pool.
+        let builders: Vec<(&str, StreamReaderBuilder)> = vec![
+            ("default", StreamReaderBuilder::default()),
+            ("threads(1)", StreamReader::builder().threads(1)),
+            ("threads(0) clamps", StreamReader::builder().threads(0)),
+            (
+                "threads(4)",
+                StreamReader::builder().threads(4).batch_blocks(2),
+            ),
+            (
+                "thread_pool",
+                StreamReader::builder().thread_pool(Arc::clone(&shared)),
+            ),
+            (
+                "threads then pool",
+                StreamReader::builder()
+                    .threads(8)
+                    .thread_pool(Arc::clone(&shared)),
+            ),
+            (
+                "pool then threads",
+                StreamReader::builder()
+                    .thread_pool(Arc::clone(&shared))
+                    .threads(1),
+            ),
+            (
+                "batch_blocks(0) read_ahead(0)",
+                StreamReader::builder()
+                    .batch_blocks(0)
+                    .read_ahead_batches(0),
+            ),
+        ];
+        for (name, b) in builders {
+            let mut sr = b.build(Cursor::new(&bytes))?;
+            assert_eq!(sr.header(), &make_coord_sorted_header(), "{name}");
+            assert!(collect_cb(&mut sr)? == expected, "{name}");
+        }
+        let mut sr = StreamReader::new(Cursor::new(&bytes))?;
+        assert!(collect_cb(&mut sr)? == expected);
+
+        // Debug output reflects the clamped configuration and the stream position.
+        let mut sr = StreamReader::builder()
+            .batch_blocks(0)
+            .read_ahead_batches(0)
+            .filter(RecordFilter::mapped_primary())
+            .build(Cursor::new(&bytes))?;
+        let dbg = format!("{sr:?}");
+        for part in [
+            "StreamReader",
+            "verify_crc: true",
+            "batch_blocks: 1",
+            "read_ahead: 1",
+            "eof_reached: false",
+            "filter:",
+        ] {
+            assert!(dbg.contains(part), "{part} missing from {dbg}");
+        }
+        let _ = collect_cb(&mut sr)?;
+        let dbg = format!("{sr:?}");
+        assert!(dbg.contains("eof_reached: true"), "{dbg}");
+        assert!(
+            dbg.contains(&format!("stream_coffset: {}", bytes.len())),
+            "{dbg}"
+        );
+        let bdbg = format!(
+            "{:?}",
+            StreamReader::builder().threads(2).read_ahead_batches(5)
+        );
+        assert!(bdbg.contains("StreamReaderBuilder"), "{bdbg}");
+        assert!(bdbg.contains("read_ahead: Some(5)"), "{bdbg}");
+        assert!(bdbg.contains("threads: Some(2)"), "{bdbg}");
+        Ok(())
+    }
+
+    #[test]
+    fn test_stream_reader_pull_iterators_report_errors_then_stop() -> io::Result<()> {
+        let fx = Fixture::new()?;
+        let expected = fx.expected(RecordFilter::all());
+        let bytes = bgzf_from(&fx.uncompressed, 8_000);
+        let frames = frame_spans(&bytes);
+        let late = frames.len() - 6;
+        let mut bad = bytes.clone();
+        bad[frames[late].1 - 8] ^= 0xFF;
+        let mk = |data: &[u8]| {
+            StreamReader::builder()
+                .threads(2)
+                .batch_blocks(2)
+                .read_ahead_batches(2)
+                .build(Cursor::new(data.to_vec()))
+        };
+
+        // records(): owned bam::Record items, one Err, then None forever.
+        let mut sr = mk(&bad)?;
+        let mut it = sr.records();
+        let mut ok = 0usize;
+        let err = loop {
+            match it
+                .next()
+                .expect("error must precede the end of the iterator")
+            {
+                Ok(_) => ok += 1,
+                Err(e) => break e,
+            }
+        };
+        assert!(ok > 0 && ok < expected.len());
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(it.next().is_none() && it.next().is_none());
+
+        // raw_records(): same behavior, items are an exact prefix.
+        let mut sr = mk(&bad)?;
+        let mut got = Vec::new();
+        let mut it = sr.raw_records();
+        let err = loop {
+            match it.next().expect("error before end") {
+                Ok(r) => got.push(r.into_vec()),
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(got.len(), ok);
+        assert!(got[..] == expected[..got.len()]);
+        assert!(it.next().is_none());
+
+        // The `next_*_into` pull APIs and the callback APIs agree and stay finished.
+        let mut sr = mk(&bad)?;
+        let (mut raw, mut rec) = (RawRecord::default(), Record::default());
+        let mut n = 0usize;
+        let err = loop {
+            match sr.next_raw_record_into(&mut raw) {
+                Ok(true) => n += 1,
+                Ok(false) => panic!("error expected before the end"),
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(n, ok);
+        assert!(!sr.next_bam_record(&mut rec)?);
+        assert!(sr.for_each_raw_record(|_, _| Ok(())).is_ok());
+
+        let mut sr = mk(&bad)?;
+        let mut seen = 0usize;
+        let err = sr
+            .for_each_record(|_| {
+                seen += 1;
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(seen, ok);
+        assert!(sr.next_bam_record(&mut rec).is_ok_and(|b| !b));
+
+        // A callback error stops the iteration and is returned unchanged.
+        let mut sr = mk(&bytes)?;
+        let mut seen = 0usize;
+        let err = sr
+            .for_each_raw_record(|_, _| {
+                seen += 1;
+                if seen == 3 {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "stop here"));
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(
+            (err.kind(), err.to_string().as_str()),
+            (io::ErrorKind::Interrupted, "stop here")
+        );
+        assert_eq!(seen, 3);
+
+        // A stream error that hits while a record is still being stitched across batches.
+        let mut sr = StreamReader::builder()
+            .threads(2)
+            .batch_blocks(1)
+            .build(Cursor::new(&bad))?;
+        assert!(sr.records().any(|r| r.is_err()));
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// ParallelWriter / BGZF block encoder review tests (independent validation of the output)
+// ---------------------------------------------------------------------------------------------
+
+mod parallel_writer_suite {
+    use super::*;
+    use crate::{
+        ParallelWriterBuilder,
+        block_stream::MAX_BGZF_BLOCK_SIZE,
+        writer::{
+            BGZF_EOF, MAX_BGZF_UNCOMPRESSED_SIZE, compress_bgzf_block, compress_bgzf_slices,
+            parse_compression_level,
+        },
+    };
+    use std::{io::Read, sync::Mutex};
+
+    /// Bitwise-table CRC32 (IEEE), independent from `libdeflate` / `crc32fast`.
+    fn crc32_ref(data: &[u8]) -> u32 {
+        let mut table = [0u32; 256];
+        for (i, slot) in table.iter_mut().enumerate() {
+            let mut c = i as u32;
+            for _ in 0..8 {
+                c = if c & 1 != 0 {
+                    0xEDB8_8320 ^ (c >> 1)
+                } else {
+                    c >> 1
+                };
+            }
+            *slot = c;
+        }
+        !data
+            .iter()
+            .fold(!0u32, |c, &b| table[usize::from((c as u8) ^ b)] ^ (c >> 8))
+    }
+
+    /// Parses every BGZF block by hand (BSIZE, CRC32, ISIZE, framing) and returns the concatenated
+    /// uncompressed payload plus `(total_len, isize)` of each block.
+    fn parse_bgzf_strict(bytes: &[u8]) -> (Vec<u8>, Vec<(usize, usize)>) {
+        let mut data = Vec::new();
+        let mut blocks = Vec::new();
+        let mut dec = libdeflater::Decompressor::new();
+        let mut off = 0usize;
+        while off < bytes.len() {
+            let b = &bytes[off..];
+            assert!(b.len() >= 28, "truncated BGZF block at {off}");
+            assert_eq!(&b[..4], &[0x1f, 0x8b, 0x08, 0x04], "magic/CM/FLG at {off}");
+            assert_eq!(&b[4..8], &[0, 0, 0, 0], "MTIME at {off}");
+            assert_eq!(u16::from_le_bytes([b[10], b[11]]), 6, "XLEN at {off}");
+            assert_eq!(&b[12..16], b"BC\x02\x00", "BC subfield at {off}");
+            let total = usize::from(u16::from_le_bytes([b[16], b[17]])) + 1;
+            assert!(
+                total <= MAX_BGZF_BLOCK_SIZE,
+                "block {total} > 65,536 at {off}"
+            );
+            assert!(
+                total >= 28 && total <= b.len(),
+                "bad BSIZE {total} at {off}"
+            );
+            let crc = u32::from_le_bytes(b[total - 8..total - 4].try_into().unwrap());
+            let isize = u32::from_le_bytes(b[total - 4..total].try_into().unwrap()) as usize;
+            assert!(
+                isize <= MAX_BGZF_UNCOMPRESSED_SIZE,
+                "ISIZE {isize} at {off}"
+            );
+            if isize == 0 {
+                assert_eq!(crc, 0, "empty block CRC at {off}");
+                assert_eq!(&b[18..total - 8], &[0x03, 0x00], "empty block payload");
+            } else {
+                let mut out = vec![0u8; isize];
+                let n = dec
+                    .deflate_decompress(&b[18..total - 8], &mut out)
+                    .unwrap_or_else(|e| panic!("inflate failed at {off}: {e:?}"));
+                assert_eq!(n, isize, "inflated size at {off}");
+                assert_eq!(crc, crc32_ref(&out), "CRC32 at {off}");
+                data.extend_from_slice(&out);
+            }
+            blocks.push((total, isize));
+            off += total;
+        }
+        (data, blocks)
+    }
+
+    /// Strict block check plus the EOF-marker contract; returns the uncompressed payload.
+    fn assert_bgzf_well_formed(bytes: &[u8]) -> Vec<u8> {
+        assert!(bytes.ends_with(&BGZF_EOF), "missing 28-byte EOF block");
+        let (data, blocks) = parse_bgzf_strict(bytes);
+        let (eof, rest) = blocks.split_last().unwrap();
+        assert_eq!(*eof, (28, 0));
+        assert!(
+            rest.iter().all(|&(_, isize)| isize > 0),
+            "stray empty block"
+        );
+        data
+    }
+
+    /// Splits an uncompressed BAM into `(header_len, raw records without block_size)`.
+    fn split_bam(unc: &[u8]) -> (usize, Vec<Vec<u8>>) {
+        let u32_at = |o: usize| u32::from_le_bytes(unc[o..o + 4].try_into().unwrap()) as usize;
+        assert_eq!(&unc[..4], b"BAM\x01");
+        let mut off = 8 + u32_at(4);
+        let n_ref = u32_at(off);
+        off += 4;
+        for _ in 0..n_ref {
+            off += 4 + u32_at(off) + 4;
+        }
+        let header_len = off;
+        let mut records = Vec::new();
+        while off < unc.len() {
+            let bs = u32_at(off);
+            records.push(unc[off + 4..off + 4 + bs].to_vec());
+            off += 4 + bs;
+        }
+        assert_eq!(off, unc.len());
+        (header_len, records)
+    }
+
+    fn raw_of(header: &sam::Header, recs: &[RecordBuf]) -> io::Result<Vec<Vec<u8>>> {
+        recs.iter()
+            .map(|r| RawRecord::from_alignment_record(header, r).map(RawRecord::into_vec))
+            .collect()
+    }
+
+    /// Validates `bytes` with the hand-written parser, stock `noodles_bam::io::Reader`,
+    /// `ParallelReader::from_source_unindexed` and `StreamReader`; all must yield `expected`.
+    fn assert_all_readers_agree(
+        bytes: &[u8],
+        header: &sam::Header,
+        expected: &[Vec<u8>],
+        ctx: &str,
+    ) -> io::Result<()> {
+        let (_, got) = split_bam(&assert_bgzf_well_formed(bytes));
+        assert!(got == expected, "{ctx}: hand parser records differ");
+
+        let mut stock = noodles_bam::io::Reader::new(Cursor::new(bytes));
+        let hdr = stock.read_header()?;
+        assert_eq!(&hdr, header, "{ctx}");
+        let mut rec = Record::default();
+        let mut n = 0usize;
+        while stock.read_record(&mut rec)? != 0 {
+            let raw = RawRecord::from_alignment_record(&hdr, &rec)?;
+            assert!(
+                raw.as_bytes() == expected[n].as_slice(),
+                "{ctx}: stock rec {n}"
+            );
+            n += 1;
+        }
+        assert_eq!(n, expected.len(), "{ctx}");
+
+        let pr =
+            ParallelReader::from_source_unindexed(Arc::new(bytes.to_vec()) as Arc<dyn ReadAt>)?;
+        assert_eq!(pr.header(), header, "{ctx}");
+        let par: Vec<Vec<u8>> = pr
+            .raw_records()?
+            .map(|r| r.map(RawRecord::into_vec))
+            .collect::<io::Result<_>>()?;
+        assert!(par == expected, "{ctx}: ParallelReader");
+
+        let mut sr = StreamReader::builder()
+            .threads(2)
+            .build(Cursor::new(bytes))?;
+        assert_eq!(sr.header(), header, "{ctx}");
+        let streamed: Vec<Vec<u8>> = sr
+            .raw_records()
+            .map(|r| r.map(RawRecord::into_vec))
+            .collect::<io::Result<_>>()?;
+        assert!(streamed == expected, "{ctx}: StreamReader");
+        Ok(())
+    }
+
+    fn random_bytes(rng: &mut TestRng, n: usize) -> Vec<u8> {
+        let mut v = Vec::with_capacity(n + 8);
+        while v.len() < n {
+            v.extend_from_slice(&rng.next_u64().to_le_bytes());
+        }
+        v.truncate(n);
+        v
+    }
+
+    /// A mapped record whose aux `B:C` array, sequence and qualities are all random bytes.
+    fn random_record(rng: &mut TestRng, i: usize, blob_len: usize) -> RecordBuf {
+        let seq: Vec<u8> = (0..100).map(|_| b"ACGT"[rng.gen_range(4)]).collect();
+        let qual: Vec<u8> = (0..100).map(|_| rng.gen_range(60) as u8).collect();
+        let mut data = Data::default();
+        data.insert(Tag::from(*b"XB"), Value::from(random_bytes(rng, blob_len)));
+        RecordBuf::builder()
+            .set_name(format!("rnd_{i:05}"))
+            .set_flags(Flags::default())
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::try_from(1 + i).unwrap())
+            .set_mapping_quality(MappingQuality::try_from(40).unwrap())
+            .set_cigar([Op::new(Kind::Match, 100)].into_iter().collect())
+            .set_sequence(Sequence::from(seq))
+            .set_quality_scores(QualityScores::from(qual))
+            .set_data(data)
+            .build()
+    }
+
+    /// A record whose raw (no `block_size`) length is exactly `target` bytes.
+    fn record_with_raw_len(header: &sam::Header, target: usize) -> io::Result<RawRecord> {
+        let build = |n: usize| {
+            let mut data = Data::default();
+            data.insert(Tag::from(*b"XZ"), Value::from("Z".repeat(n)));
+            RecordBuf::builder()
+                .set_name("sized")
+                .set_flags(Flags::UNMAPPED)
+                .set_data(data)
+                .build()
+        };
+        let base = RawRecord::from_alignment_record(header, &build(0))?;
+        let raw = RawRecord::from_alignment_record(header, &build(target - base.as_bytes().len()))?;
+        assert_eq!(raw.as_bytes().len(), target);
+        Ok(raw)
+    }
+
+    /// A sink writing to shared storage so the bytes survive the writer (and its `Drop`).
+    #[derive(Clone, Default)]
+    struct SharedSink(Arc<Mutex<Vec<u8>>>);
+    impl SharedSink {
+        fn bytes(&self) -> Vec<u8> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+    impl io::Write for SharedSink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Accepts `budget` bytes (with partial writes), then fails permanently.
+    struct FailAfter {
+        data: Vec<u8>,
+        budget: usize,
+    }
+    impl io::Write for FailAfter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.budget == 0 {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "sink full"));
+            }
+            let n = buf.len().min(self.budget);
+            self.data.extend_from_slice(&buf[..n]);
+            self.budget -= n;
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Fails exactly one `write` call (the `fail_on`-th, 1-based) without storing anything, then
+    /// behaves normally again.
+    struct FailOnce {
+        sink: SharedSink,
+        calls: usize,
+        fail_on: usize,
+    }
+    impl io::Write for FailOnce {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.calls += 1;
+            if self.calls == self.fail_on {
+                return Err(io::Error::other("transient sink failure"));
+            }
+            self.sink.write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Returns `Interrupted` before every successful call and never writes more than 7 bytes.
+    struct InterruptedShortWriter {
+        data: Vec<u8>,
+        interrupt_next: bool,
+        interrupts: usize,
+    }
+    impl io::Write for InterruptedShortWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.interrupt_next = !self.interrupt_next;
+            if self.interrupt_next {
+                self.interrupts += 1;
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            let n = buf.len().min(7);
+            self.data.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct ZeroWriter;
+    impl io::Write for ZeroWriter {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Ok(0)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct FailFlush(Vec<u8>);
+    impl io::Write for FailFlush {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::other("flush refused"))
+        }
+    }
+
+    /// Zero-filled `Vec<u8>` of length `n` backed by lazily mapped pages (`None` if unavailable).
+    fn zeroed_vec(n: usize) -> Option<Vec<u8>> {
+        let layout = std::alloc::Layout::array::<u8>(n).ok()?;
+        // SAFETY: `layout` has a non-zero size; `alloc_zeroed` returns zero-initialised memory,
+        // which is a valid `[u8]`, and the `Vec` takes ownership with the exact same layout.
+        unsafe {
+            let ptr = std::alloc::alloc_zeroed(layout);
+            if ptr.is_null() {
+                return None;
+            }
+            Some(Vec::from_raw_parts(ptr, n, n))
+        }
+    }
+
+    fn write_all_records(
+        pw: &mut ParallelWriter<impl io::Write>,
+        header: &sam::Header,
+        raws: &[Vec<u8>],
+    ) -> io::Result<()> {
+        pw.write_header(header)?;
+        for raw in raws {
+            pw.write_raw_record(raw)?;
+        }
+        Ok(())
+    }
+
+    fn incompressible_dataset(header: &sam::Header) -> io::Result<(Vec<RecordBuf>, Vec<Vec<u8>>)> {
+        let mut rng = TestRng::new(0xC0FF_EE11);
+        let mut recs: Vec<RecordBuf> = (0..200)
+            .map(|i| random_record(&mut rng, i, 4_000))
+            .collect();
+        // Records larger than one BGZF block, also random.
+        recs.insert(60, random_record(&mut rng, 9_001, 70_000));
+        recs.insert(120, random_record(&mut rng, 9_002, 150_000));
+        let raws = raw_of(header, &recs)?;
+        Ok((recs, raws))
+    }
+
+    #[test]
+    fn test_parallel_writer_incompressible_blocks_all_levels() -> io::Result<()> {
+        let header = make_coord_sorted_header();
+        let (_recs, raws) = incompressible_dataset(&header)?;
+        let uncompressed_total: usize = raws.iter().map(|r| r.len() + 4).sum();
+        assert!(uncompressed_total > 900_000);
+
+        for lvl in [0u32, 1, 4, 6, 9, 12] {
+            for (threads, batch) in [(1usize, 1usize), (3, 4)] {
+                let mut pw = ParallelWriter::builder()
+                    .compression_level(lvl)
+                    .threads(threads)
+                    .batch_blocks(batch)
+                    .build(Vec::new())?;
+                write_all_records(&mut pw, &header, &raws)?;
+                let bytes = pw.finish()?;
+                let ctx = format!("lvl={lvl} threads={threads} batch={batch}");
+
+                let (_, blocks) = parse_bgzf_strict(&bytes);
+                let full = blocks
+                    .iter()
+                    .filter(|&&(_, isize)| isize == MAX_BGZF_UNCOMPRESSED_SIZE)
+                    .count();
+                assert!(full >= 12, "{ctx}: only {full} full blocks");
+                // Random payloads cannot shrink: every full block is stored/near-stored, and the
+                // worst case still fits the 64 KiB BGZF limit.
+                for &(total, isize) in &blocks {
+                    assert!(total <= MAX_BGZF_BLOCK_SIZE, "{ctx}");
+                    if isize == MAX_BGZF_UNCOMPRESSED_SIZE {
+                        assert!(
+                            total * 100 > isize * 95,
+                            "{ctx}: random block shrank to {total}"
+                        );
+                    }
+                }
+                assert!(
+                    bytes.len() * 100 > uncompressed_total * 90,
+                    "{ctx}: data is not incompressible"
+                );
+                assert_all_readers_agree(&bytes, &header, &raws, &ctx)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_parallel_writer_compressible_levels_roundtrip_all_readers() -> io::Result<()> {
+        let header = make_coord_sorted_header();
+        let recs = make_synthetic_records(true);
+        let raws = raw_of(&header, &recs)?;
+
+        let mut sizes = Vec::new();
+        let mut reference: Option<Vec<u8>> = None;
+        for lvl in [0u32, 1, 6, 12] {
+            let mut pw = ParallelWriter::builder()
+                .compression_level(lvl)
+                .threads(2)
+                .build(Vec::new())?;
+            assert_eq!(pw.compression_level(), lvl);
+            write_all_records(&mut pw, &header, &raws)?;
+            let bytes = pw.finish()?;
+            assert_all_readers_agree(&bytes, &header, &raws, &format!("lvl={lvl}"))?;
+            if lvl == 6 {
+                reference = Some(bytes.clone());
+            }
+            sizes.push(bytes.len());
+        }
+        // Level 0 stores, higher levels compress this repetitive data.
+        assert!(sizes[0] > sizes[2] && sizes[0] > sizes[1] && sizes[0] > sizes[3]);
+
+        // Output is deterministic: the default builder reproduces level 6 exactly.
+        let mut pw = ParallelWriter::new(Vec::new());
+        write_all_records(&mut pw, &header, &raws)?;
+        assert!(pw.finish()? == reference.unwrap());
+        Ok(())
+    }
+
+    #[test]
+    fn test_parallel_writer_compression_level_validation() {
+        for lvl in 0..=12u32 {
+            assert!(parse_compression_level(lvl).is_ok(), "level {lvl}");
+            let pw = ParallelWriterBuilder::new()
+                .compression_level(lvl)
+                .build(Vec::new())
+                .unwrap();
+            assert_eq!(pw.compression_level(), lvl);
+        }
+        for lvl in [13u32, 100, u32::MAX] {
+            let err = parse_compression_level(lvl).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "level {lvl}");
+            assert!(err.to_string().contains("compression level"), "{err}");
+            let err = ParallelWriterBuilder::new()
+                .compression_level(lvl)
+                .build(Vec::new())
+                .map(|_| ())
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "level {lvl}");
+            let err = ParallelWriter::builder()
+                .compression_level(lvl)
+                .threads(2)
+                .build_from_path(std::env::temp_dir().join("never_created.bam"))
+                .map(|_| ())
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "level {lvl}");
+        }
+    }
+
+    #[test]
+    fn test_compress_bgzf_block_edge_cases_and_buffer_reuse() -> io::Result<()> {
+        let mut comp = libdeflater::Compressor::new(parse_compression_level(6)?);
+        let mut dst = Vec::new();
+
+        // Empty input is the canonical EOF block, even into a dirty buffer.
+        dst.extend_from_slice(&[0xAA; 100]);
+        compress_bgzf_block(&mut comp, &[], &mut dst)?;
+        assert_eq!(dst.as_slice(), BGZF_EOF.as_slice());
+
+        // One byte beyond the cap is rejected; the cap itself is accepted.
+        let too_big = vec![7u8; MAX_BGZF_UNCOMPRESSED_SIZE + 1];
+        let err = compress_bgzf_block(&mut comp, &too_big, &mut dst).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        let mut rng = TestRng::new(42);
+        let inputs: Vec<Vec<u8>> = vec![
+            vec![1],
+            vec![0; 1000],
+            random_bytes(&mut rng, MAX_BGZF_UNCOMPRESSED_SIZE),
+            random_bytes(&mut rng, 17),
+            vec![9; MAX_BGZF_UNCOMPRESSED_SIZE],
+        ];
+        // The same scratch buffer is reused (shrinking and growing) across all inputs and must
+        // give the same frame as a fresh buffer.
+        for lvl in [0u32, 1, 12] {
+            let mut comp = libdeflater::Compressor::new(parse_compression_level(lvl)?);
+            for src in &inputs {
+                compress_bgzf_block(&mut comp, src, &mut dst)?;
+                let mut fresh = Vec::new();
+                compress_bgzf_block(&mut comp, src, &mut fresh)?;
+                assert!(dst == fresh, "lvl={lvl} len={}", src.len());
+                let (data, blocks) = parse_bgzf_strict(&dst);
+                assert!(data == *src);
+                assert_eq!(blocks.len(), 1);
+                assert!(blocks[0].0 <= MAX_BGZF_BLOCK_SIZE);
+            }
+        }
+
+        // Slicing helper: exact multiples, remainders and empty input.
+        let big = random_bytes(&mut rng, 3 * MAX_BGZF_UNCOMPRESSED_SIZE + 17);
+        let (mut scratch, mut out) = (Vec::new(), Vec::new());
+        compress_bgzf_slices(&mut comp, &big, &mut scratch, &mut out)?;
+        let (data, blocks) = parse_bgzf_strict(&out);
+        assert!(data == big);
+        let sizes: Vec<usize> = blocks.iter().map(|b| b.1).collect();
+        assert_eq!(sizes, [65_280, 65_280, 65_280, 17]);
+        out.clear();
+        compress_bgzf_slices(&mut comp, &[], &mut scratch, &mut out)?;
+        assert!(out.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn test_parallel_writer_lifecycle_after_finish_get_ref_debug_and_drop() -> io::Result<()> {
+        let header = make_coord_sorted_header();
+        let raws = raw_of(&header, &make_synthetic_records(false)[..50])?;
+
+        let mut pw = ParallelWriter::builder()
+            .compression_level(3)
+            .batch_blocks(2)
+            .build(Vec::new())?;
+        let dbg = format!("{pw:?}");
+        assert!(dbg.contains("ParallelWriter"), "{dbg}");
+        assert!(dbg.contains("compression_level: 3"), "{dbg}");
+        assert!(dbg.contains("batch_blocks: 2"), "{dbg}");
+        assert!(dbg.contains("finished: false"), "{dbg}");
+        assert!(format!("{:?}", ParallelWriterBuilder::new().batch_blocks(0)).contains("Some(1)"));
+
+        write_all_records(&mut pw, &header, &raws)?;
+        // write_header flushed the header to a block boundary: the sink already holds blocks.
+        assert!(!pw.get_ref().is_empty());
+        assert_eq!(pw.bytes_written(), pw.get_ref().len() as u64);
+        pw.flush()?;
+        assert_eq!(pw.bytes_written(), pw.get_ref().len() as u64);
+
+        pw.try_finish()?;
+        let len_after_finish = pw.get_ref().len();
+        assert_eq!(pw.bytes_written(), len_after_finish as u64);
+        assert!(format!("{pw:?}").contains("finished: true"));
+        // try_finish is idempotent: no second EOF block.
+        pw.try_finish()?;
+        assert_eq!(pw.get_ref().len(), len_after_finish);
+
+        // Every write-side API refuses to run after finishing.
+        let rec = Record::default();
+        let invalid = |r: io::Result<()>, what: &str| {
+            let err = r.expect_err(what);
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{what}: {err}");
+            assert!(err.to_string().contains("finished"), "{what}: {err}");
+        };
+        invalid(pw.write_header(&header), "write_header");
+        invalid(pw.write_raw_record(&raws[0]), "write_raw_record");
+        invalid(pw.write_record(&header, &rec), "write_record");
+        invalid(
+            pw.write_alignment_record(&header, &rec),
+            "write_alignment_record",
+        );
+        invalid(
+            pw.write_compressed_bytes(&BGZF_EOF),
+            "write_compressed_bytes",
+        );
+        invalid(pw.flush(), "flush");
+        assert_eq!(pw.get_ref().len(), len_after_finish);
+
+        let bytes = pw.finish()?;
+        assert_eq!(bytes.len(), len_after_finish);
+        assert_all_readers_agree(&bytes, &header, &raws, "after finish")?;
+        assert_eq!(bytes.windows(28).filter(|w| *w == BGZF_EOF).count(), 1);
+
+        // Drop without finish writes the EOF block once; Drop after try_finish adds nothing.
+        let sink = SharedSink::default();
+        {
+            let mut pw = ParallelWriter::new(sink.clone());
+            write_all_records(&mut pw, &header, &raws)?;
+        }
+        assert_all_readers_agree(&sink.bytes(), &header, &raws, "drop")?;
+        let sink2 = SharedSink::default();
+        {
+            let mut pw = ParallelWriter::new(sink2.clone());
+            write_all_records(&mut pw, &header, &raws)?;
+            pw.try_finish()?;
+        }
+        assert!(sink2.bytes() == sink.bytes());
+
+        // A writer that never received anything still ends with a valid (EOF-only) stream.
+        let sink3 = SharedSink::default();
+        drop(ParallelWriter::new(sink3.clone()));
+        assert_eq!(sink3.bytes(), BGZF_EOF);
+        Ok(())
+    }
+
+    #[test]
+    fn test_parallel_writer_sink_errors_propagate_without_panic() -> io::Result<()> {
+        let header = make_coord_sorted_header();
+        let (_recs, raws) = incompressible_dataset(&header)?;
+
+        for budget in [0usize, 1, 17, 100, 30_000, 70_000, 400_000, 800_000] {
+            for (threads, batch) in [(1usize, 1usize), (2, 3)] {
+                let mut pw = ParallelWriter::builder()
+                    .compression_level(1)
+                    .threads(threads)
+                    .batch_blocks(batch)
+                    .build(FailAfter {
+                        data: Vec::new(),
+                        budget,
+                    })?;
+                let res = write_all_records(&mut pw, &header, &raws).and_then(|()| pw.try_finish());
+                let ctx = format!("budget={budget} threads={threads} batch={batch}");
+                let err = res.expect_err(&ctx);
+                assert_eq!(err.kind(), io::ErrorKind::BrokenPipe, "{ctx}: {err}");
+                assert_eq!(err.to_string(), "sink full", "{ctx}");
+                assert!(pw.get_ref().data.len() <= budget, "{ctx}");
+                assert!(
+                    pw.bytes_written() <= pw.get_ref().data.len() as u64,
+                    "{ctx}"
+                );
+                // The writer stays failed instead of pretending to have finished.
+                assert!(pw.try_finish().is_err(), "{ctx}");
+                assert!(pw.finish().is_err(), "{ctx}");
+            }
+        }
+
+        // `Ok(0)` from the sink is a WriteZero error, not a hang.
+        let mut pw = ParallelWriter::new(ZeroWriter);
+        let err = pw.write_header(&header).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+        drop(pw);
+
+        // flush() failures surface from write_header, flush and try_finish.
+        let mut pw = ParallelWriter::new(FailFlush(Vec::new()));
+        let err = pw.write_header(&header).unwrap_err();
+        assert_eq!(err.to_string(), "flush refused");
+        assert!(pw.try_finish().is_err());
+        drop(pw);
+        Ok(())
+    }
+
+    #[test]
+    fn test_parallel_writer_transient_sink_failure_does_not_duplicate_blocks() -> io::Result<()> {
+        // Regression: a failed batch write used to stay `pending`, so `Drop` (or a retry) rewrote
+        // the blocks already delivered to the sink and appended an EOF block, producing a valid-
+        // looking BAM with duplicated records after an error had been reported.
+        let header = make_coord_sorted_header();
+        let (_recs, raws) = incompressible_dataset(&header)?;
+        let sink = SharedSink::default();
+        // Call 1 = header block; calls 2.. = blocks of the first 4-block batch. Fail the 3rd call.
+        let failing = FailOnce {
+            sink: sink.clone(),
+            calls: 0,
+            fail_on: 3,
+        };
+        let mut pw = ParallelWriter::builder()
+            .compression_level(1)
+            .batch_blocks(4)
+            .build(failing)?;
+        let err = write_all_records(&mut pw, &header, &raws).unwrap_err();
+        assert_eq!(err.to_string(), "transient sink failure");
+        let at_error = sink.bytes();
+        assert!(!at_error.is_empty());
+
+        // Further use of the poisoned writer errors out and never touches the sink again.
+        assert!(pw.write_raw_record(&raws[0]).is_err());
+        assert!(pw.flush().is_err());
+        assert!(pw.try_finish().is_err());
+        drop(pw);
+        assert!(
+            sink.bytes() == at_error,
+            "bytes were written after the reported error"
+        );
+        Ok(())
+    }
+
+    /// Fails every `flush` after the first `flushes_left` ones; writes always succeed.
+    struct FlushBudget {
+        data: Vec<u8>,
+        flushes_left: usize,
+    }
+    impl io::Write for FlushBudget {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.data.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            if self.flushes_left == 0 {
+                return Err(io::Error::other("late flush refused"));
+            }
+            self.flushes_left -= 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_parallel_writer_write_compressed_bytes_ordering_and_failures() -> io::Result<()> {
+        assert!(format!("{:?}", ParallelWriterBuilder::default()).contains("compression_level: 6"));
+        let header = make_coord_sorted_header();
+        let mut rng = TestRng::new(5);
+        let recs: Vec<RecordBuf> = (0..120)
+            .map(|i| random_record(&mut rng, i, 3_000))
+            .collect();
+        let raws = raw_of(&header, &recs)?;
+        let (head, tail) = raws.split_at(100);
+
+        // Pre-compressed blocks holding `tail` (with block_size prefixes), as another writer would
+        // produce them.
+        let mut framed = Vec::new();
+        for raw in tail {
+            framed.extend_from_slice(&u32::try_from(raw.len()).unwrap().to_le_bytes());
+            framed.extend_from_slice(raw);
+        }
+        let mut comp = libdeflater::Compressor::new(parse_compression_level(4)?);
+        let (mut scratch, mut precompressed) = (Vec::new(), Vec::new());
+        compress_bgzf_slices(&mut comp, &framed, &mut scratch, &mut precompressed)?;
+
+        // Staged records (full blocks still `pending` plus a partial `staging` block) are flushed
+        // first, so the order is preserved.
+        for batch in [2usize, 1_000] {
+            let mut pw = ParallelWriter::builder()
+                .threads(2)
+                .batch_blocks(batch)
+                .build(Vec::new())?;
+            write_all_records(&mut pw, &header, head)?;
+            pw.write_compressed_bytes(&[])?; // only flushes
+            pw.write_compressed_bytes(&precompressed)?;
+            pw.write_compressed_bytes(&[])?;
+            let bytes = pw.finish()?;
+            assert_all_readers_agree(&bytes, &header, &raws, &format!("batch={batch}"))?;
+        }
+
+        // A failing sink inside write_compressed_bytes poisons the writer.
+        let mut pw = ParallelWriter::new(FailAfter {
+            data: Vec::new(),
+            budget: 5_000,
+        });
+        pw.write_header(&header)?;
+        pw.write_raw_record(&raws[0])?;
+        let err = pw.write_compressed_bytes(&vec![0u8; 10_000]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        assert!(pw.write_raw_record(&raws[1]).is_err());
+        assert!(pw.write_compressed_bytes(&[1]).is_err());
+        assert!(pw.finish().is_err());
+
+        // The sink fails exactly while the EOF marker is written (partial write), or while it is
+        // flushed afterwards.
+        let mut pw = ParallelWriter::new(Vec::new());
+        write_all_records(&mut pw, &header, head)?;
+        let complete_len = pw.finish()?.len();
+        let mut pw = ParallelWriter::new(FailAfter {
+            data: Vec::new(),
+            budget: complete_len - 28 + 10,
+        });
+        write_all_records(&mut pw, &header, head)?;
+        let err = pw.try_finish().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(pw.get_ref().data.len(), complete_len - 28 + 10);
+        assert!(pw.try_finish().is_err());
+
+        let mut pw = ParallelWriter::new(FlushBudget {
+            data: Vec::new(),
+            flushes_left: 2,
+        });
+        write_all_records(&mut pw, &header, head)?;
+        let err = pw.try_finish().unwrap_err();
+        assert_eq!(err.to_string(), "late flush refused");
+        assert!(pw.try_finish().is_err());
+        assert!(pw.write_raw_record(&raws[0]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_parallel_writer_interrupted_and_short_writes_are_retried() -> io::Result<()> {
+        let header = make_coord_sorted_header();
+        let raws = raw_of(&header, &make_synthetic_records(false)[..120])?;
+        let mut pw =
+            ParallelWriter::builder()
+                .threads(2)
+                .batch_blocks(2)
+                .build(InterruptedShortWriter {
+                    data: Vec::new(),
+                    interrupt_next: false,
+                    interrupts: 0,
+                })?;
+        write_all_records(&mut pw, &header, &raws)?;
+        let sink = pw.finish()?;
+        assert!(sink.interrupts > 50, "writer was not actually interrupted");
+        assert_all_readers_agree(&sink.data, &header, &raws, "interrupted")
+    }
+
+    #[test]
+    fn test_parallel_writer_thread_configs_and_batch_sizes_are_byte_identical() -> io::Result<()> {
+        let header = make_coord_sorted_header();
+        let recs = make_synthetic_records(true);
+        let raws = raw_of(&header, &recs)?;
+        let shared = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(3)
+                .build()
+                .map_err(io::Error::other)?,
+        );
+
+        let write_with = |b: ParallelWriterBuilder| -> io::Result<Vec<u8>> {
+            let mut pw = b.compression_level(5).build(Vec::new())?;
+            write_all_records(&mut pw, &header, &raws)?;
+            pw.finish()
+        };
+        let baseline = write_with(ParallelWriterBuilder::new())?;
+        assert_all_readers_agree(&baseline, &header, &raws, "default")?;
+
+        let variants: Vec<(&str, ParallelWriterBuilder)> = vec![
+            ("threads(1)", ParallelWriterBuilder::new().threads(1)),
+            ("threads(0) clamps", ParallelWriterBuilder::new().threads(0)),
+            ("threads(5)", ParallelWriterBuilder::new().threads(5)),
+            (
+                "thread_pool",
+                ParallelWriterBuilder::new().thread_pool(Arc::clone(&shared)),
+            ),
+            (
+                "threads then pool",
+                ParallelWriterBuilder::new()
+                    .threads(2)
+                    .thread_pool(Arc::clone(&shared)),
+            ),
+            (
+                "pool then threads",
+                ParallelWriterBuilder::new()
+                    .thread_pool(Arc::clone(&shared))
+                    .threads(2),
+            ),
+            (
+                "batch_blocks(1)",
+                ParallelWriterBuilder::new().batch_blocks(1),
+            ),
+            (
+                "batch_blocks(0) clamps",
+                ParallelWriterBuilder::new().batch_blocks(0),
+            ),
+            (
+                "batch_blocks(100000)",
+                ParallelWriterBuilder::new().batch_blocks(100_000),
+            ),
+            (
+                "pool + batch 2",
+                ParallelWriterBuilder::new()
+                    .thread_pool(Arc::clone(&shared))
+                    .batch_blocks(2),
+            ),
+        ];
+        for (name, b) in variants {
+            assert!(write_with(b)? == baseline, "{name}");
+        }
+
+        // Driving the writer from inside the pool it compresses on must not deadlock.
+        let from_pool = shared.install(|| {
+            write_with(
+                ParallelWriterBuilder::new()
+                    .thread_pool(Arc::clone(&shared))
+                    .batch_blocks(1),
+            )
+        })?;
+        assert!(from_pool == baseline);
+
+        // Reusing one pool for several concurrently running writers.
+        let outputs: Vec<io::Result<Vec<u8>>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..3)
+                .map(|_| {
+                    s.spawn(|| {
+                        write_with(
+                            ParallelWriterBuilder::new()
+                                .thread_pool(Arc::clone(&shared))
+                                .batch_blocks(2),
+                        )
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for out in outputs {
+            assert!(out? == baseline);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_parallel_writer_empty_bam_and_multi_block_header() -> io::Result<()> {
+        // Header only.
+        let header = make_coord_sorted_header();
+        let mut pw = ParallelWriter::new(Vec::new());
+        pw.write_header(&header)?;
+        let bytes = pw.finish()?;
+        assert_all_readers_agree(&bytes, &header, &[], "header only")?;
+        let (_, blocks) = parse_bgzf_strict(&bytes);
+        assert_eq!(blocks.len(), 2);
+
+        // No header and no records at all: just the EOF marker (a valid empty BGZF file).
+        assert_eq!(ParallelWriter::new(Vec::new()).finish()?, BGZF_EOF);
+
+        // A header spanning several BGZF blocks: many @SQ and long @CO lines.
+        let mut builder = sam::Header::builder();
+        for i in 0..3_000usize {
+            builder = builder.add_reference_sequence(
+                format!(
+                    "contig_{i:05}_with_a_rather_long_name_{}",
+                    "x".repeat(i % 40)
+                ),
+                Map::<ReferenceSequence>::new(NonZero::new(1_000 + i).unwrap()),
+            );
+        }
+        let mut rng = TestRng::new(7);
+        for _ in 0..300 {
+            let line: String = (0..400)
+                .map(|_| char::from(b'a' + rng.gen_range(26) as u8))
+                .collect();
+            builder = builder.add_comment(line);
+        }
+        let big_header = builder.build();
+        let recs: Vec<RecordBuf> = (0..40)
+            .map(|i| {
+                RecordBuf::builder()
+                    .set_name(format!("r{i}"))
+                    .set_flags(Flags::default())
+                    .set_reference_sequence_id(2_999 - i)
+                    .set_alignment_start(Position::try_from(10 + i).unwrap())
+                    .set_cigar([Op::new(Kind::Match, 4)].into_iter().collect())
+                    .set_sequence(Sequence::from(b"ACGT".as_slice()))
+                    .set_quality_scores(QualityScores::from(vec![30u8; 4]))
+                    .build()
+            })
+            .collect();
+        let raws = raw_of(&big_header, &recs)?;
+        for lvl in [0u32, 6, 12] {
+            for batch in [1usize, 64] {
+                let sink = SharedSink::default();
+                let mut pw = ParallelWriter::builder()
+                    .compression_level(lvl)
+                    .threads(2)
+                    .batch_blocks(batch)
+                    .build(sink.clone())?;
+                pw.write_header(&big_header)?;
+                let after_header = sink.bytes();
+                let (hdr_data, hdr_blocks) = parse_bgzf_strict(&after_header);
+                assert!(hdr_blocks.len() >= 3, "header must span several blocks");
+                assert!(
+                    hdr_blocks[..hdr_blocks.len() - 1]
+                        .iter()
+                        .all(|b| b.1 == MAX_BGZF_UNCOMPRESSED_SIZE)
+                );
+                assert!(hdr_blocks.last().unwrap().1 < MAX_BGZF_UNCOMPRESSED_SIZE);
+                for raw in &raws {
+                    pw.write_raw_record(raw)?;
+                }
+                pw.try_finish()?;
+                let bytes = sink.bytes();
+                // The records start in a fresh block right after the header blocks.
+                assert!(bytes.starts_with(&after_header));
+                let (hlen, _) = split_bam(&assert_bgzf_well_formed(&bytes));
+                assert_eq!(hlen, hdr_data.len());
+                assert_all_readers_agree(&bytes, &big_header, &raws, &format!("lvl={lvl}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_parallel_writer_short_raw_records_and_blocks_straddling_records() -> io::Result<()> {
+        let header = make_coord_sorted_header();
+        let mut pw = ParallelWriter::new(Vec::new());
+        pw.write_header(&header)?;
+        for len in [0usize, 1, 4, 31] {
+            let err = pw.write_raw_record(&vec![0u8; len]).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "len={len}");
+            assert!(err.to_string().contains("shorter than 32"), "{err}");
+        }
+        // A record whose length does not fit the u32 `block_size` is rejected up front. The 4 GiB
+        // buffer is lazily zero-mapped (never touched); skipped if the allocator refuses it.
+        if let Some(huge) = zeroed_vec(u32::MAX as usize + 1) {
+            let err = pw.write_raw_record(&huge).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert!(err.to_string().contains("u32::MAX"), "{err}");
+        }
+        // Rejected records stage nothing; the stream stays valid afterwards.
+        let good = record_with_raw_len(&header, 100)?;
+        pw.write_raw_record(good.as_bytes())?;
+        let bytes = pw.finish()?;
+        assert_all_readers_agree(
+            &bytes,
+            &header,
+            &[good.as_bytes().to_vec()],
+            "after rejects",
+        )?;
+
+        // Records whose framed size (4 + len) lands right below, on and above a block boundary,
+        // plus records far larger than a block, each starting at a fresh block (after the header).
+        for framed in [
+            65_279usize,
+            65_280,
+            65_281,
+            65_280 * 2,
+            65_280 * 2 + 1,
+            200_003,
+        ] {
+            let raw = record_with_raw_len(&header, framed - 4)?;
+            for follow_up in [false, true] {
+                let mut raws = vec![raw.as_bytes().to_vec()];
+                let tail = record_with_raw_len(&header, 77)?;
+                if follow_up {
+                    raws.push(tail.as_bytes().to_vec());
+                }
+                let mut pw = ParallelWriter::builder()
+                    .threads(2)
+                    .batch_blocks(2)
+                    .build(Vec::new())?;
+                write_all_records(&mut pw, &header, &raws)?;
+                let bytes = pw.finish()?;
+                let ctx = format!("framed={framed} follow_up={follow_up}");
+                assert_all_readers_agree(&bytes, &header, &raws, &ctx)?;
+
+                // Block layout: header block, then full 65,280-byte blocks and one remainder.
+                let (_, blocks) = parse_bgzf_strict(&bytes);
+                let total_framed: usize = raws.iter().map(|r| r.len() + 4).sum();
+                let rec_blocks: Vec<usize> =
+                    blocks[1..blocks.len() - 1].iter().map(|b| b.1).collect();
+                assert_eq!(rec_blocks.iter().sum::<usize>(), total_framed, "{ctx}");
+                assert!(
+                    rec_blocks[..rec_blocks.len() - 1]
+                        .iter()
+                        .all(|&n| n == MAX_BGZF_UNCOMPRESSED_SIZE),
+                    "{ctx}: {rec_blocks:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_parallel_writer_from_path_and_sam_write_trait_match_stock_writer() -> io::Result<()> {
+        fn write_via_trait<W: sam::alignment::io::Write>(
+            w: &mut W,
+            header: &sam::Header,
+            recs: &[RecordBuf],
+        ) -> io::Result<()> {
+            w.write_alignment_header(header)?;
+            for (i, rec) in recs.iter().enumerate() {
+                if i % 2 == 0 {
+                    w.write_alignment_record(header, rec)?;
+                } else {
+                    let raw = RawRecord::from_alignment_record(header, rec)?;
+                    w.write_alignment_record(header, &raw.to_bam_record()?)?;
+                }
+            }
+            w.finish(header)
+        }
+
+        let header = make_coord_sorted_header();
+        let recs = make_synthetic_records(true);
+        let raws = raw_of(&header, &recs)?;
+
+        // Stock noodles writer as the reference.
+        let mut stock = Writer::new(Vec::new());
+        write_via_trait(&mut stock, &header, &recs)?;
+        let stock_bytes = stock.into_inner().finish()?;
+        // The stock writer uses different block sizes, so inflate it with the stock reader.
+        let mut stock_unc = Vec::new();
+        noodles_bgzf::io::Reader::new(Cursor::new(&stock_bytes)).read_to_end(&mut stock_unc)?;
+        let (_, stock_raws) = split_bam(&stock_unc);
+        assert!(stock_raws == raws);
+
+        let mut pw = ParallelWriter::builder().threads(2).build(Vec::new())?;
+        write_via_trait(&mut pw, &header, &recs)?;
+        // The trait `finish` already wrote the EOF marker; the inherent one must not add another.
+        let bytes = pw.finish()?;
+        assert_all_readers_agree(&bytes, &header, &raws, "trait impl")?;
+        assert_eq!(bytes.windows(28).filter(|w| *w == BGZF_EOF).count(), 1);
+
+        // Exact record-level parity with the stock writer's output.
+        let (_, par_raws) = split_bam(&assert_bgzf_well_formed(&bytes));
+        assert!(stock_raws == par_raws);
+
+        // Writing through the trait after finishing is an error.
+        let mut pw = ParallelWriter::new(Vec::new());
+        write_via_trait(&mut pw, &header, &recs[..3])?;
+        let err = sam::alignment::io::Write::write_alignment_record(&mut pw, &header, &recs[0])
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        // from_path / build_from_path
+        let dir = std::env::temp_dir().join(format!(
+            "noodles_bam_par_writer_{}_{}",
+            std::process::id(),
+            TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir)?;
+        let path_a = dir.join("a.bam");
+        let mut pw = ParallelWriter::from_path(&path_a)?;
+        assert_eq!(pw.compression_level(), 6);
+        write_all_records(&mut pw, &header, &raws)?;
+        let file_sink = pw.finish()?;
+        drop(file_sink);
+        assert_all_readers_agree(&fs::read(&path_a)?, &header, &raws, "from_path")?;
+        let stock_file = File::open(&path_a).map(noodles_bam::io::Reader::new)?;
+        drop(stock_file);
+
+        let path_b = dir.join("b.bam");
+        let mut pw = ParallelWriterBuilder::new()
+            .compression_level(1)
+            .threads(2)
+            .build_from_path(&path_b)?;
+        write_via_trait(&mut pw, &header, &recs)?;
+        drop(pw); // Drop after the trait's finish must keep the file valid.
+        assert_all_readers_agree(&fs::read(&path_b)?, &header, &raws, "build_from_path")?;
+        // The file is a regular BAM for the path-based parallel reader too.
+        let pr = ParallelReader::from_path_unindexed(&path_b)?;
+        assert_eq!(pr.raw_records()?.count(), raws.len());
+
+        // Dropping a file-backed writer without finish still produces a complete file.
+        let path_c = dir.join("c.bam");
+        {
+            let mut pw = ParallelWriter::from_path(&path_c)?;
+            write_all_records(&mut pw, &header, &raws)?;
+        }
+        assert_all_readers_agree(&fs::read(&path_c)?, &header, &raws, "drop to file")?;
+
+        // Unwritable destination.
+        let err = ParallelWriter::from_path(dir.join("missing_dir").join("x.bam"))
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Dataset with many incompressible aux blobs so packed output hits the stored-block path.
+    fn indexed_fixture_with_blobs() -> io::Result<(sam::Header, Vec<RecordBuf>, TempBamFixture)> {
+        let header = make_coord_sorted_header();
+        let mut recs = make_synthetic_records(false);
+        let mut rng = TestRng::new(99);
+        for (i, rec) in recs.iter_mut().enumerate().filter(|(i, _)| i % 6 == 0) {
+            let n = 1_500 + (i % 5) * 300;
+            rec.data_mut()
+                .insert(Tag::from(*b"XB"), Value::from(random_bytes(&mut rng, n)));
+        }
+        let fix = TempBamFixture::create(&header, &recs, true)?;
+        Ok((header, recs, fix))
+    }
+
+    #[test]
+    fn test_par_filter_and_query_to_writer_exact_parity_with_stock_loops() -> io::Result<()> {
+        let (header, _recs, fix) = indexed_fixture_with_blobs()?;
+        let reader_filter = RecordFilter::mapped_primary().min_mapq(10);
+        let predicate_stock = |rec: &Record| rec.template_length() % 3 != 0;
+
+        // Stock reference loop.
+        let mut stock = File::open(&fix.bam_path).map(noodles_bam::io::Reader::new)?;
+        let stock_header = stock.read_header()?;
+        assert_eq!(stock_header, header);
+        let mut all = Vec::new();
+        let mut expect_filtered = Vec::new();
+        let mut expect_region = Vec::new();
+        let intervals = [
+            (0usize, 2_000usize, 60_000usize),
+            (1, 1, 20_000),
+            (1, 50_000, 60_000),
+        ];
+        let mut rec = Record::default();
+        while stock.read_record(&mut rec)? != 0 {
+            let raw = RawRecord::from_alignment_record(&stock_header, &rec)?.into_vec();
+            all.push(raw.clone());
+            if !rec.matches_filter(reader_filter) || !predicate_stock(&rec) {
+                continue;
+            }
+            expect_filtered.push(raw.clone());
+            let (Some(Ok(tid)), Some(Ok(start))) =
+                (rec.reference_sequence_id(), rec.alignment_start())
+            else {
+                continue;
+            };
+            let end = rec.alignment_end_fast().transpose()?.unwrap_or(start);
+            if intervals
+                .iter()
+                .any(|&(t, rs, re)| t == tid && end.get() >= rs && start.get() <= re)
+            {
+                expect_region.push(raw);
+            }
+        }
+        assert!(expect_filtered.len() > 100 && expect_filtered.len() < all.len());
+        assert!(expect_region.len() > 20 && expect_region.len() < expect_filtered.len());
+
+        let regions: Vec<Region> = vec![
+            "chr1:2000-30000".parse().unwrap(),
+            "chr1:29000-60000".parse().unwrap(), // overlaps the previous region
+            "chr2:1-20000".parse().unwrap(),
+            "chr2:50000-60000".parse().unwrap(),
+            "chr1:5000-10000".parse().unwrap(), // fully contained duplicate
+        ];
+        let first_extra = record_with_raw_len(&header, 120)?;
+        let last_extra = record_with_raw_len(&header, 90)?;
+
+        for lvl in [0u32, 1, 6, 12] {
+            let reader = ParallelReader::builder(&fix.bam_path)
+                .threads(3)
+                .filter(reader_filter)
+                .plan_config(PlanConfig::default().with_target_chunk_bytes(16 * 1024))
+                .build()?;
+            let new_writer = || {
+                ParallelWriter::builder()
+                    .compression_level(lvl)
+                    .threads(2)
+                    .batch_blocks(2)
+                    .build(SharedSink::default())
+            };
+
+            // Filter: header, a raw record written before and one after the parallel section.
+            let mut pw = new_writer()?;
+            pw.write_header(reader.header())?;
+            pw.write_raw_record(first_extra.as_bytes())?;
+            let kept =
+                reader.par_filter_to_writer(&mut pw, |r| Ok(r.template_length() % 3 != 0))?;
+            pw.write_raw_record(last_extra.as_bytes())?;
+            let sink = pw.get_ref().clone();
+            pw.finish()?;
+            let mut expected = vec![first_extra.as_bytes().to_vec()];
+            expected.extend(expect_filtered.iter().cloned());
+            expected.push(last_extra.as_bytes().to_vec());
+            assert_eq!(kept as usize, expect_filtered.len(), "lvl={lvl}");
+            assert_all_readers_agree(
+                &sink.bytes(),
+                &header,
+                &expected,
+                &format!("filter lvl={lvl}"),
+            )?;
+
+            // Query.
+            let mut pw = new_writer()?;
+            pw.write_header(reader.header())?;
+            let written = reader
+                .par_query_to_writer(&regions, &mut pw, |r| Ok(r.template_length() % 3 != 0))?;
+            let sink = pw.get_ref().clone();
+            pw.finish()?;
+            assert_eq!(written as usize, expect_region.len(), "lvl={lvl}");
+            assert_all_readers_agree(
+                &sink.bytes(),
+                &header,
+                &expect_region,
+                &format!("query lvl={lvl}"),
+            )?;
+
+            // Empty region list and a predicate rejecting everything write nothing.
+            let mut pw = new_writer()?;
+            pw.write_header(reader.header())?;
+            assert_eq!(reader.par_query_to_writer(&[], &mut pw, |_| Ok(true))?, 0);
+            assert_eq!(
+                reader.par_query_to_writer(&regions, &mut pw, |_| Ok(false))?,
+                0
+            );
+            assert_eq!(reader.par_filter_to_writer(&mut pw, |_| Ok(false))?, 0);
+            let sink = pw.get_ref().clone();
+            pw.finish()?;
+            assert_all_readers_agree(&sink.bytes(), &header, &[], &format!("none lvl={lvl}"))?;
+        }
+
+        // Error handling: predicate errors, finished writer, missing index, unknown contig.
+        let reader = ParallelReader::builder(&fix.bam_path).threads(2).build()?;
+        let mut pw = ParallelWriter::new(Vec::new());
+        pw.write_header(reader.header())?;
+        let err = reader
+            .par_filter_to_writer(&mut pw, |_| Err(io::Error::other("predicate says no")))
+            .unwrap_err();
+        assert_eq!(err.to_string(), "predicate says no");
+        let err = reader
+            .par_query_to_writer(&regions, &mut pw, |_| {
+                Err(io::Error::other("query says no"))
+            })
+            .unwrap_err();
+        assert_eq!(err.to_string(), "query says no");
+        let bad: Vec<Region> = vec!["chrNope:1-10".parse().unwrap()];
+        assert!(
+            reader
+                .par_query_to_writer(&bad, &mut pw, |_| Ok(true))
+                .is_err()
+        );
+
+        let mut done = ParallelWriter::new(Vec::new());
+        done.try_finish()?;
+        let err = reader
+            .par_filter_to_writer(&mut done, |_| Ok(true))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        // (`from_path_unindexed` would still auto-discover the .bai next to the file.)
+        let unindexed = ParallelReader::from_source_unindexed(
+            Arc::new(fs::read(&fix.bam_path)?) as Arc<dyn ReadAt>
+        )?;
+        let mut pw = ParallelWriter::new(Vec::new());
+        assert!(
+            unindexed
+                .par_query_to_writer(&regions, &mut pw, |_| Ok(true))
+                .is_err()
+        );
+        // Unindexed whole-file filtering still works and equals the stock loop.
+        pw.write_header(unindexed.header())?;
+        let kept = unindexed.par_filter_to_writer(&mut pw, |_| Ok(true))?;
+        assert_eq!(kept as usize, all.len());
+        let bytes = pw.finish()?;
+        assert_all_readers_agree(&bytes, &header, &all, "unindexed passthrough")?;
+        Ok(())
     }
 }

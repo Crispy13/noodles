@@ -64,3 +64,38 @@
   * bam-par/raw_record, progress: Add 1-copy owned `RawRecord` (implementing
     `sam::alignment::Record` and `to_bam_record()`), cooperative `CancelToken`,
     and lock-free per-block `Progress` telemetry.
+
+  * bam-par/writer: Add `ParallelWriter` / `ParallelWriterBuilder`, a parallel
+    `libdeflate` BGZF-compressing BAM writer (`compression_level` `0..=12`,
+    `threads` / `thread_pool` / `batch_blocks`, `from_path` / `build_from_path`)
+    with in-order block output, `sam::alignment::io::Write` support, zero-decode
+    `write_raw_record` / `write_compressed_bytes`, and the 28-byte EOF marker on
+    `finish` (best-effort on `Drop`). After a sink I/O error the writer refuses
+    further writes instead of re-sending already delivered blocks.
+
+  * bam-par/stream_reader: Add pipelined `StreamReader` / `StreamReaderBuilder` for
+    unseekable `std::io::Read` sources (`stdin`, pipes, sockets): the caller's
+    thread reads BGZF frames while up to `read_ahead_batches` (default `3`) batches
+    of `batch_blocks` frames are inflated and CRC32-verified on a Rayon pool, with
+    in-place record scanning, zero-copy cross-batch stitching, `RecordFilter`
+    pushdown, `for_each_record` / `for_each_raw_record` callbacks, `raw_records()` /
+    `records()` pull iterators, `CancelToken`, and `Progress`.
+
+  * bam-par/block_stream, reader: Add pluggable `ReadAt` byte sources
+    (`Vec<u8>` and `Arc<[u8]>` provided) with
+    `ParallelReader::{from_source, from_source_unindexed}`,
+    `ParallelReaderBuilder::from_source`, and `BlockStream::from_read_at`.
+
+  * bam-par/reader: Add `ParallelReader::par_filter_to_writer` and
+    `par_query_to_writer` for parallel BAM-to-BAM filtering and (deduplicated)
+    region subsetting with zero-decode raw record passthrough.
+
+  * bam-par/reader: Add bounded-memory ordered streaming
+    (`par_fetch_regions_ordered`, `par_query_ordered`) and pull iterators
+    (`ParallelReader::{raw_records, bam_records}`, `ParallelRawRecords`,
+    `ParallelBamRecords`).
+
+  * bam-par/ext: Add `RecordRefExt::{query_alignment_span_fast,
+    decode_quality_ascii_into, decode_quality_ascii_string_into}` and AVX2
+    `decode_sequence_into` / `decode_sequence_string_into` (scalar fallback),
+    also implemented for `RawRecord`.

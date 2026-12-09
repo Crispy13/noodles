@@ -5,6 +5,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CRATE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 ROOT_DIR="$(cd "$CRATE_DIR/.." && pwd)"
 MANIFEST="$ROOT_DIR/Cargo.toml"
+# Scratch target dirs for coverage/sanitizer builds (kept out of the system /tmp).
+WORK_DIR="${CARGO_TARGET_DIR:-$ROOT_DIR/target}/noodles_bam_par_verify"
 
 RUN_FAST=1
 RUN_COV=0
@@ -78,8 +80,8 @@ run_coverage() {
         exit 1
     fi
 
-    cov_dir="/tmp/noodles_bam_par_cov"
-    target_dir="/tmp/noodles_bam_par_cov_target"
+    cov_dir="$WORK_DIR/cov"
+    target_dir="$WORK_DIR/cov_target"
     profdata="$cov_dir/merged.profdata"
     rm -rf "$cov_dir"
     mkdir -p "$cov_dir"
@@ -91,13 +93,22 @@ run_coverage() {
 
     "$profdata_bin" merge -sparse "$cov_dir"/*.profraw -o "$profdata"
 
+    # Ask cargo for the exact test executables it just built (their location depends on the
+    # cargo version/build-dir layout; globbing a directory can pick up stale binaries).
     local objects=()
     while IFS= read -r exe; do
         objects+=("-object=$exe")
     done < <(
-        find "$target_dir/debug/deps" -maxdepth 1 -type f -executable \
-            \( -name 'noodles_bam_par-*' -o -name 'public_api-*' -o -name 'property_invariants-*' -o -name 'concurrency_stress-*' \)
+        RUSTFLAGS="-C instrument-coverage" \
+        CARGO_TARGET_DIR="$target_dir" \
+            cargo test --manifest-path "$MANIFEST" -p noodles-bam-par --all-features --lib --tests \
+            --no-run --message-format=json 2>/dev/null |
+            grep -o '"executable":"[^"]*"' | sed -e 's/^"executable":"//' -e 's/"$//'
     )
+    if [[ ${#objects[@]} -eq 0 ]]; then
+        echo "No instrumented test executables found" >&2
+        exit 1
+    fi
 
     "$cov_bin" report \
         --instr-profile="$profdata" \
@@ -110,7 +121,7 @@ run_sanitizers() {
     echo "=== Nightly AddressSanitizer (ASan) ==="
     local host_triple san_target
     host_triple="$(rustc -vV | awk '/^host:/ { print $2 }')"
-    san_target="/tmp/noodles_bam_par_san"
+    san_target="$WORK_DIR/san"
 
     RUSTFLAGS="-Zsanitizer=address" \
     CARGO_TARGET_DIR="$san_target/asan" \
@@ -143,9 +154,9 @@ run_fuzz() {
     for t in "${targets[@]}"; do
         local art_dir="$CRATE_DIR/fuzz/artifacts/$t"
         local corp_dir="$CRATE_DIR/fuzz/corpus/$t"
-        local log_file="/tmp/noodles_bam_par_fuzz_${t}.log"
-        mkdir -p "$art_dir" "$corp_dir"
-        "$bin_dir/$t" \
+        local log_file="$WORK_DIR/fuzz/${t}.log"
+        mkdir -p "$art_dir" "$corp_dir" "$WORK_DIR/fuzz/tmp"
+        TMPDIR="$WORK_DIR/fuzz/tmp" "$bin_dir/$t" \
             -artifact_prefix="$art_dir/" \
             -max_total_time="$fuzz_time" \
             "$corp_dir" >"$log_file" 2>&1 &
@@ -169,7 +180,7 @@ run_fuzz() {
         fi
     done
 
-    rm -f /tmp/noodles_bam_par_fuzz_*.bam /tmp/noodles_bam_par_fuzz_*.bam.bai /tmp/noodles_bam_par_fuzz_*.log
+    rm -rf "$WORK_DIR/fuzz"
     if [[ "$failed" -ne 0 ]]; then
         return 1
     fi

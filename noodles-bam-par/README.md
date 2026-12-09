@@ -16,6 +16,9 @@
 | Whole-BAM scan / stats (indexed or unindexed) | `par_fold_records` / `par_chunks_ordered` | End-to-end per-core inflate + filter (`~7–9 MB` RSS) |
 | One large region (`pysam`-style column pileup) | `pileup` / `par_pileup` | Byte-balanced windows, 16B `SegmentEntry`, zero-copy `PileupSegment::raw_bytes` |
 | One large region (coverage depth only) | `par_depth` | Single dense `Vec<u32>` via in-place difference array (`O(N_reads + L)`), no active-read buffering |
+| BAM-to-BAM filtering or region subsetting | `par_filter_to_writer` / `par_query_to_writer` + `ParallelWriter` | Parallel inflate + filter + `libdeflate` deflate, raw records copied without decode/re-encode, output in file order |
+| Streaming from `stdin` / pipes / sockets | `StreamReader` | Pipelined: sequential frame read, parallel batch inflate + CRC32 + filter, strict stream order |
+| In-memory or custom byte sources (your own S3/HTTP/VFS range reader) | `ParallelReader::from_source` / `from_source_unindexed` + `ReadAt` | Same per-core pipeline as files; `ReadAt` is implemented for `Vec<u8>` / `Arc<[u8]>`, implement it for anything else |
 | Many BED intervals or batched VCF sites (counting bases/REF/ALT, skipping gaps) | `par_fetch_regions` / `par_fetch_regions_fold` | Byte-coalesced BGZF sweep, zero-copy `RecordRef`, skips gap bases |
 | Clustered VCF sites needing `PileupColumn` or full per-read materialization | `par_pileup_sites` / `par_pileup_sites_fold` | Incremental 64B `ActiveCursor` CIGAR walk, same-bin dedup, jumps gap bases, worker-scoped fold |
 | Many batched regions needing full `PileupColumn` | `pileup_regions` / `par_pileup_windows` / `par_pileup_windows_fold` | One parallel pass over all batches (never loop `par_pileup`) |
@@ -156,6 +159,67 @@ let hits = reader.par_fetch_regions(&batch_regions, |_task, stream| {
     Ok(local)
 })?;
 ```
+
+## General BAM I/O
+
+Beyond analytics, the crate covers everyday BAM plumbing: writing, BAM-to-BAM filtering, streaming and custom sources.
+
+- **`ParallelWriter`**: parallel `libdeflate` BGZF writer (`compression_level` `0..=12`, default `6`; `threads` / `thread_pool` / `batch_blocks`). Accepts any `sam::alignment::Record` (and implements `sam::alignment::io::Write`) or raw BAM record bytes (no `block_size`, length-checked only) via `write_raw_record`. Always call `finish()`; `Drop` only finalizes best-effort and ignores errors. After a sink I/O error the writer refuses further writes.
+- **Filtering / subsetting**: `ParallelReader::par_filter_to_writer` (whole file) and `par_query_to_writer` (regions; overlapping regions are merged so each record is written once, needs `.bai`/`.csi`) apply the reader's `RecordFilter` plus your predicate in parallel and write records in file order without decoding them. Each parallel chunk ends in a short BGZF block.
+- **`StreamReader`** for `stdin`, pipes and sockets: any `std::io::Read` (need not be `Send`); inflate runs `read_ahead_batches` (default `3`) batches ahead on the global or a private Rayon pool. Push (`for_each_record` / `for_each_raw_record`) or pull (`raw_records()` / `records()` / `next_raw_record_into`).
+- **Custom sources**: implement `ReadAt` (`len` + `read_at`, short reads allowed) and use `ParallelReader::from_source(src, index)` / `from_source_unindexed(src)` / `ParallelReaderBuilder::from_source(src)`. Only `Vec<u8>` and `Arc<[u8]>` are provided; object-store readers are yours to implement.
+- **Ordered streaming & pull iterators**: `par_fetch_regions_ordered` / `par_query_ordered` (and `par_chunks_ordered`) deliver results to a consumer in planning order with at most `max_in_flight` buffered; `ParallelReader::raw_records()` / `bam_records()` iterate the whole file in order with bounded memory.
+- **`RecordRefExt` decoding**: `decode_sequence_into`, `decode_quality_ascii_into` (Phred+33, empty if qualities are missing; `*_string_into` variants), `query_alignment_span_fast`; AVX2 with a scalar fallback.
+
+```rust
+use noodles_bam_par::{ParallelReader, ParallelWriter, RecordFilter};
+use noodles_core::Region;
+
+let reader = ParallelReader::builder("in.bam")
+    .filter(RecordFilter::mapped_primary().min_mapq(20))
+    .build()?;
+
+// Whole-file BAM -> BAM filter (reader filter + your predicate).
+let mut out = ParallelWriter::builder().compression_level(6).threads(12).build_from_path("out.bam")?;
+out.write_header(reader.header())?;
+let kept = reader.par_filter_to_writer(&mut out, |rec| Ok(rec.template_length().abs() < 1000))?;
+out.finish()?;
+
+// Region subset (needs an index).
+let regions: Vec<Region> = vec!["chr20:1-1000000".parse()?, "chr20:900000-2000000".parse()?];
+let mut sub = ParallelWriter::from_path("chr20.bam")?;
+sub.write_header(reader.header())?;
+reader.par_query_to_writer(&regions, &mut sub, |_rec| Ok(true))?;
+sub.finish()?;
+```
+
+```rust
+use noodles_bam_par::{RecordFilter, RecordRefExt, StreamReader};
+
+// `cat sample.bam | my-tool`: any `std::io::Read` works (stdin, pipe, socket, ...).
+let mut stream = StreamReader::builder()
+    .filter(RecordFilter::mapped_primary().min_mapq(20))
+    .threads(8)
+    .build(std::io::stdin().lock())?;
+let (mut seq, mut qual) = (Vec::new(), Vec::new());
+stream.for_each_record(|rec| {
+    rec.decode_sequence_into(&mut seq);
+    rec.decode_quality_ascii_into(&mut qual); // FASTQ-style ASCII
+    Ok(())
+})?;
+// Or pull owned records: `for rec in stream.raw_records() { let rec = rec?; ... }`
+```
+
+**Benchmarks** (297.84 MiB chr20 slice of a real WES BAM, 6,337,700 records, 12 threads on both sides, CRC32 ON, filter `mapped_primary` + `MAPQ >= 20` keeping 3,548,664 records, release build, median of 5 runs):
+
+| Workload | Baseline | `noodles-bam-par` | Speedup |
+|---|---:|---:|---|
+| BAM -> BAM filter + write | `1,958.0 ms` stock `noodles` `MultithreadedReader` + `MultithreadedWriter` (12 workers each) · `1,736.0 ms` `rust-htslib` (12 + 12 threads) | **`1,201.1 ms`** | **`1.63×`** vs `noodles` · **`1.45×`** vs `rust-htslib` |
+| Streaming read from a `File` + filter | `565.7 ms` stock `noodles_bgzf::io::MultithreadedReader` + `noodles_bam::io::Reader::read_record` | **`289.3 ms`** (`StreamReader`) | **`1.96×`** |
+| Streaming read from a pipe (`cat file \|`) + filter | `850.1 ms` stock (same as above) | **`381.0 ms`** (`StreamReader`) | **`2.23×`** |
+| Sequence + quality ASCII decoding (FASTQ-style), inside `par_fold_records` | `237.1 ms` `Sequence::iter` + `QualityScores::iter` | **`123.3 ms`** (`RecordRefExt` AVX2 `decode_sequence_into` + `decode_quality_ascii_into`) | **`1.92×`** |
+
+The decoding row measures decoding only: both sides run inside the same `ParallelReader::par_fold_records`, so it isolates the record-decoding cost, not I/O.
 
 ## Fair Release Benchmarks (12T vs 12T on AMD Ryzen 7 5800X, CRC32 ON, Exact Parity Verified)
 

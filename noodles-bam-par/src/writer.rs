@@ -249,6 +249,7 @@ impl ParallelWriterBuilder {
             record_scratch: Vec::with_capacity(1024),
             bytes_written: 0,
             finished: false,
+            failed: false,
         })
     }
 
@@ -267,6 +268,11 @@ impl ParallelWriterBuilder {
 /// Supports both [`noodles_sam::alignment::io::Write`] / [`Self::write_record`] and zero-decode raw
 /// passthrough via [`Self::write_raw_record`], staging uncompressed BAM records into `65,280`-byte
 /// blocks and compressing batches in parallel while writing blocks strictly in submission order.
+///
+/// Call [`Self::finish`] to write the EOF marker and observe errors. Dropping an unfinished writer
+/// still writes the EOF marker on a best-effort basis (errors are ignored), unless the sink already
+/// failed: after any I/O error from the underlying writer, every further write returns an error
+/// and nothing more is sent to the sink.
 ///
 /// # Examples
 ///
@@ -296,6 +302,9 @@ pub struct ParallelWriter<W: Write> {
     record_scratch: Vec<u8>,
     bytes_written: u64,
     finished: bool,
+    /// Set once the sink returned an I/O error: its position is then unknown, so nothing further
+    /// (including the `Drop` finalizer) may be written to it.
+    failed: bool,
 }
 
 impl<W: Write> fmt::Debug for ParallelWriter<W> {
@@ -361,6 +370,11 @@ impl<W: Write> ParallelWriter<W> {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "cannot write to finished ParallelWriter",
+            ));
+        }
+        if self.failed {
+            return Err(io::Error::other(
+                "ParallelWriter sink failed earlier; the output is incomplete",
             ));
         }
         Ok(())
@@ -430,7 +444,10 @@ impl<W: Write> ParallelWriter<W> {
             .as_mut()
             .ok_or_else(|| io::Error::other("ParallelWriter missing underlying sink"))?;
         for blk in &self.compressed[..n] {
-            writer.write_all(blk)?;
+            if let Err(e) = writer.write_all(blk) {
+                self.failed = true;
+                return Err(e);
+            }
             self.bytes_written = self.bytes_written.saturating_add(blk.len() as u64);
         }
 
@@ -458,8 +475,10 @@ impl<W: Write> ParallelWriter<W> {
         self.flush()
     }
 
-    /// Writes a validated raw BAM record payload (`refID..aux`, `block_size` omitted — matching
+    /// Writes a raw BAM record payload (`refID..aux`, `block_size` omitted — matching
     /// [`noodles_bam::RecordRef`] and [`crate::RawRecord`]) directly with zero decode/re-encode.
+    ///
+    /// Only the length is checked (`>= 32` bytes); the caller must supply a well-formed record.
     pub fn write_raw_record(&mut self, raw: &[u8]) -> io::Result<()> {
         self.ensure_not_finished()?;
         if raw.len() < 32 {
@@ -512,7 +531,10 @@ impl<W: Write> ParallelWriter<W> {
                 .inner
                 .as_mut()
                 .ok_or_else(|| io::Error::other("ParallelWriter missing underlying sink"))?;
-            writer.write_all(bgzf_bytes)?;
+            if let Err(e) = writer.write_all(bgzf_bytes) {
+                self.failed = true;
+                return Err(e);
+            }
             self.bytes_written = self.bytes_written.saturating_add(bgzf_bytes.len() as u64);
         }
         Ok(())
@@ -530,8 +552,11 @@ impl<W: Write> ParallelWriter<W> {
             self.pending.push(partial);
         }
         self.flush_pending_batch()?;
-        if let Some(writer) = self.inner.as_mut() {
-            writer.flush()?;
+        if let Some(writer) = self.inner.as_mut()
+            && let Err(e) = writer.flush()
+        {
+            self.failed = true;
+            return Err(e);
         }
         Ok(())
     }
@@ -546,8 +571,10 @@ impl<W: Write> ParallelWriter<W> {
             .inner
             .as_mut()
             .ok_or_else(|| io::Error::other("ParallelWriter missing underlying sink"))?;
-        writer.write_all(&BGZF_EOF)?;
-        writer.flush()?;
+        if let Err(e) = writer.write_all(&BGZF_EOF).and_then(|()| writer.flush()) {
+            self.failed = true;
+            return Err(e);
+        }
         self.bytes_written = self.bytes_written.saturating_add(BGZF_EOF.len() as u64);
         self.finished = true;
         Ok(())
@@ -582,7 +609,7 @@ impl<W: Write> sam::alignment::io::Write for ParallelWriter<W> {
 
 impl<W: Write> Drop for ParallelWriter<W> {
     fn drop(&mut self) {
-        if !self.finished && self.inner.is_some() {
+        if !self.finished && !self.failed && self.inner.is_some() {
             let _ = self.try_finish();
         }
     }
