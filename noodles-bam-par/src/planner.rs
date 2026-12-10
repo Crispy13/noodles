@@ -221,6 +221,11 @@ pub struct RegionTask {
 /// `task.emit_interval.start().map(|p| p.get()).unwrap_or(1)` and clip read updates to
 /// `start..=end` (`buf[pos - start]`) so boundary-crossing reads are never double-counted. Use
 /// [`PlanConfig::with_max_window_bp`] to cap buffer length in sparse regions.
+///
+/// The pileup APIs ([`ParallelReader::par_pileup_windows`](crate::ParallelReader::par_pileup_windows)
+/// and friends) plan their windows with internal byte-balanced boundaries shifted `1024` bp into an
+/// index leaf (`leaf start + 1024`); callbacks see those snapped intervals in the `&WindowTask`
+/// they receive.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WindowTask {
     /// Deterministic genomic order ordinal (`0..N`).
@@ -286,8 +291,15 @@ pub(crate) fn index_shift(index: &BamIndex) -> usize {
 /// Coordinate convention: this and [`leaf_end`] are **0-based**, while [`query_index_fast`] takes
 /// 1-based inclusive [`Position`]s. To query the leaf-widened interval of the 0-based inclusive
 /// interval `[y0, e0]` use `Position(leaf_floor(y0) + 1)` and `Position(leaf_end(e0))`.
-// Allowed until the pileup engines consume it: wired in stage 3.
-#[allow(dead_code)]
+/// Leaf shift of `index` exactly as [`query_index_fast`] derives it.
+#[inline]
+pub(crate) fn leaf_min_shift(index: &BamIndex) -> u8 {
+    match index {
+        BamIndex::Bai(_) => BAI_LINEAR_SHIFT as u8,
+        BamIndex::Csi(csi_idx) => csi_idx.min_shift(),
+    }
+}
+
 #[inline]
 pub(crate) fn leaf_floor(pos0: u64, min_shift: u8) -> u64 {
     (pos0 >> min_shift) << min_shift
@@ -295,8 +307,7 @@ pub(crate) fn leaf_floor(pos0: u64, min_shift: u8) -> u64 {
 
 /// Exclusive 0-based end of the index leaf containing `pos0`; equivalently the **1-based
 /// inclusive** last position of that leaf, which is what [`query_index_fast`] expects as `end`.
-// Allowed until the pileup engines consume it: wired in stage 3.
-#[allow(dead_code)]
+#[allow(dead_code)] // stage 3b/4 (site-mode / multi) restarts
 #[inline]
 pub(crate) fn leaf_end(pos0: u64, min_shift: u8) -> u64 {
     ((pos0 >> min_shift) + 1) << min_shift
@@ -899,7 +910,7 @@ fn build_tiles_for_single(
         return Ok(());
     }
     let sub_intervals =
-        split_interval_by_index_bytes(index, ref_id, start, end, target_bytes, None)?;
+        split_interval_by_index_bytes(index, ref_id, start, end, target_bytes, None, 0)?;
     for (sub_idx, (sub_start, sub_end)) in sub_intervals.into_iter().enumerate() {
         let chunks = query_index_fast(index, ref_id, sub_start, sub_end, exclude_unmapped)?;
         let dedup_start = if sub_idx > 0 { Some(sub_start) } else { None };
@@ -1417,8 +1428,15 @@ pub(crate) fn plan_regions_for_sites_with_filter(
             TileWork::MultiBin {
                 ref_id, start, end, ..
             } => {
-                let subs =
-                    split_interval_by_index_bytes(index, ref_id, start, end, target_bytes, None)?;
+                let subs = split_interval_by_index_bytes(
+                    index,
+                    ref_id,
+                    start,
+                    end,
+                    target_bytes,
+                    None,
+                    0,
+                )?;
                 let mut local = Vec::with_capacity(subs.len());
                 for (s, e) in subs {
                     let chunks = query_index_fast(index, ref_id, s, e, exclude_unmapped)?;
@@ -1487,6 +1505,55 @@ pub(crate) fn plan_windows_all(
     cfg: PlanConfig,
     include_empty: bool,
     exclude_unmapped: bool,
+) -> io::Result<(Vec<WindowTask>, usize)> {
+    plan_windows_all_snapped(
+        header,
+        index,
+        regions,
+        cfg,
+        include_empty,
+        exclude_unmapped,
+        0,
+    )
+}
+
+/// Offset (bp) past an index-leaf start at which the pileup planner places internal window splits.
+///
+/// A window starting at `leaf_floor(pos) + 1024` is queried from that leaf, so reads that start
+/// before the leaf (whose `max_depth` admission cannot be decided from the stream) and are
+/// shorter than this offset never reach the window's columns: no certificate restart is needed.
+pub(crate) const PILEUP_SPLIT_OFFSET_BP: usize = 1024;
+
+/// [`plan_windows_all`] for the pileup engines: internal byte-balanced split points are placed at
+/// `leaf_floor(pos) + PILEUP_SPLIT_OFFSET_BP` instead of exactly on a leaf boundary. Region
+/// starts and `max_window_bp` cuts are never moved.
+pub(crate) fn plan_windows_for_pileup(
+    header: &sam::Header,
+    index: &BamIndex,
+    regions: Option<&[Region]>,
+    cfg: PlanConfig,
+    include_empty: bool,
+    exclude_unmapped: bool,
+) -> io::Result<(Vec<WindowTask>, usize)> {
+    plan_windows_all_snapped(
+        header,
+        index,
+        regions,
+        cfg,
+        include_empty,
+        exclude_unmapped,
+        PILEUP_SPLIT_OFFSET_BP,
+    )
+}
+
+fn plan_windows_all_snapped(
+    header: &sam::Header,
+    index: &BamIndex,
+    regions: Option<&[Region]>,
+    cfg: PlanConfig,
+    include_empty: bool,
+    exclude_unmapped: bool,
+    split_offset_bp: usize,
 ) -> io::Result<(Vec<WindowTask>, usize)> {
     let mut resolved: Vec<(usize, Position, Position, usize)> = match regions {
         Some(regs) => {
@@ -1591,6 +1658,7 @@ pub(crate) fn plan_windows_all(
             span_end,
             target_bytes,
             cfg.max_window_bp,
+            split_offset_bp,
         )? {
             if let Some(w) = build_one_window(ref_id, emit_start, emit_end, contig_len)? {
                 local.push(w);
@@ -1800,6 +1868,7 @@ fn split_interval_by_index_bytes(
     end: Position,
     target_bytes: u64,
     max_window_bp: Option<usize>,
+    split_offset_bp: usize,
 ) -> io::Result<Vec<(Position, Position)>> {
     let start_bp = start.get();
     let end_bp = end.get();
@@ -1818,6 +1887,8 @@ fn split_interval_by_index_bytes(
     }
 
     let window_size = 1usize << shift;
+    // Splits land `offset` bp inside the leaf (`offset < window_size`; 0 = on the leaf boundary).
+    let offset = split_offset_bp.min(window_size / 2);
     let mut out = Vec::new();
     let mut cur_start = start_bp;
     let mut anchor_c: Option<u64> = None;
@@ -1827,7 +1898,7 @@ fn split_interval_by_index_bytes(
             None => anchor_c = Some(c),
             Some(anchor) => {
                 if c.saturating_sub(anchor) >= target_bytes {
-                    let split_end = bin_idx.saturating_mul(window_size);
+                    let split_end = bin_idx.saturating_mul(window_size).saturating_add(offset);
                     if split_end >= cur_start && split_end < end_bp {
                         push_capped_range(&mut out, cur_start, split_end, max_window_bp)?;
                         cur_start = split_end + 1;

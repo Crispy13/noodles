@@ -3026,11 +3026,35 @@ struct OracleWindowCol {
     segments: Vec<OracleSegment>,
 }
 
+/// Column oracle for the htslib-exact window pileup: the kept set is what an htslib `bam_plp`
+/// iterator keeps when fed `records` (one contig, start-sorted, already filtered) in order.
 fn oracle_pileup_window(
     records: &[RecordBuf],
     win_start: usize,
     win_end: usize,
     config: PileupConfig,
+) -> std::collections::BTreeMap<usize, Vec<OracleSegment>> {
+    let kept = admission_suite::htslib_kept_flags(records, config.max_depth);
+    oracle_pileup_window_impl(records, win_start, win_end, config, Some(&kept))
+}
+
+/// Column oracle for the legacy per-column cap (`active.len() < max_depth`), which the site-mode
+/// and multi-BAM pileups still apply (stages 3b / 4 move them to htslib semantics).
+fn oracle_pileup_window_legacy_cap(
+    records: &[RecordBuf],
+    win_start: usize,
+    win_end: usize,
+    config: PileupConfig,
+) -> std::collections::BTreeMap<usize, Vec<OracleSegment>> {
+    oracle_pileup_window_impl(records, win_start, win_end, config, None)
+}
+
+fn oracle_pileup_window_impl(
+    records: &[RecordBuf],
+    win_start: usize,
+    win_end: usize,
+    config: PileupConfig,
+    kept: Option<&[bool]>,
 ) -> std::collections::BTreeMap<usize, Vec<OracleSegment>> {
     struct SimRead {
         align_start: usize,
@@ -3039,7 +3063,10 @@ fn oracle_pileup_window(
     }
 
     let mut prepared: Vec<SimRead> = Vec::new();
-    for rec in records {
+    for (rec_idx, rec) in records.iter().enumerate() {
+        if kept.is_some_and(|k| !k[rec_idx]) {
+            continue;
+        }
         let Some(align_start) = rec.alignment_start().map(usize::from) else {
             continue;
         };
@@ -3091,7 +3118,7 @@ fn oracle_pileup_window(
         while next_idx < prepared.len() && prepared[next_idx].align_start <= pos {
             let candidate = &prepared[next_idx];
             let already_expired = candidate.align_end < pos;
-            if !already_expired && active.len() < config.max_depth {
+            if !already_expired && (kept.is_some() || active.len() < config.max_depth) {
                 // Move out via index lookup (`prepared` stays monotonic).
                 active.push(SimRead {
                     align_start: candidate.align_start,
@@ -3294,8 +3321,8 @@ fn test_pileup_max_depth_prunes_expired_reads_before_dropping_new_reads() -> io:
     let quals5 = QualityScores::from(vec![30; 5]);
 
     // Exactly 3 reads ending at position 10, immediately followed by 3 reads starting at pos 11.
-    // Prior to pruning expired reads on overflow, active.len() == max_depth (3) at cur_pos=11
-    // dropped all 3 reads starting at 11!
+    // The multi-BAM pileup (stage 4) still prunes expired reads before enforcing the legacy cap:
+    // without that, active.len() == max_depth (3) at cur_pos=11 dropped all 3 reads starting at 11.
     let records = vec![
         RecordBuf::builder()
             .set_name("old1")
@@ -3357,14 +3384,22 @@ fn test_pileup_max_depth_prunes_expired_reads_before_dropping_new_reads() -> io:
     let par = ParallelReader::from_path(&fix.bam_path)?;
     let reg: Region = "chr1:1-25".parse().unwrap();
 
+    // Single-BAM pileup follows htslib exactly (`PileupConfig::max_depth` docs): a read at the
+    // same start as the previous kept read is dropped iff `max_depth` kept reads still reach that
+    // start. `old1..3` end at 10, i.e. their last base is `11 - 1`, so they still count when
+    // `new2`/`new3` are admitted at 11 (count 3 >= 3): only `new1` (first read at its start) is
+    // kept. The pre-htslib engine pruned expired reads and kept three.
     let single_depths: Vec<(usize, usize)> = par
         .pileup(&reg)
         .max_depth(3)
         .map(|col| Ok((col.pos(), col.depth())))?;
-    let expected: Vec<(usize, usize)> = (6..=15).map(|p| (p, 3)).collect();
+    let expected: Vec<(usize, usize)> = (6..=10)
+        .map(|p| (p, 3))
+        .chain((11..=15).map(|p| (p, 1)))
+        .collect();
     assert_eq!(single_depths, expected);
 
-    // Same check on MultiBamReader::par_pileup.
+    // Same input on MultiBamReader::par_pileup (legacy cap, unchanged).
     let fix2 = TempBamFixture::create(&header, &records, true)?;
     let r1 = ParallelReader::from_path(&fix.bam_path)?;
     let r2 = ParallelReader::from_path(&fix2.bam_path)?;
@@ -3917,9 +3952,9 @@ fn test_oracle_multi_bam_mpileup_parity() -> io::Result<()> {
                 assert!(cols.is_empty());
                 continue;
             }
-            let m0 = oracle_pileup_window(&recs0, ws, we, cfg);
-            let m1 = oracle_pileup_window(&recs1, ws, we, cfg);
-            let m2 = oracle_pileup_window(&recs2, ws, we, cfg);
+            let m0 = oracle_pileup_window_legacy_cap(&recs0, ws, we, cfg);
+            let m1 = oracle_pileup_window_legacy_cap(&recs1, ws, we, cfg);
+            let m2 = oracle_pileup_window_legacy_cap(&recs2, ws, we, cfg);
             let mut expected = Vec::new();
             for p in ws..=we {
                 let s0 = m0.get(&p).cloned().unwrap_or_default();
@@ -4083,7 +4118,7 @@ fn test_oracle_par_pileup_sites_parity() -> io::Result<()> {
             })
             .cloned()
             .collect();
-        let exp_all = oracle_pileup_window(&filtered_records, 1, contig_len, cfg);
+        let exp_all = oracle_pileup_window_legacy_cap(&filtered_records, 1, contig_len, cfg);
         let expected: Vec<OracleWindowCol> = (1..=contig_len)
             .filter(|&p| target_mask[p])
             .filter_map(|p| {
@@ -4596,8 +4631,8 @@ fn test_multi_bam_streaming_pileup_parity_and_depth_cap() -> io::Result<()> {
         let got: Vec<(usize, Vec<OracleSegment>, Vec<OracleSegment>)> =
             parts.into_iter().flatten().collect();
 
-        let exp_a = oracle_pileup_window(&recs_a, 990, 40_300, cfg);
-        let exp_b = oracle_pileup_window(&recs_b, 990, 40_300, cfg);
+        let exp_a = oracle_pileup_window_legacy_cap(&recs_a, 990, 40_300, cfg);
+        let exp_b = oracle_pileup_window_legacy_cap(&recs_b, 990, 40_300, cfg);
         let mut all_pos: Vec<usize> = exp_a.keys().chain(exp_b.keys()).copied().collect();
         all_pos.sort_unstable();
         all_pos.dedup();
@@ -4852,7 +4887,7 @@ fn test_shared_thread_pool_multi_bam_concurrent_and_nested_stealing() -> io::Res
     assert_eq!(explicit_out, inherited_out);
 
     for (sample_idx, got) in explicit_out.iter().enumerate() {
-        let oracle = oracle_pileup_window(&all_recs[sample_idx], 1_000, 1_500, pcfg);
+        let oracle = oracle_pileup_window_legacy_cap(&all_recs[sample_idx], 1_000, 1_500, pcfg);
         let expected: Vec<(usize, Vec<OracleSegment>)> = site_coords
             .iter()
             .filter_map(|p| oracle.get(p).cloned().map(|s| (*p, s)))
@@ -12281,8 +12316,6 @@ mod cycle6_correctness {
     #[test]
     fn cycle6_csi_region_queries_find_placed_unmapped_with_mapped_only_linear_offsets()
     -> io::Result<()> {
-        use csi::binning_index::{ReferenceSequence as _, index::reference_sequence::Index as _};
-
         let (header, records, unmapped_at) = placed_unmapped_fixture();
         let fix = TempBamFixture::create(&header, &records, false)?;
         let bam = fs::read(&fix.bam_path)?;
@@ -12296,6 +12329,9 @@ mod cycle6_correctness {
             // `unmapped_at` is in (ref, pos) order, like the file.
             unmapped_starts.iter(),
         ) {
+            use csi::binning_index::{
+                ReferenceSequence as _, index::reference_sequence::Index as _,
+            };
             let rs = &idx.reference_sequences()[rid];
             assert!(rs.metadata().is_some_and(|m| m.unmapped_record_count() > 0));
             let loff = rs
@@ -13704,7 +13740,7 @@ mod cycle8_job_panics {
 mod admission_suite {
     use super::*;
     use crate::{
-        admission::{Admission, Verdict},
+        admission::{Admission, Complete, Verdict},
         ext::{EffCigar, effective_cigar, effective_cigar_bytes, effective_ref_span},
         planner::{leaf_end, leaf_floor, query_index_fast},
     };
@@ -14233,7 +14269,7 @@ mod admission_suite {
     /// Synthetic read: `(id, tid, pos, flag, cigar ops (code, len))`. The CIGAR is the
     /// *effective* one (CG already resolved).
     #[derive(Clone, Debug)]
-    struct SimRead {
+    pub(super) struct SimRead {
         id: u32,
         tid: i32,
         pos: i64,
@@ -14577,7 +14613,7 @@ mod admission_suite {
                 runs_from_kept(cur_tid, &kept, &mut out.runs);
                 kept.clear();
                 cur_tid = r.tid;
-                adm.begin_contig(r.tid as usize, None);
+                adm.begin_contig(r.tid as usize, Complete::All);
             }
             let (s, e) = (r.pos as u64, (r.pos + r.rlen()) as u64);
             match adm.admit(s, e) {
@@ -14777,6 +14813,61 @@ mod admission_suite {
             r.id = i as u32;
         }
         (reads, maxcnt, class)
+    }
+
+    fn kind_code(k: Kind) -> u8 {
+        match k {
+            Kind::Match => 0,
+            Kind::Insertion => 1,
+            Kind::Deletion => 2,
+            Kind::Skip => 3,
+            Kind::SoftClip => 4,
+            Kind::HardClip => 5,
+            Kind::Pad => 6,
+            Kind::SequenceMatch => 7,
+            Kind::SequenceMismatch => 8,
+        }
+    }
+
+    /// `SimRead` of a decoded record (`id` = index into the slice). Unplaced records get `tid -1`.
+    pub(super) fn sim_read_of(id: usize, rec: &RecordBuf) -> SimRead {
+        let placed = rec.reference_sequence_id().zip(rec.alignment_start());
+        SimRead {
+            id: id as u32,
+            tid: placed.map_or(-1, |(t, _)| t as i32),
+            pos: placed.map_or(-1, |(_, p)| p.get() as i64 - 1),
+            flag: rec.flags().bits(),
+            cigar: rec
+                .cigar()
+                .as_ref()
+                .iter()
+                .map(|op| (kind_code(op.kind()), op.len() as u32))
+                .collect(),
+        }
+    }
+
+    /// Which of `records` (coordinate-sorted, already filtered, possibly several contigs) an
+    /// `htslib` `bam_plp` iterator with `maxcnt` keeps.
+    pub(super) fn htslib_kept_flags(records: &[RecordBuf], maxcnt: usize) -> Vec<bool> {
+        let all: Vec<usize> = (0..records.len()).collect();
+        htslib_kept_of(records, &all, maxcnt)
+    }
+
+    /// Like [`htslib_kept_flags`] for the subset `idxs` of `records` (ascending file order); the
+    /// result has one flag per record of `records`, `false` outside `idxs`.
+    pub(super) fn htslib_kept_of(
+        records: &[RecordBuf],
+        idxs: &[usize],
+        maxcnt: usize,
+    ) -> Vec<bool> {
+        let reads: Vec<SimRead> = idxs.iter().map(|&i| sim_read_of(i, &records[i])).collect();
+        let out = run_sim(&reads, maxcnt);
+        assert!(!out.errored, "HtsPlpSim: unsorted oracle input");
+        let mut kept = vec![false; records.len()];
+        for id in out.kept {
+            kept[id as usize] = true;
+        }
+        kept
     }
 
     // ------------------------------------------------------------------------------------------
@@ -15031,7 +15122,7 @@ mod admission_suite {
         if tid != 0 {
             // No iterator quirk for tid > 0: `Some(0)` (all starts complete) is also exact.
             let mut adm = Admission::new(maxcnt);
-            adm.begin_contig(tid as usize, Some(0));
+            adm.begin_contig(tid as usize, Complete::From(0));
             for r in &pass {
                 let (s, e) = span(r);
                 let v = adm.admit(s, e);
@@ -15075,7 +15166,7 @@ mod admission_suite {
         cands.dedup();
 
         let mut adm = Admission::new(maxcnt);
-        adm.begin_contig(tid as usize, Some(q));
+        adm.begin_contig(tid as usize, Complete::From(q));
         let mut verdicts: Vec<Verdict> = Vec::with_capacity(stream.len());
         let mut kept_list: Vec<KeptRead> = Vec::new();
         let mut i = 0;
@@ -15265,7 +15356,7 @@ mod admission_suite {
         use Verdict::*;
         // Complete stream, maxcnt 2: R1 keep, 2nd keep (K=1<2), 3rd drop (K=2).
         let mut a = Admission::new(2);
-        a.begin_contig(1, None);
+        a.begin_contig(1, Complete::All);
         assert_eq!(a.admit(10, 20), Keep);
         assert_eq!(a.admit(10, 20), Keep);
         assert_eq!(a.admit(10, 20), Drop);
@@ -15275,43 +15366,43 @@ mod admission_suite {
         assert_eq!(a.admit(11, 11), Drop);
         // Reads ending exactly at P still count (end0 == P).
         let mut a = Admission::new(1);
-        a.begin_contig(1, None);
+        a.begin_contig(1, Complete::All);
         assert_eq!(a.admit(0, 5), Keep);
         assert_eq!(a.admit(5, 6), Keep); // R1
         assert_eq!(a.admit(5, 6), Drop); // read (0,5) and R1 (5,6) count: K = 2
         let mut a = Admission::new(1);
-        a.begin_contig(1, None);
+        a.begin_contig(1, Complete::All);
         assert_eq!(a.admit(0, 4), Keep);
         assert_eq!(a.admit(5, 6), Keep);
         assert_eq!(a.admit(5, 7), Drop); // only R1 counts (K=1 >= 1)
         // Zero-span non-R1 below the limit is NotKept and does not count afterwards.
         let mut a = Admission::new(2);
-        a.begin_contig(1, None);
+        a.begin_contig(1, Complete::All);
         assert_eq!(a.admit(5, 9), Keep);
         assert_eq!(a.admit(5, 5), NotKept);
         assert_eq!(a.admit(5, 9), Keep);
         assert_eq!(a.admit(5, 9), Drop);
         // Zero-span R1 is kept and counts for the same start only.
         let mut a = Admission::new(1);
-        a.begin_contig(1, None);
+        a.begin_contig(1, Complete::All);
         assert_eq!(a.admit(5, 5), Keep);
         assert_eq!(a.admit(5, 9), Drop);
         assert_eq!(a.admit(6, 9), Keep);
         // tid 0 / pos 0 quirk.
         let mut a = Admission::new(0);
-        a.begin_contig(0, None);
+        a.begin_contig(0, Complete::All);
         assert_eq!(a.admit(0, 5), Drop);
         assert_eq!(a.admit(0, 5), Drop);
         assert_eq!(a.admit(1, 5), Keep);
-        a.begin_contig(1, None);
+        a.begin_contig(1, Complete::All);
         assert_eq!(a.admit(0, 5), Keep);
         let mut a = Admission::new(8000);
-        a.begin_contig(0, None);
+        a.begin_contig(0, Complete::All);
         assert_eq!(a.admit(0, 0), NotKept); // zero-span "R1" at chr0:0 is generic
         assert_eq!(a.admit(0, 3), Keep);
         // Unlimited.
         let mut a = Admission::new(usize::MAX);
-        a.begin_contig(0, None);
+        a.begin_contig(0, Complete::All);
         for _ in 0..50 {
             assert_eq!(a.admit(3, 9), Keep);
         }
@@ -15325,7 +15416,7 @@ mod admission_suite {
         use Verdict::*;
         // Leaf starts at Yq = 10 => q = 11. maxcnt 2.
         let mut a = Admission::new(2);
-        a.begin_contig(3, Some(11));
+        a.begin_contig(3, Complete::From(11));
         assert_eq!(a.admit(4, 30), Unknown); // incomplete start
         assert_eq!(a.admit(10, 40), Unknown);
         assert_eq!(a.unknown_min_start0(), Some(4));
@@ -15346,31 +15437,31 @@ mod admission_suite {
         assert_eq!(a.admit(45, 50), Drop); // K = 2
         // Zero-span read at an incomplete start: Unknown but untracked (never in a column).
         let mut a = Admission::new(2);
-        a.begin_contig(3, Some(11));
+        a.begin_contig(3, Complete::From(11));
         assert_eq!(a.admit(7, 7), Unknown);
         assert_eq!(a.unknown_max_end0(), None);
         assert!(a.is_certain(10));
         assert!(!a.is_certain(9));
         // Low depth: complete starts are decided even with Unknown reads around.
         let mut a = Admission::new(8000);
-        a.begin_contig(3, Some(11));
+        a.begin_contig(3, Complete::From(11));
         assert_eq!(a.admit(0, 100), Unknown);
         assert_eq!(a.admit(11, 20), Keep);
         assert_eq!(a.admit(11, 20), Keep);
         assert_eq!(a.admit(30, 31), Keep);
         // Unlimited keeps span>0 reads at incomplete starts (no history needed).
         let mut a = Admission::new(usize::MAX);
-        a.begin_contig(3, Some(11));
+        a.begin_contig(3, Complete::From(11));
         assert_eq!(a.admit(2, 9), Keep);
         assert_eq!(a.admit(2, 2), Unknown);
         assert!(a.is_certain(10));
         // maxcnt 0: complete non-R1 reads are dropped (K = 0 >= 0), R1 stays.
         let mut a = Admission::new(0);
-        a.begin_contig(3, Some(11));
+        a.begin_contig(3, Complete::From(11));
         assert_eq!(a.admit(12, 20), Keep);
         assert_eq!(a.admit(12, 20), Drop);
         // begin_contig resets everything.
-        a.begin_contig(4, None);
+        a.begin_contig(4, Complete::All);
         assert_eq!(a.unknown_min_start0(), None);
         assert!(a.is_certain(0));
     }
@@ -15380,7 +15471,7 @@ mod admission_suite {
         // maxcnt just below "unlimited": the exact path is never needed, yet the queue must not
         // grow with the number of reads of the contig.
         let mut a = Admission::new(i32::MAX as usize - 1);
-        a.begin_contig(1, None);
+        a.begin_contig(1, Complete::All);
         for i in 0..200_000u64 {
             assert_eq!(a.admit(i * 3, i * 3 + 100), Verdict::Keep);
         }
@@ -15420,7 +15511,7 @@ mod admission_suite {
         ] {
             let n = 3_000_000u64;
             let mut a = Admission::new(maxcnt);
-            a.begin_contig(1, None);
+            a.begin_contig(1, Complete::All);
             let t = Instant::now();
             let mut keep = 0u64;
             let mut total = 0u64;
@@ -17006,4 +17097,1519 @@ mod cg_long_cigar {
     }
 
     const GOLDEN_NORMAL_HASH: u64 = 0xb1fc_500b_8855_49e1;
+}
+
+// =============================================================================================
+// Stage 3a: htslib-exact `max_depth` admission in the window-mode single-BAM pileup.
+//
+// Oracle: the whole-contig filtered, mapped reads in file order go through `HtsPlpSim` (a literal
+// port of htslib's `bam_plp` iterator); the columns are rebuilt from the kept reads with
+// `build_oracle_columns`. Every API / window / index configuration must reproduce them exactly.
+//
+// `NOODLES_BAM_PAR_FULL_MATRIX=1` runs the full cartesian matrix (release builds; debug builds run
+// a larger sample), `NOODLES_BAM_PAR_MATRIX_SEED=<u64>` replays a sample (the seed is printed).
+// =============================================================================================
+mod pileup_admission_windows {
+    use super::admission_suite::htslib_kept_of;
+    use super::*;
+    use csi::binning_index::index::reference_sequence::index::BinnedIndex;
+    use noodles_bam::Index as BamIndex;
+    use std::{collections::HashMap, sync::Mutex};
+
+    const LENS: [usize; 4] = [150_000, 90_000, 60_000, 30_000];
+    const FNV: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_P: u64 = 0x0000_0100_0000_01b3;
+    const DEPTHS: [usize; 6] = [0, 1, 5, 50, 8000, usize::MAX];
+
+    fn scaled<T>(release: T, debug: T) -> T {
+        if cfg!(debug_assertions) {
+            debug
+        } else {
+            release
+        }
+    }
+
+    fn full_matrix() -> bool {
+        std::env::var("NOODLES_BAM_PAR_FULL_MATRIX").is_ok_and(|v| v == "1")
+    }
+
+    fn matrix_seed() -> u64 {
+        let seed = std::env::var("NOODLES_BAM_PAR_MATRIX_SEED")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(1, |d| d.as_nanos() as u64)
+            });
+        eprintln!("NOODLES_BAM_PAR_MATRIX_SEED={seed}");
+        seed
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Synthetic reads
+    // ---------------------------------------------------------------------------------------
+
+    type Cigar = Vec<(Kind, usize)>;
+
+    #[derive(Clone, Debug)]
+    struct Fx {
+        tid: Option<usize>,
+        pos0: usize,
+        flag: u16,
+        cigar: Cigar,
+    }
+
+    fn m(n: usize) -> Cigar {
+        vec![(Kind::Match, n)]
+    }
+
+    fn zero_span(rng: &mut TestRng) -> Cigar {
+        match rng.gen_range(3) {
+            0 => vec![],
+            1 => vec![(Kind::SoftClip, 10)],
+            _ => vec![(Kind::SoftClip, 5), (Kind::Insertion, 5)],
+        }
+    }
+
+    /// Short-read CIGARs (reference span <= 150 when `short`, up to 250 otherwise).
+    fn varied(rng: &mut TestRng, short: bool) -> Cigar {
+        match rng.gen_range(6) {
+            0 => m(60),
+            1 => vec![(Kind::SoftClip, 5), (Kind::Match, 50)],
+            2 => vec![(Kind::Match, 30), (Kind::Insertion, 2), (Kind::Match, 30)],
+            3 => vec![(Kind::Match, 20), (Kind::Deletion, 3), (Kind::Match, 40)],
+            4 if short => m(80),
+            4 => vec![(Kind::Match, 25), (Kind::Skip, 200), (Kind::Match, 25)],
+            _ => vec![
+                (Kind::SequenceMatch, 10),
+                (Kind::SequenceMismatch, 3),
+                (Kind::Match, 30),
+            ],
+        }
+    }
+
+    /// Mostly plain flags, ~15% rejected by `RecordFilter::mapped_primary` (secondary, duplicate,
+    /// QC-fail, supplementary).
+    fn flag_mix(rng: &mut TestRng) -> u16 {
+        match rng.gen_range(24) {
+            0 => 1024,
+            1 => 256,
+            2 => 512,
+            3 => 2048,
+            4..=6 => 16,
+            _ => 0,
+        }
+    }
+
+    fn push(v: &mut Vec<Fx>, tid: usize, pos0: usize, flag: u16, cigar: Cigar) {
+        v.push(Fx {
+            tid: Some(tid),
+            pos0,
+            flag,
+            cigar,
+        });
+    }
+
+    /// `n` reads at one start with the filter/zero-span/unmapped mix; the first read is
+    /// `first_zero_span` (zero reference span) when asked, so the first *kept* read at the start
+    /// has no span.
+    fn pile(
+        v: &mut Vec<Fx>,
+        rng: &mut TestRng,
+        tid: usize,
+        pos0: usize,
+        n: usize,
+        len: usize,
+        first_zero_span: bool,
+    ) {
+        for i in 0..n {
+            let (flag, cigar) = if i == 0 && first_zero_span {
+                (0, vec![(Kind::SoftClip, 10)])
+            } else if i % 97 == 50 {
+                (0, zero_span(rng))
+            } else if i % 53 == 9 {
+                (4, m(len))
+            } else if i % 11 == 5 {
+                (1024, m(len))
+            } else if i % 13 == 7 {
+                (256, m(len))
+            } else {
+                ([0, 16][i % 2], m(len))
+            };
+            push(v, tid, pos0, flag, cigar);
+        }
+    }
+
+    /// Deep piles, long reads, leaf-boundary reads, gaps, zero-span / unmapped / filtered reads on
+    /// 3 contigs plus an empty fourth contig and trailing unplaced reads.
+    fn deep_reads(rng: &mut TestRng) -> Vec<Fx> {
+        let mut v = Vec::new();
+
+        // Contig 0: the `tid 0 / pos 0` iterator quirk. Mapped, placed-unmapped, zero-span at 0.
+        push(&mut v, 0, 0, 0, m(30));
+        push(&mut v, 0, 0, 4, m(30));
+        push(&mut v, 0, 0, 0, vec![(Kind::SoftClip, 10)]);
+        for _ in 0..11 {
+            push(&mut v, 0, 0, 0, m(30));
+        }
+        // Background with a gap (100k..110k and the tail) and every flavour of flag.
+        for i in 0..scaled(2500, 1200) {
+            let pos0 = 20 + i * 37 + rng.gen_range(30);
+            if pos0 > 99_000 {
+                break;
+            }
+            let (flag, cigar) = match rng.gen_range(40) {
+                0 => (0, zero_span(rng)),
+                1 => (4, m(25)),
+                _ => (flag_mix(rng), varied(rng, false)),
+            };
+            push(&mut v, 0, pos0, flag, cigar);
+        }
+        // Reads at leaf starts +-1 and +1024 +-1 for 2^14 and 2^12 leaves (two reads per start).
+        for (shift, ks) in [
+            (14usize, vec![1usize, 2, 3, 5, 8]),
+            (12, vec![1, 3, 9, 20, 30]),
+        ] {
+            for k in ks {
+                let y = k << shift;
+                for off in [-1i64, 0, 1, 1023, 1024, 1025] {
+                    for _ in 0..2 {
+                        push(&mut v, 0, (y as i64 + off) as usize, 0, m(70));
+                    }
+                }
+            }
+        }
+        // Long reads (20-60 kb) starting at leaf-ish positions; one with a 30 kb `N`.
+        for (pos0, cigar) in [
+            (16_383, m(20_000)),
+            (17_408, m(25_000)),
+            (32_769, m(35_000)),
+            (40_000, m(60_000)),
+            (4_097, m(21_000)),
+            (
+                50_000,
+                vec![(Kind::Match, 100), (Kind::Skip, 30_000), (Kind::Match, 100)],
+            ),
+            (70_000, m(20_000)),
+        ] {
+            push(&mut v, 0, pos0, 0, cigar);
+        }
+        // Piles: far above max_depth 8000 (with a zero-span first read), then piles at nearby starts
+        // whose predecessors still count (end == next start), then one far enough to be free.
+        let big = scaled(20_000, 9_000);
+        pile(&mut v, rng, 0, 66_036, big, 20, true);
+        pile(&mut v, rng, 0, 66_041, 20, 20, false);
+        pile(&mut v, rng, 0, 66_056, 20, 20, false);
+        pile(&mut v, rng, 0, 66_070, 15, 20, false);
+        // Piles of d-1, d, d+1, d+2 reads for max_depth d in {1, 5, 50}.
+        let mut at = 104_000;
+        for d in [1usize, 5, 50] {
+            for sz in [d.saturating_sub(1).max(1), d, d + 1, d + 2] {
+                pile(&mut v, rng, 0, at, sz, 20, false);
+                at += 1_500;
+            }
+        }
+        if !cfg!(debug_assertions) {
+            for sz in [7_999usize, 8_000, 8_001] {
+                pile(&mut v, rng, 0, at, sz, 20, false);
+                at += 1_500;
+            }
+        }
+        // Placed-unmapped reads anywhere (some inside piles' starts).
+        for _ in 0..60 {
+            let pos0 = rng.gen_range(100_000);
+            push(
+                &mut v,
+                0,
+                pos0,
+                4,
+                if pos0.is_multiple_of(3) {
+                    vec![]
+                } else {
+                    m(25)
+                },
+            );
+        }
+        push(&mut v, 0, 66_036, 4, m(20));
+        push(&mut v, 0, 66_041, 4, m(20));
+
+        // Contig 1: reads at 0 (tid != 0, no quirk), a 40 kb read from 0, long read to 80 kb.
+        push(&mut v, 1, 0, 0, vec![(Kind::SoftClip, 10)]);
+        for _ in 0..6 {
+            push(&mut v, 1, 0, 0, m(25));
+        }
+        push(&mut v, 1, 0, 0, m(40_000));
+        push(&mut v, 1, 20_000, 0, m(60_000));
+        for i in 0..scaled(1500, 800) {
+            let pos0 = 100 + i * 55 + rng.gen_range(20);
+            push(&mut v, 1, pos0, flag_mix(rng), varied(rng, false));
+        }
+        pile(&mut v, rng, 1, 70_000, 6, 20, false);
+        pile(&mut v, rng, 1, 72_000, 51, 20, false);
+
+        // Contig 2: reads at 0, a 25 kb read, background.
+        push(&mut v, 2, 0, 0, vec![]);
+        for _ in 0..5 {
+            push(&mut v, 2, 0, 0, m(25));
+        }
+        push(&mut v, 2, 10_000, 0, m(25_000));
+        for i in 0..scaled(600, 300) {
+            push(&mut v, 2, 100 + i * 90, flag_mix(rng), varied(rng, false));
+        }
+
+        // Contig 3 stays empty. Trailing unplaced unmapped reads.
+        for _ in 0..4 {
+            v.push(Fx {
+                tid: None,
+                pos0: 0,
+                flag: 4,
+                cigar: vec![],
+            });
+        }
+        v
+    }
+
+    /// 30x of ~100 bp reads on three contigs (all reads <= 150 bp, ~5% filtered, a few zero-span
+    /// and placed-unmapped reads).
+    fn short30x_reads(rng: &mut TestRng) -> Vec<Fx> {
+        let mut v = Vec::new();
+        let lens = [
+            scaled(60_000, 20_000),
+            scaled(20_000, 8_000),
+            scaled(10_000, 4_000),
+        ];
+        push(&mut v, 0, 0, 0, m(100));
+        push(&mut v, 0, 0, 0, m(100));
+        for (tid, &len) in lens.iter().enumerate() {
+            for j in 0..(len - 120) / 10 {
+                for _ in 0..3 {
+                    let pos0 = j * 10 + rng.gen_range(10);
+                    let (flag, cigar) = match rng.gen_range(150) {
+                        0 => (0, zero_span(rng)),
+                        1 => (4, m(100)),
+                        2..=7 => (1024, m(100)),
+                        _ if rng.gen_range(8) == 0 => {
+                            ([0, 16][rng.gen_range(2)], varied(rng, true))
+                        }
+                        _ => ([0, 16][rng.gen_range(2)], m(100)),
+                    };
+                    push(&mut v, tid, pos0, flag, cigar);
+                }
+            }
+        }
+        v
+    }
+
+    fn header() -> sam::Header {
+        let mut hdr_map = Map::<SamHeaderRecord>::default();
+        hdr_map
+            .other_fields_mut()
+            .insert(SORT_ORDER, COORDINATE.into());
+        let mut b = sam::Header::builder().set_header(hdr_map);
+        for (i, len) in LENS.iter().enumerate() {
+            b = b.add_reference_sequence(
+                format!("c{i}"),
+                Map::<ReferenceSequence>::new(NonZero::new(*len).unwrap()),
+            );
+        }
+        b.build()
+    }
+
+    fn ref_span(cigar: &Cigar) -> usize {
+        cigar
+            .iter()
+            .filter(|(k, _)| {
+                matches!(
+                    k,
+                    Kind::Match
+                        | Kind::SequenceMatch
+                        | Kind::SequenceMismatch
+                        | Kind::Deletion
+                        | Kind::Skip
+                )
+            })
+            .map(|c| c.1)
+            .sum()
+    }
+
+    fn to_record(i: usize, f: &Fx, rng: &mut TestRng) -> RecordBuf {
+        let qlen = if f.cigar.is_empty() {
+            6
+        } else {
+            f.cigar
+                .iter()
+                .filter(|(k, _)| {
+                    matches!(
+                        k,
+                        Kind::Match
+                            | Kind::Insertion
+                            | Kind::SoftClip
+                            | Kind::SequenceMatch
+                            | Kind::SequenceMismatch
+                    )
+                })
+                .map(|c| c.1)
+                .sum()
+        };
+        let seq: Vec<u8> = (0..qlen).map(|_| b"ACGT"[rng.gen_range(4)]).collect();
+        let qual: Vec<u8> = (0..qlen).map(|_| 2 + rng.gen_range(40) as u8).collect();
+        let mut b = RecordBuf::builder()
+            .set_name(format!("r{i}"))
+            .set_flags(Flags::from(f.flag))
+            .set_cigar(f.cigar.iter().map(|&(k, l)| Op::new(k, l)).collect())
+            .set_sequence(Sequence::from(seq))
+            .set_quality_scores(QualityScores::from(qual));
+        if let Some(tid) = f.tid {
+            b = b
+                .set_reference_sequence_id(tid)
+                .set_alignment_start(Position::try_from(f.pos0 + 1).unwrap())
+                .set_mapping_quality(MappingQuality::new(60).unwrap());
+        }
+        b.build()
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Fixture: one BAM, BAI + CSI(14) + CSI(12) built from the true spans (htslib semantics)
+    // ---------------------------------------------------------------------------------------
+
+    fn build_indexes(bam: &Path, fxs: &[Fx]) -> io::Result<[Arc<BamIndex>; 3]> {
+        let mut reader = File::open(bam).map(noodles_bam::io::Reader::new)?;
+        let hdr = reader.read_header()?;
+        let n_ref = hdr.reference_sequences().len();
+        let mut bai_ix = Indexer::default();
+        let mut csi_ix = [
+            Indexer::<BinnedIndex>::new(14, 5).unwrap(),
+            Indexer::<BinnedIndex>::new(12, 5).unwrap(),
+        ];
+        // (tid, start1, end1, chunk start) of mapped reads, for the htslib-style CSI `loffset`s.
+        let mut mapped: Vec<(usize, usize, usize, bgzf::VirtualPosition)> = Vec::new();
+        let mut chunk_start = reader.get_ref().virtual_position();
+        let mut rec = Record::default();
+        for f in fxs {
+            assert_ne!(reader.read_record(&mut rec)?, 0, "BAM shorter than fixture");
+            let chunk_end = reader.get_ref().virtual_position();
+            let is_mapped = f.flag & 4 == 0;
+            let ctx = f.tid.map(|tid| {
+                let s = f.pos0 + 1;
+                let e = if is_mapped {
+                    s + ref_span(&f.cigar).max(1) - 1
+                } else {
+                    s
+                };
+                (
+                    tid,
+                    Position::try_from(s).unwrap(),
+                    Position::try_from(e).unwrap(),
+                    is_mapped,
+                )
+            });
+            let chunk = Chunk::new(chunk_start, chunk_end);
+            bai_ix.add_record(ctx, chunk).map_err(io::Error::other)?;
+            for ix in &mut csi_ix {
+                ix.add_record(ctx, chunk).map_err(io::Error::other)?;
+            }
+            if let (Some((tid, s, e, true)), true) = (ctx, is_mapped) {
+                mapped.push((tid, s.get(), e.get(), chunk_start));
+            }
+            chunk_start = chunk_end;
+        }
+        let bai_idx: bai::Index = bai_ix.build(n_ref);
+        let [c14, c12] = csi_ix;
+        let csi_of =
+            |ix: Indexer<BinnedIndex>, ms: u8| -> csi::binning_index::index::Index<BinnedIndex> {
+                use csi::binning_index::{ReferenceSequence as _, index::ReferenceSequence};
+                let full = ix.build(n_ref);
+                let mut refs = Vec::new();
+                for (tid, f) in full.reference_sequences().iter().enumerate() {
+                    let recs: Vec<_> = mapped.iter().filter(|r| r.0 == tid).collect();
+                    let n_win = recs
+                        .iter()
+                        .map(|r| ((r.2 - 1) >> ms) + 1)
+                        .max()
+                        .unwrap_or(0);
+                    let mut off = vec![u64::MAX; n_win];
+                    for &&(_, s, e, cs) in &recs {
+                        for slot in &mut off[((s - 1) >> ms)..=((e - 1) >> ms)] {
+                            if *slot == u64::MAX {
+                                *slot = u64::from(cs);
+                            }
+                        }
+                    }
+                    for l in (0..n_win.saturating_sub(1)).rev() {
+                        if off[l] == u64::MAX {
+                            off[l] = off[l + 1];
+                        }
+                    }
+                    let first_bin = [0usize, 1, 9, 73, 585, 4681];
+                    let mut loffs = BinnedIndex::default();
+                    for &bin in f.bins().keys() {
+                        let lvl = (0..6).rev().find(|&l| first_bin[l] <= bin).unwrap();
+                        let bot = (bin - first_bin[lvl]) << (3 * (5 - lvl));
+                        let v = if bot < n_win { off[bot] } else { 0 };
+                        loffs.insert(bin, bgzf::VirtualPosition::from(v));
+                    }
+                    refs.push(ReferenceSequence::new(
+                        f.bins().clone(),
+                        loffs,
+                        f.metadata().cloned(),
+                    ));
+                }
+                csi::binning_index::index::Index::builder()
+                    .set_min_shift(ms)
+                    .set_depth(5)
+                    .set_reference_sequences(refs)
+                    .set_unplaced_unmapped_record_count(0)
+                    .build()
+            };
+        Ok([
+            Arc::new(BamIndex::Bai(bai_idx)),
+            Arc::new(BamIndex::Csi(csi_of(c14, 14))),
+            Arc::new(BamIndex::Csi(csi_of(c12, 12))),
+        ])
+    }
+
+    fn filter_of(id: u8) -> RecordFilter {
+        if id == 0 {
+            RecordFilter::all()
+        } else {
+            RecordFilter::mapped_primary()
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    struct ColSig {
+        tid: u32,
+        pos: u32,
+        depth: u32,
+        hash: u64,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn seg_hash(
+        name: &[u8],
+        qpos: Option<usize>,
+        base: Option<u8>,
+        qual: Option<u8>,
+        flags: [bool; 4],
+        indel: Indel,
+        inserted: &[u8],
+    ) -> u64 {
+        let mut h = FNV;
+        let mut mix = |v: u64| {
+            h = (h ^ v).wrapping_mul(FNV_P);
+            h ^= h >> 29;
+        };
+        for &b in name {
+            mix(u64::from(b));
+        }
+        mix(qpos.map_or(u64::MAX, |q| q as u64));
+        mix(base.map_or(1 << 20, u64::from));
+        mix(qual.map_or(1 << 21, u64::from));
+        for f in flags {
+            mix(u64::from(f));
+        }
+        mix(match indel {
+            Indel::None => 0,
+            Indel::Insertion(n) => 1 + 4 * n as u64,
+            Indel::Deletion(n) => 2 + 4 * n as u64,
+        });
+        for &b in inserted {
+            mix(u64::from(b) | 1 << 24);
+        }
+        h
+    }
+
+    fn fold(h: u64, seg: u64) -> u64 {
+        (h ^ seg).wrapping_mul(FNV_P).rotate_left(17)
+    }
+
+    fn col_sig(col: &crate::PileupColumn<'_>) -> ColSig {
+        let mut h = FNV;
+        let mut ins = Vec::new();
+        for s in col.segments() {
+            ins.clear();
+            let _ = s.write_inserted_bases(&mut ins);
+            h = fold(
+                h,
+                seg_hash(
+                    s.raw_name_bytes(),
+                    s.query_pos(),
+                    s.base(),
+                    s.qual(),
+                    [s.is_del(), s.is_refskip(), s.is_head(), s.is_tail()],
+                    s.indel(),
+                    &ins,
+                ),
+            );
+        }
+        ColSig {
+            tid: col.reference_sequence_id() as u32,
+            pos: col.pos() as u32,
+            depth: col.depth() as u32,
+            hash: h,
+        }
+    }
+
+    /// What one read adds to one column: its segment hash (and what `min_base_quality` needs).
+    struct Contrib {
+        pos: u32,
+        hash: u64,
+        qual: Option<u8>,
+        del_or_skip: bool,
+    }
+
+    /// `(filter id, max_depth, min_base_quality)` -> expected columns.
+    type ExpectedCache = HashMap<(u8, usize, u8), Arc<Vec<ColSig>>>;
+
+    struct Scn {
+        recs: Vec<RecordBuf>,
+        fix: TempBamFixture,
+        idx: [Arc<BamIndex>; 3],
+        /// `build_oracle_columns` of each read on its own, computed once.
+        contribs: std::sync::OnceLock<Vec<Vec<Contrib>>>,
+        exp: Mutex<ExpectedCache>,
+    }
+
+    impl Scn {
+        fn build(mut fxs: Vec<Fx>, seed: u64) -> Scn {
+            fxs.sort_by_key(|f| (f.tid.unwrap_or(usize::MAX), f.pos0));
+            let mut rng = TestRng::new(seed);
+            let recs: Vec<RecordBuf> = fxs
+                .iter()
+                .enumerate()
+                .map(|(i, f)| to_record(i, f, &mut rng))
+                .collect();
+            let fix = TempBamFixture::create(&header(), &recs, false).unwrap();
+            let idx = build_indexes(&fix.bam_path, &fxs).unwrap();
+            Scn {
+                recs,
+                fix,
+                idx,
+                contribs: std::sync::OnceLock::new(),
+                exp: Mutex::new(HashMap::new()),
+            }
+        }
+
+        /// Full-contig expected columns (non-empty only), sorted by `(tid, pos)`.
+        fn expected(&self, filter_id: u8, max_depth: usize, min_bq: u8) -> Arc<Vec<ColSig>> {
+            let key = (filter_id, max_depth.min(i32::MAX as usize), min_bq);
+            if let Some(v) = self.exp.lock().unwrap().get(&key) {
+                return v.clone();
+            }
+            let filter = filter_of(filter_id);
+            let idxs: Vec<usize> = (0..self.recs.len())
+                .filter(|&i| {
+                    let r = &self.recs[i];
+                    filter.matches_decoded(
+                        r.flags(),
+                        r.mapping_quality(),
+                        r.reference_sequence_id(),
+                        r.sequence().as_ref().len(),
+                        r.template_length(),
+                    )
+                })
+                .collect();
+            let kept = htslib_kept_of(&self.recs, &idxs, max_depth);
+            let contribs = self.contribs.get_or_init(|| {
+                self.recs
+                    .iter()
+                    .map(|rec| {
+                        let Some(tid) = rec.reference_sequence_id() else {
+                            return Vec::new();
+                        };
+                        let mut out = Vec::new();
+                        for (pos, segs) in
+                            build_oracle_columns(std::slice::from_ref(rec), 1, LENS[tid])
+                        {
+                            for seg in segs {
+                                out.push(Contrib {
+                                    pos: pos as u32,
+                                    hash: seg_hash(
+                                        seg.name.as_bytes(),
+                                        seg.qpos,
+                                        seg.base,
+                                        seg.qual,
+                                        [seg.is_del, seg.is_refskip, seg.is_head, seg.is_tail],
+                                        seg.indel,
+                                        &seg.inserted,
+                                    ),
+                                    qual: seg.qual,
+                                    del_or_skip: seg.is_del || seg.is_refskip,
+                                });
+                            }
+                        }
+                        out
+                    })
+                    .collect()
+            });
+            let mut acc: Vec<Vec<(u32, u64)>> =
+                LENS.iter().map(|&l| vec![(0, FNV); l + 2]).collect();
+            for (i, rec) in self.recs.iter().enumerate() {
+                if !kept[i] {
+                    continue;
+                }
+                let Some(tid) = rec.reference_sequence_id() else {
+                    continue;
+                };
+                for c in &contribs[i] {
+                    if min_bq > 0 && !c.del_or_skip && c.qual.is_none_or(|q| q < min_bq) {
+                        continue;
+                    }
+                    let e = &mut acc[tid][c.pos as usize];
+                    e.0 += 1;
+                    e.1 = fold(e.1, c.hash);
+                }
+            }
+            let mut out = Vec::new();
+            for (tid, cols) in acc.iter().enumerate() {
+                for (pos, &(depth, hash)) in cols.iter().enumerate() {
+                    if depth > 0 {
+                        out.push(ColSig {
+                            tid: tid as u32,
+                            pos: pos as u32,
+                            depth,
+                            hash,
+                        });
+                    }
+                }
+            }
+            let out = Arc::new(out);
+            self.exp.lock().unwrap().insert(key, out.clone());
+            out
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Regions
+    // ---------------------------------------------------------------------------------------
+
+    /// 1-based inclusive region on contig `tid`.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    struct Spec {
+        tid: usize,
+        start: usize,
+        end: usize,
+    }
+
+    impl Spec {
+        fn new(tid: usize, start: usize, end: usize) -> Spec {
+            Spec {
+                tid,
+                start: start.max(1),
+                end: end.min(LENS[tid]).max(start.max(1)),
+            }
+        }
+        fn region(&self) -> Region {
+            Region::new(
+                format!("c{}", self.tid),
+                Position::try_from(self.start).unwrap()..=Position::try_from(self.end).unwrap(),
+            )
+        }
+    }
+
+    fn whole_contigs() -> Vec<Spec> {
+        (0..4).map(|t| Spec::new(t, 1, LENS[t])).collect()
+    }
+
+    /// Regions whose starts sit at `leaf start + {0, 1, 2, 1023, 1024, 1025}` for 2^14 and 2^12
+    /// leaves (a read of <= 1023 bp that starts before the leaf can reach the first column only
+    /// when the start is within a read length of the leaf start).
+    fn leaf_offset_regions(rng: &mut TestRng, tid: usize, n: usize) -> Vec<Spec> {
+        let mut v = Vec::new();
+        // All six offsets on one fixed leaf, so every run covers each of them.
+        for off in [0usize, 1, 2, 1023, 1024, 1025] {
+            v.push(Spec::new(
+                tid,
+                (2 << 14) + off + 1,
+                (2 << 14) + off + 1 + 9_000,
+            ));
+        }
+        for _ in 0..n {
+            let shift = [14usize, 12][rng.gen_range(2)];
+            let k = 1 + rng.gen_range((LENS[tid] >> shift) - 2);
+            let off = [0usize, 1, 2, 1023, 1024, 1025][rng.gen_range(6)];
+            let start = (k << shift) + off + 1;
+            let len = 200 + rng.gen_range(30_000);
+            v.push(Spec::new(tid, start, start + len));
+        }
+        v
+    }
+
+    fn mixed_regions(rng: &mut TestRng, n: usize) -> Vec<Spec> {
+        let mut v = Vec::new();
+        for _ in 0..n {
+            let tid = rng.gen_range(4);
+            let start = 1 + rng.gen_range(LENS[tid]);
+            let len = [50usize, 3_000, 40_000][rng.gen_range(3)];
+            v.push(Spec::new(tid, start, start + len));
+        }
+        v
+    }
+
+    /// Merged per-contig 1-based inclusive intervals of `specs` (what the planner covers).
+    fn union(specs: &[Spec]) -> Vec<Vec<(usize, usize)>> {
+        let mut per: Vec<Vec<(usize, usize)>> = vec![Vec::new(); LENS.len()];
+        for s in specs {
+            per[s.tid].push((s.start, s.end));
+        }
+        for v in &mut per {
+            v.sort_unstable();
+            let mut out: Vec<(usize, usize)> = Vec::new();
+            for &(s, e) in v.iter() {
+                match out.last_mut() {
+                    Some(l) if s <= l.1 + 1 => l.1 = l.1.max(e),
+                    _ => out.push((s, e)),
+                }
+            }
+            *v = out;
+        }
+        per
+    }
+
+    /// Expected columns inside `specs`; with `skip_empty == false` empty columns are materialised.
+    fn restrict(full: &[ColSig], specs: &[Spec], skip_empty: bool) -> Vec<ColSig> {
+        let mut out = Vec::new();
+        for (tid, ivs) in union(specs).into_iter().enumerate() {
+            for (s, e) in ivs {
+                let lo = full.partition_point(|c| (c.tid as usize, c.pos as usize) < (tid, s));
+                let hi = full.partition_point(|c| (c.tid as usize, c.pos as usize) <= (tid, e));
+                if skip_empty {
+                    out.extend_from_slice(&full[lo..hi]);
+                } else {
+                    let mut it = full[lo..hi].iter().peekable();
+                    for pos in s..=e {
+                        if it.peek().is_some_and(|c| c.pos as usize == pos) {
+                            out.push(*it.next().unwrap());
+                        } else {
+                            out.push(ColSig {
+                                tid: tid as u32,
+                                pos: pos as u32,
+                                depth: 0,
+                                hash: FNV,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Running a configuration
+    // ---------------------------------------------------------------------------------------
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Api {
+        Windows,
+        WindowsFold,
+        ForEach,
+        Map,
+        FilterMap,
+        Reduce,
+        ParPileup,
+        ParPileupWith,
+        ParPileupMap,
+        ParPileupFilterMap,
+        ParPileupReduce,
+    }
+
+    const APIS: [Api; 11] = [
+        Api::Windows,
+        Api::WindowsFold,
+        Api::ForEach,
+        Api::Map,
+        Api::FilterMap,
+        Api::Reduce,
+        Api::ParPileup,
+        Api::ParPileupWith,
+        Api::ParPileupMap,
+        Api::ParPileupFilterMap,
+        Api::ParPileupReduce,
+    ];
+
+    impl Api {
+        /// `par_pileup*` take one region.
+        fn single(self) -> bool {
+            matches!(
+                self,
+                Api::ParPileup
+                    | Api::ParPileupWith
+                    | Api::ParPileupMap
+                    | Api::ParPileupFilterMap
+                    | Api::ParPileupReduce
+            )
+        }
+        /// Results arrive in genomic order (the others are per-worker / unordered).
+        fn ordered(self) -> bool {
+            !matches!(
+                self,
+                Api::WindowsFold | Api::ForEach | Api::ParPileup | Api::ParPileupWith
+            )
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct Cfg {
+        max_depth: usize,
+        threads: usize,
+        chunk: u64,
+        max_win: Option<usize>,
+        halo: usize,
+        io: IoMode,
+        idx: usize,
+        filter: u8,
+        api: Api,
+        rset: usize,
+        min_bq: u8,
+        skip_empty: bool,
+    }
+
+    impl Cfg {
+        fn base(max_depth: usize) -> Cfg {
+            Cfg {
+                max_depth,
+                threads: 2,
+                chunk: 256,
+                max_win: None,
+                halo: 0,
+                io: IoMode::Pread,
+                idx: 0,
+                filter: 0,
+                api: Api::Windows,
+                rset: 0,
+                min_bq: 0,
+                skip_empty: true,
+            }
+        }
+    }
+
+    struct Run {
+        sigs: Vec<ColSig>,
+        restarts: u64,
+        restart_bytes: u64,
+        /// Number of windows (only for [`Api::Windows`]).
+        windows: usize,
+    }
+
+    fn run_cfg(
+        scn: &Scn,
+        cfg: &Cfg,
+        specs: &[Spec],
+        pool: Option<Arc<rayon::ThreadPool>>,
+    ) -> io::Result<Run> {
+        let progress = Progress::new();
+        let mut plan = PlanConfig::default()
+            .with_target_chunk_bytes(cfg.chunk)
+            .with_halo_bp(cfg.halo);
+        if let Some(w) = cfg.max_win {
+            plan = plan.with_max_window_bp(w);
+        }
+        let pcfg = PileupConfig::default()
+            .with_max_depth(cfg.max_depth)
+            .with_min_base_quality(cfg.min_bq)
+            .with_skip_empty(cfg.skip_empty);
+        let b = ParallelReader::builder(&scn.fix.bam_path)
+            .index(scn.idx[cfg.idx].clone())
+            .io_mode(cfg.io)
+            .filter(filter_of(cfg.filter))
+            .plan_config(plan)
+            .pileup_config(pcfg)
+            .progress(progress.clone());
+        let reader = match pool {
+            Some(p) => b.thread_pool(p),
+            None => b.threads(cfg.threads),
+        }
+        .build()?;
+        let specs = if cfg.api.single() { &specs[..1] } else { specs };
+        let regions: Vec<Region> = specs.iter().map(Spec::region).collect();
+        let cell = Mutex::new(Vec::<ColSig>::new());
+        let mut windows = 0;
+        let sigs: Vec<ColSig> = match cfg.api {
+            Api::Windows => {
+                let parts = reader.par_pileup_windows(
+                    Some(&regions),
+                    pcfg,
+                    Vec::new,
+                    |acc: &mut Vec<ColSig>, _t, col| {
+                        acc.push(col_sig(&col));
+                        Ok(())
+                    },
+                )?;
+                windows = parts.len();
+                parts.into_iter().flatten().collect()
+            }
+            Api::WindowsFold => reader
+                .par_pileup_windows_fold(
+                    Some(&regions),
+                    pcfg,
+                    Vec::new,
+                    |acc: &mut Vec<ColSig>, _t, col| {
+                        acc.push(col_sig(&col));
+                        Ok(())
+                    },
+                )?
+                .into_iter()
+                .flatten()
+                .collect(),
+            Api::ForEach => {
+                reader.pileup_regions(&regions).for_each(|col| {
+                    cell.lock().unwrap().push(col_sig(&col));
+                    Ok(())
+                })?;
+                cell.into_inner().unwrap()
+            }
+            Api::Map => reader
+                .pileup_regions(&regions)
+                .map(|col| Ok(col_sig(&col)))?,
+            Api::FilterMap => reader
+                .pileup_regions(&regions)
+                .filter_map(|col| Ok(Some(col_sig(&col))))?,
+            Api::Reduce => reader.pileup_regions(&regions).reduce(
+                Vec::new,
+                |acc: &mut Vec<ColSig>, col| {
+                    acc.push(col_sig(&col));
+                    Ok(())
+                },
+                |mut a, mut b| {
+                    a.append(&mut b);
+                    a
+                },
+            )?,
+            Api::ParPileup => {
+                reader.par_pileup(&regions[0], |col| {
+                    cell.lock().unwrap().push(col_sig(&col));
+                    Ok(())
+                })?;
+                cell.into_inner().unwrap()
+            }
+            Api::ParPileupWith => {
+                reader.par_pileup_with(&regions[0], pcfg, |col| {
+                    cell.lock().unwrap().push(col_sig(&col));
+                    Ok(())
+                })?;
+                cell.into_inner().unwrap()
+            }
+            Api::ParPileupMap => reader.par_pileup_map(&regions[0], |col| Ok(col_sig(&col)))?,
+            Api::ParPileupFilterMap => {
+                reader.par_pileup_filter_map(&regions[0], |col| Ok(Some(col_sig(&col))))?
+            }
+            Api::ParPileupReduce => reader.par_pileup_reduce(
+                &regions[0],
+                Vec::new,
+                |acc: &mut Vec<ColSig>, col| {
+                    acc.push(col_sig(&col));
+                    Ok(())
+                },
+                |mut a, mut b| {
+                    a.append(&mut b);
+                    a
+                },
+            )?,
+        };
+        Ok(Run {
+            sigs,
+            restarts: progress.pileup_restarts(),
+            restart_bytes: progress.pileup_restart_comp_bytes(),
+            windows,
+        })
+    }
+
+    /// Every column of `exp` exactly once; in order if `ordered`.
+    fn check(mut got: Vec<ColSig>, exp: &[ColSig], ordered: bool, what: &dyn Fn() -> String) {
+        if !ordered {
+            got.sort_by_key(|c| (c.tid, c.pos));
+        }
+        let n = got.len().min(exp.len());
+        let first_diff = (0..n).find(|&i| got[i] != exp[i]);
+        if first_diff.is_none() && got.len() == exp.len() {
+            return;
+        }
+        let i = first_diff.unwrap_or(n);
+        panic!(
+            "{}\ncolumns: got {} expected {}; first difference at index {i}:\n  got      {:?}\n  expected {:?}",
+            what(),
+            got.len(),
+            exp.len(),
+            got.get(i),
+            exp.get(i),
+        );
+    }
+
+    /// Runs `cfg` and compares with the oracle; returns the run (for restart assertions).
+    fn run_and_check(
+        scn: &Scn,
+        rsets: &[Vec<Spec>],
+        cfg: &Cfg,
+        pool: Option<Arc<rayon::ThreadPool>>,
+    ) -> Run {
+        let specs = &rsets[cfg.rset];
+        let run = run_cfg(scn, cfg, specs, pool)
+            .unwrap_or_else(|e| panic!("run failed: {e}\nconfig {cfg:?}"));
+        let used = if cfg.api.single() { &specs[..1] } else { specs };
+        let exp = restrict(
+            &scn.expected(cfg.filter, cfg.max_depth, cfg.min_bq),
+            used,
+            cfg.skip_empty,
+        );
+        check(run.sigs.clone(), &exp, cfg.api.ordered(), &|| {
+            format!("config {cfg:?}\nregions {used:?}")
+        });
+        run
+    }
+
+    const CHUNKS: [u64; 4] = [256, 4 * 1024, 64 * 1024, 4 * 1024 * 1024];
+    const MAX_WINS: [Option<usize>; 3] = [None, Some(997), Some(20_000)];
+    const THREADS: [usize; 3] = [1, 2, 8];
+
+    fn random_cfg(rng: &mut TestRng, n_rsets: usize) -> Cfg {
+        Cfg {
+            max_depth: DEPTHS[rng.gen_range(DEPTHS.len())],
+            threads: THREADS[rng.gen_range(3)],
+            chunk: CHUNKS[rng.gen_range(4)],
+            max_win: MAX_WINS[rng.gen_range(3)],
+            halo: [0, 500][rng.gen_range(2)],
+            io: [IoMode::Pread, IoMode::Mmap][rng.gen_range(2)],
+            idx: rng.gen_range(3),
+            filter: rng.gen_range(2) as u8,
+            api: APIS[rng.gen_range(APIS.len())],
+            rset: rng.gen_range(n_rsets),
+            min_bq: 0,
+            skip_empty: true,
+        }
+    }
+
+    /// The matrix: anchors (every `max_depth` on the leaf-offset regions) plus a random sample, or
+    /// the full cartesian product of depth x threads x chunk x max_window x halo (432) with the
+    /// remaining dimensions (api, index, io, filter, region list) rotated pseudo-randomly.
+    fn matrix(n_rsets: usize, sample: usize) -> Vec<Cfg> {
+        let mut rng = TestRng::new(matrix_seed());
+        let mut cfgs = Vec::new();
+        for (i, d) in DEPTHS.iter().enumerate() {
+            let mut c = Cfg::base(*d);
+            c.rset = 1.min(n_rsets - 1);
+            c.idx = i % 3;
+            c.filter = (i % 2) as u8;
+            cfgs.push(c);
+        }
+        if full_matrix() && !cfg!(debug_assertions) {
+            for &d in &DEPTHS {
+                for &t in &THREADS {
+                    for &chunk in &CHUNKS {
+                        for &mw in &MAX_WINS {
+                            for &halo in &[0usize, 500] {
+                                let mut c = random_cfg(&mut rng, n_rsets);
+                                c.max_depth = d;
+                                c.threads = t;
+                                c.chunk = chunk;
+                                c.max_win = mw;
+                                c.halo = halo;
+                                cfgs.push(c);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let n = if full_matrix() { sample * 6 } else { sample };
+            for _ in 0..n {
+                cfgs.push(random_cfg(&mut rng, n_rsets));
+            }
+        }
+        cfgs
+    }
+
+    fn deep_scn() -> (Scn, Vec<Vec<Spec>>) {
+        let mut rng = TestRng::new(0x5EED_0003);
+        let scn = Scn::build(deep_reads(&mut rng), 0xABCD_1234);
+        let mut rng = TestRng::new(0x0B0E_0001);
+        let mut offsets = leaf_offset_regions(&mut rng, 0, 6);
+        // Contig starts (restarts end at the contig's first record, `All`), incl. tid 0 / pos 0.
+        offsets.push(Spec::new(1, 30_001, 33_000));
+        offsets.push(Spec::new(2, 20_001, 22_000));
+        offsets.push(Spec::new(0, 20_001, 21_000));
+        let piles = vec![
+            Spec::new(0, 66_037, 66_050),
+            Spec::new(0, 66_040, 66_100),
+            Spec::new(0, 66_041, 66_041),
+            Spec::new(0, 104_001, 104_050),
+            Spec::new(1, 70_001, 70_030),
+            Spec::new(1, 72_001, 72_030),
+            Spec::new(0, 66_030, 66_036),
+        ];
+        let rsets = vec![whole_contigs(), offsets, piles, mixed_regions(&mut rng, 8)];
+        (scn, rsets)
+    }
+
+    fn short_scn() -> (Scn, Vec<Vec<Spec>>) {
+        let mut rng = TestRng::new(0x5407_0030);
+        let scn = Scn::build(short30x_reads(&mut rng), 0x1357_9BDF);
+        let mut rng = TestRng::new(0x0B0E_0002);
+        let mut leaf = leaf_offset_regions(&mut rng, 0, 4);
+        leaf.push(Spec::new(1, 5_000, 7_500));
+        let rsets = vec![whole_contigs(), leaf, mixed_regions(&mut rng, 6)];
+        (scn, rsets)
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Tests
+    // ---------------------------------------------------------------------------------------
+
+    #[test]
+    fn deep_matrix_equals_htslib_oracle() {
+        let (scn, rsets) = deep_scn();
+        let cfgs = matrix(rsets.len(), scaled(40, 10));
+        let mut restarts = 0;
+        for cfg in &cfgs {
+            restarts += run_and_check(&scn, &rsets, cfg, None).restarts;
+        }
+        eprintln!("deep matrix: {} runs, {restarts} restarts", cfgs.len());
+    }
+
+    #[test]
+    fn short_reads_30x_are_exact_and_never_restart() {
+        let (scn, rsets) = short_scn();
+        let mut rng = TestRng::new(matrix_seed());
+        let mut n_windows = 0;
+        let depths: &[usize] = if cfg!(debug_assertions) {
+            &[8000, 5]
+        } else {
+            &DEPTHS
+        };
+        for idx in 0..3 {
+            for &depth in depths {
+                for &halo in &[0usize, 500] {
+                    let mut cfg = Cfg::base(depth);
+                    cfg.idx = idx;
+                    cfg.halo = halo;
+                    cfg.threads = THREADS[rng.gen_range(3)];
+                    cfg.chunk = [256, 1024][rng.gen_range(2)];
+                    cfg.api = if rng.gen_range(2) == 0 {
+                        Api::Windows
+                    } else {
+                        APIS[rng.gen_range(APIS.len())]
+                    };
+                    cfg.filter = rng.gen_range(2) as u8;
+                    // Whole contigs: internal window boundaries come from the planner only.
+                    let run = run_and_check(&scn, &rsets, &cfg, None);
+                    if cfg.api == Api::Windows {
+                        n_windows += run.windows;
+                    }
+                    if depth == 8000 || depth == 5 {
+                        assert_eq!(
+                            run.restarts, 0,
+                            "restart on 30x short reads: {cfg:?} ({} windows)",
+                            run.windows
+                        );
+                        assert_eq!(run.restart_bytes, 0);
+                    }
+                }
+            }
+        }
+        assert!(
+            n_windows >= scaled(30, 12),
+            "need many internal boundaries ({n_windows})"
+        );
+        // The generic matrix on the same fixture.
+        for cfg in matrix(rsets.len(), scaled(24, 8)) {
+            run_and_check(&scn, &rsets, &cfg, None);
+        }
+    }
+
+    #[test]
+    fn deep_piles_and_long_reads_restart_and_stay_exact() {
+        let (scn, rsets) = deep_scn();
+        let mut total = 0;
+        for (i, &depth) in [0usize, 1, 5, 50, 8000].iter().enumerate() {
+            let mut cfg = Cfg::base(depth);
+            cfg.rset = 1;
+            cfg.idx = i % 3;
+            cfg.threads = [1, 2, 8][i % 3];
+            let run = run_and_check(&scn, &rsets, &cfg, None);
+            assert!(
+                run.restarts > 0 && run.restart_bytes > 0,
+                "finite max_depth {depth} on leaf-offset regions must restart ({} restarts)",
+                run.restarts
+            );
+            total += run.restarts;
+            // Unlimited depth needs no certificate at all.
+            let mut unl = cfg.clone();
+            unl.max_depth = usize::MAX;
+            let run = run_and_check(&scn, &rsets, &unl, None);
+            assert_eq!(run.restarts, 0, "unlimited depth must never restart");
+        }
+        // Internal window boundaries crossing 20-60 kb reads restart even for whole contigs: the
+        // planner's own (snapped) split at 66,560 and capped windows.
+        let mut cfg = Cfg::base(5);
+        cfg.idx = 2;
+        let run = run_and_check(&scn, &rsets, &cfg, None);
+        assert!(
+            run.windows >= 3 && run.restarts > 0,
+            "{} windows",
+            run.windows
+        );
+        cfg.max_win = Some(5_000);
+        let capped = run_and_check(&scn, &rsets, &cfg, None);
+        assert!(capped.windows > 20 && capped.restarts > run.restarts);
+        eprintln!(
+            "deep/long restarts: {total} (+ {} whole-contig, {} capped)",
+            run.restarts, capped.restarts
+        );
+    }
+
+    /// Hand-built two-restart chain: E (long) is the second read at its start, so its admission
+    /// depends on F1/F2, which start before the first look-back leaf.
+    #[test]
+    fn restart_chain_reaches_exact_stream() {
+        let mut rng = TestRng::new(7);
+        let mut v = Vec::new();
+        for _ in 0..2 {
+            push(&mut v, 0, 81_900, 0, m(9_000)); // F1, F2: end 90_900
+        }
+        push(&mut v, 0, 90_000, 0, m(50)); // E0 (R1)
+        push(&mut v, 0, 90_000, 0, m(20_000)); // E: ambiguous until F1/F2 are complete
+        for i in 0..40 {
+            push(&mut v, 0, 98_000 + i * 90, 0, varied(&mut rng, true));
+        }
+        let scn = Scn::build(v, 11);
+        let rsets = vec![vec![Spec::new(0, 98_315, 101_000)]];
+        for idx in 0..3 {
+            let mut cfg = Cfg::base(2);
+            cfg.idx = idx;
+            cfg.threads = 1;
+            cfg.chunk = 4 << 20;
+            // `mapped_primary` excludes UNMAPPED, so the index query keeps its exact start (with
+            // `RecordFilter::all` CSI backs off to earlier windows, which can save a restart).
+            cfg.filter = 1;
+            let run = run_and_check(&scn, &rsets, &cfg, None);
+            if idx == 1 {
+                // noodles' CSI builder merges small bins into their parent, so the index query
+                // of CSI(14) starts at the merged bin's first read: F1/F2 are in the first stream
+                // and the first restart already reaches them.
+                assert!((1..=2).contains(&run.restarts), "index kind {idx}");
+            } else {
+                assert_eq!(run.restarts, 2, "index kind {idx}");
+            }
+            assert!(run.restart_bytes > 0);
+            cfg.filter = 0;
+            let run = run_and_check(&scn, &rsets, &cfg, None);
+            assert!((1..=2).contains(&run.restarts), "index kind {idx}");
+            // With max_depth 1 E0 alone already fills the start: same chain, still exact.
+            cfg.max_depth = 1;
+            run_and_check(&scn, &rsets, &cfg, None);
+            cfg.max_depth = usize::MAX;
+            assert_eq!(run_and_check(&scn, &rsets, &cfg, None).restarts, 0);
+            cfg.filter = 1;
+            cfg.max_depth = 0;
+            run_and_check(&scn, &rsets, &cfg, None);
+        }
+    }
+
+    #[test]
+    fn min_base_quality_skip_empty_false_and_empty_contig() {
+        let (scn, rsets) = deep_scn();
+        let mut rng = TestRng::new(matrix_seed());
+        for i in 0..scaled(24, 8) {
+            let mut cfg = random_cfg(&mut rng, rsets.len());
+            cfg.min_bq = [10, 25, 38][i % 3];
+            cfg.skip_empty = i % 2 == 0;
+            // Dense empty columns over whole contigs are huge: use the small region lists.
+            cfg.rset = 1 + (i % 3);
+            cfg.max_depth = [0usize, 5, 8000, usize::MAX][i % 4];
+            run_and_check(&scn, &rsets, &cfg, None);
+        }
+        // Empty contig c3 (no reads, no chunks) with and without `skip_empty`.
+        for skip_empty in [true, false] {
+            let mut cfg = Cfg::base(5);
+            cfg.skip_empty = skip_empty;
+            cfg.chunk = 4 << 20;
+            let r = [vec![Spec::new(3, 1, 3_000), Spec::new(3, 20_000, 21_000)]];
+            let run = run_and_check(&scn, &r, &cfg.clone(), None);
+            assert_eq!(run.restarts, 0);
+            assert_eq!(run.sigs.len(), if skip_empty { 0 } else { 3_000 + 1_001 });
+        }
+    }
+
+    /// Engines are pooled per Rayon thread: reuse one pool across back-to-back calls with
+    /// different `max_depth` / filters / regions and check nothing leaks between tasks.
+    #[test]
+    fn pooled_engines_do_not_leak_state_between_tasks() {
+        let (scn, rsets) = deep_scn();
+        let pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(3)
+                .build()
+                .unwrap(),
+        );
+        let mut rng = TestRng::new(matrix_seed());
+        for _ in 0..scaled(16, 8) {
+            let mut cfg = random_cfg(&mut rng, rsets.len());
+            cfg.api = [Api::Windows, Api::WindowsFold, Api::Map][rng.gen_range(3)];
+            run_and_check(&scn, &rsets, &cfg, Some(pool.clone()));
+        }
+    }
+
+    #[test]
+    fn restarts_honour_cancellation() {
+        let (scn, rsets) = deep_scn();
+        let progress = Progress::new();
+        let token = CancelToken::new();
+        let reader = ParallelReader::builder(&scn.fix.bam_path)
+            .index(scn.idx[0].clone())
+            .threads(2)
+            .cancel_token(token.clone())
+            .progress(progress.clone())
+            .plan_config(PlanConfig::default().with_target_chunk_bytes(256))
+            .pileup_config(PileupConfig::default().with_max_depth(5))
+            .build()
+            .unwrap();
+        let regions: Vec<Region> = rsets[1].iter().map(Spec::region).collect();
+        let seen = std::sync::atomic::AtomicUsize::new(0);
+        // Cancelling from inside the first column: the call returns Ok promptly, with a prefix.
+        let out = reader
+            .pileup_regions(&regions)
+            .map(|col| {
+                if seen.fetch_add(1, Ordering::Relaxed) == 0 {
+                    token.cancel();
+                }
+                Ok(col.pos())
+            })
+            .unwrap();
+        assert!(token.is_cancelled());
+        let full = scn.expected(0, 5, 0).len();
+        assert!(out.len() < full, "cancelled run must be partial");
+        // A pre-cancelled reader does no work at all.
+        let before = progress.pileup_restarts();
+        let out = reader
+            .pileup_regions(&regions)
+            .map(|c| Ok(c.pos()))
+            .unwrap();
+        assert!(out.is_empty());
+        assert_eq!(progress.pileup_restarts(), before);
+        // A cancelled *call* token (a worker error) stops the restart loop too: injected via an
+        // erroring callback, which must surface as the error, not hang.
+        token.reset();
+        let err = reader
+            .pileup_regions(&regions)
+            .map(|_col| -> io::Result<usize> { Err(io::Error::other("boom")) })
+            .unwrap_err();
+        assert_eq!(err.to_string(), "boom");
+    }
+
+    /// Pileup-planned windows put internal byte-balanced splits at `leaf start + 1024`; the public
+    /// planner (and every non-pileup caller) keeps splitting exactly on leaf starts, and user
+    /// region starts are never moved.
+    #[test]
+    fn pileup_planner_snaps_internal_splits_only() {
+        use crate::planner::{plan_windows, plan_windows_for_pileup};
+        let (scn, _) = short_scn();
+        let plan = PlanConfig::default().with_target_chunk_bytes(256);
+        let mut internal_total = 0;
+        for (idx, shift) in [(0usize, 14usize), (1, 14), (2, 12)] {
+            let leaf = 1usize << shift;
+            let reader = ParallelReader::builder(&scn.fix.bam_path)
+                .index(scn.idx[idx].clone())
+                .threads(2)
+                .plan_config(plan)
+                .build()
+                .unwrap();
+            let genomic = |mut w: Vec<crate::WindowTask>| {
+                w.sort_by_key(|t| t.window_index);
+                w
+            };
+            let plain = genomic(plan_windows(reader.header(), &scn.idx[idx], None, plan).unwrap());
+            let (snapped, _) =
+                plan_windows_for_pileup(reader.header(), &scn.idx[idx], None, plan, false, false)
+                    .unwrap();
+            let snapped = genomic(snapped);
+            assert_eq!(plain.len(), snapped.len(), "same number of windows");
+            for (p, q) in plain.iter().zip(&snapped) {
+                assert_eq!(p.reference_sequence_id, q.reference_sequence_id);
+                let (ps, pe) = p.emit_range();
+                let (qs, qe) = q.emit_range();
+                // Window i ends where window i + 1 starts: a split moves both by the same offset.
+                assert!(qs >= ps && qe >= pe);
+                // Internal splits only: contig starts / ends are never moved.
+                assert!(ps == 1 && qs == 1 || qs - ps == 1024, "{ps} -> {qs}");
+                assert!(qe == pe || qe - pe == 1024);
+                if ps > 1 {
+                    assert_eq!((ps - 1) % leaf, 0, "public planner splits on leaf starts");
+                    assert_eq!(
+                        (qs - 1) % leaf,
+                        1024,
+                        "pileup planner splits at leaf + 1024"
+                    );
+                    internal_total += 1;
+                }
+                // Fetch intervals follow the emit interval (halo 0) and the chunks are re-queried.
+                assert_eq!(q.fetch_range(), (qs, qe));
+            }
+            // Disjoint, gap-free cover of every non-empty contig.
+            for (tid, &len) in LENS.iter().enumerate().take(3) {
+                let ws: Vec<_> = snapped
+                    .iter()
+                    .filter(|w| w.reference_sequence_id == tid)
+                    .map(|w| w.emit_range())
+                    .collect();
+                assert_eq!(ws.first().map(|w| w.0), Some(1));
+                assert_eq!(ws.last().map(|w| w.1), Some(len));
+                assert!(ws.windows(2).all(|w| w[0].1 + 1 == w[1].0));
+            }
+            // A user region start inside a leaf stays where the user put it.
+            let r = [Spec::new(0, 1_234, 19_999).region()];
+            let (w, _) = plan_windows_for_pileup(
+                reader.header(),
+                &scn.idx[idx],
+                Some(&r),
+                plan,
+                false,
+                false,
+            )
+            .unwrap();
+            let first = w.iter().map(|t| t.emit_range().0).min().unwrap();
+            assert_eq!(first, 1_234);
+        }
+        assert!(internal_total > 6, "{internal_total} internal splits");
+    }
+
+    #[test]
+    fn complete_interval_sets_certify_columns() {
+        use crate::admission::{Admission, Complete, Verdict};
+        // Two query streams: starts in [101, 201) and [1001, MAX) are complete.
+        let ivs = [(101u64, 201u64), (1001, u64::MAX)];
+        let mut a = Admission::new(2);
+        a.begin_contig(1, Complete::Intervals(&ivs));
+        // Starts outside both intervals are undecided, including the gap and below `lo`.
+        assert_eq!(a.admit(50, 60), Verdict::Unknown);
+        assert_eq!(a.admit(100, 400), Verdict::Unknown);
+        // Complete start in the first interval: R1 is kept.
+        assert_eq!(a.admit(150, 160), Verdict::Keep);
+        // Gap between the intervals: undecided again.
+        assert_eq!(a.admit(500, 900), Verdict::Unknown);
+        assert_eq!(a.admit(1001, 1010), Verdict::Keep);
+        // Column certainty: `[lo - 1, hi)` of a complete interval, minus Unknown coverage (max
+        // Unknown end0 is 900 here).
+        assert!(!a.is_certain(50));
+        assert!(!a.is_certain(100)); // inside [lo - 1, hi) but covered by the Unknown read up to 400
+        assert!(!a.is_certain(399));
+        assert!(!a.is_certain(500)); // gap
+        assert!(!a.is_certain(899));
+        assert!(a.is_certain(1000));
+        assert!(a.is_certain(1_000_000));
+        // Without unknown reads, certainty is exactly the complete spans.
+        let mut b = Admission::new(2);
+        b.begin_contig(1, Complete::Intervals(&ivs));
+        assert!(!b.is_certain(99));
+        assert!(b.is_certain(100));
+        assert!(b.is_certain(200));
+        assert!(!b.is_certain(201));
+        assert!(!b.is_certain(999));
+        assert!(b.is_certain(1000));
+        // `From(q)` is `[q, MAX)`; `All` is always certain.
+        b.begin_contig(1, Complete::From(11));
+        assert!(!b.is_certain(9) && b.is_certain(10));
+        b.begin_contig(0, Complete::All);
+        assert!(b.is_certain(0));
+    }
 }

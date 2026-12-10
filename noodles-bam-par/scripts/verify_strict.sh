@@ -8,6 +8,11 @@ MANIFEST="$ROOT_DIR/Cargo.toml"
 # Scratch target dirs for coverage/sanitizer builds (kept out of the system /tmp).
 WORK_DIR="${CARGO_TARGET_DIR:-$ROOT_DIR/target}/noodles_bam_par_verify"
 
+# Run the exhaustive `pileup_admission_windows` matrix (release builds: the full cartesian
+# product of max_depth x threads x chunk size x window cap x halo; debug builds: a 6x larger
+# random sample). Seeds are printed (`NOODLES_BAM_PAR_MATRIX_SEED=<n>` replays a run).
+export NOODLES_BAM_PAR_FULL_MATRIX=1
+
 RUN_FAST=1
 RUN_COV=0
 RUN_SAN=0

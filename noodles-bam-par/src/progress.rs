@@ -59,6 +59,8 @@ pub struct Progress {
     cache_hits: AtomicU64,
     records_passed: AtomicU64,
     records_filtered: AtomicU64,
+    pileup_restarts: AtomicU64,
+    pileup_restart_comp_bytes: AtomicU64,
 }
 
 impl Progress {
@@ -100,6 +102,29 @@ impl Progress {
         }
     }
 
+    /// Records one `max_depth` certificate restart of a window-mode pileup task that re-read
+    /// `comp_bytes` compressed bytes (see [`PileupConfig::max_depth`](crate::PileupConfig::max_depth)).
+    #[inline]
+    pub(crate) fn add_pileup_restart(&self, comp_bytes: u64) {
+        self.pileup_restarts.fetch_add(1, Ordering::Relaxed);
+        self.pileup_restart_comp_bytes
+            .fetch_add(comp_bytes, Ordering::Relaxed);
+    }
+
+    /// Number of times a window-mode pileup task had to restart with a longer look-back stream to
+    /// reproduce `htslib`'s `max_depth` read admission exactly (cumulative until [`Self::reset`]).
+    ///
+    /// Restarts are rare: they only happen when reads that start before a window's index leaf
+    /// reach the window's columns and `max_depth` is finite. They never change results, only cost.
+    pub fn pileup_restarts(&self) -> u64 {
+        self.pileup_restarts.load(Ordering::Relaxed)
+    }
+
+    /// Compressed BGZF bytes spanned by all restart streams counted in [`Self::pileup_restarts`].
+    pub fn pileup_restart_comp_bytes(&self) -> u64 {
+        self.pileup_restart_comp_bytes.load(Ordering::Relaxed)
+    }
+
     /// Returns a consistent counter snapshot.
     pub fn snapshot(&self) -> ProgressSnapshot {
         ProgressSnapshot {
@@ -120,5 +145,7 @@ impl Progress {
         self.cache_hits.store(0, Ordering::Relaxed);
         self.records_passed.store(0, Ordering::Relaxed);
         self.records_filtered.store(0, Ordering::Relaxed);
+        self.pileup_restarts.store(0, Ordering::Relaxed);
+        self.pileup_restart_comp_bytes.store(0, Ordering::Relaxed);
     }
 }

@@ -8,8 +8,11 @@ use noodles_sam::alignment::record::{Flags, MappingQuality};
 ///
 /// # Pileup Column Existence
 ///
-/// Reads rejected by [`RecordFilter`] never enter `PileupEngine` (which also keeps [`PileupConfig::max_depth`](crate::PileupConfig::max_depth)
-/// focused on matching reads). With [`PileupConfig::skip_empty`](crate::PileupConfig::skip_empty) enabled (`true` by default), a site
+/// Reads rejected by [`RecordFilter`] never enter `PileupEngine` and are invisible to the
+/// `max_depth` admission ([`PileupConfig::max_depth`](crate::PileupConfig::max_depth) behaves exactly
+/// as an `htslib` pileup iterator fed with only the matching reads, so rejected reads neither
+/// count towards nor get dropped by it; `UNMAPPED` reads are skipped by the pileup regardless
+/// of the filter). With [`PileupConfig::skip_empty`](crate::PileupConfig::skip_empty) enabled (`true` by default), a site
 /// covered only by rejected reads emits no [`PileupColumn`](crate::PileupColumn). If downstream logic needs an empty
 /// column at sites covered only by e.g. `SECONDARY` or non-proper-pair reads, exclude only
 /// `Flags::UNMAPPED` on [`RecordFilter`] and filter remaining reads inside the column callback.

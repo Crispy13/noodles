@@ -36,9 +36,12 @@
 //! starts get [`Verdict::Unknown`]; for complete starts the exact counts `K` (Keep verdicts with
 //! `end0 >= P`) and `U` (Unknown verdicts with `end0 >= P`) bracket the true count in
 //! `[K, K + U]`, which decides Drop (`K >= maxcnt`), Keep (`K + U < maxcnt`) or Unknown.
-//! Callers pass `complete_from = Some(Yq + 1)`.
+//! Window-mode callers pass [`Complete::From`]`(Yq + 1)`; a stream assembled from several index
+//! queries passes one half-open interval of complete starts per query
+//! ([`Complete::Intervals`]); a stream that begins at the contig's first record is
+//! [`Complete::All`].
 
-// Allowed until the pileup engines consume this module: wired in stage 3.
+// `Complete::Intervals` and the interval-set accessors are for the site-mode pileup (a later stage).
 #![allow(dead_code)]
 
 use std::{cmp::Reverse, collections::BinaryHeap};
@@ -142,11 +145,26 @@ impl EndQueue {
     }
 }
 
+/// Which read starts of a contig stream are *complete* (see the [module docs](self)).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Complete<'a> {
+    /// The stream begins at the contig's first record: every verdict is exact, including the
+    /// `tid 0 / pos 0` iterator quirk.
+    All,
+    /// A single index-query stream: starts `>= q` (0-based) are complete. Callers pass
+    /// `q = Yq + 1` where `Yq` is the 0-based start of the query leaf.
+    From(u64),
+    /// Sorted, disjoint half-open 0-based intervals `[lo, hi)` of complete starts, one per index
+    /// query that contributed to the stream (`lo = Yq + 1` of that query, `hi` = first start the
+    /// query no longer guarantees). `hi == u64::MAX` is "unbounded".
+    Intervals(&'a [(u64, u64)]),
+}
+
 /// Per-contig htslib read admission state machine.
 ///
 /// ```text
 /// let mut a = Admission::new(max_depth);
-/// a.begin_contig(tid, None);                 // stream starts at the contig's first record
+/// a.begin_contig(tid, Complete::All);        // stream starts at the contig's first record
 /// for read in reads_in_file_order {          // mapped, tid >= 0, passed the user filter
 ///     match a.admit(start0, end0) { Verdict::Keep => ..., _ => ... }
 /// }
@@ -161,7 +179,12 @@ pub(crate) struct Admission {
     unlimited: bool,
     /// `true` iff the contig is `tid 0` and the stream is complete (iterator starts at 0/0).
     quirk0: bool,
-    complete_from: Option<u64>,
+    /// `true` iff every start is complete ([`Complete::All`]).
+    all_complete: bool,
+    /// Sorted disjoint `[lo, hi)` intervals of complete starts (empty when `all_complete`).
+    complete: Vec<(u64, u64)>,
+    /// Cursor into `complete`: first interval with `hi > cur_p` (starts are non-decreasing).
+    iv_idx: usize,
     cur_p: u64,
     have_cur: bool,
     known: EndQueue,
@@ -177,7 +200,9 @@ impl Admission {
             maxcnt,
             unlimited: maxcnt >= UNLIMITED,
             quirk0: false,
-            complete_from: None,
+            all_complete: true,
+            complete: Vec::new(),
+            iv_idx: 0,
             cur_p: 0,
             have_cur: false,
             known: EndQueue::new(),
@@ -187,23 +212,57 @@ impl Admission {
         }
     }
 
+    /// Changes `maxcnt` (the next [`Self::begin_contig`] resets all other state), so pooled
+    /// instances can be reused across calls with different configurations.
+    pub(crate) fn set_maxcnt(&mut self, maxcnt: usize) {
+        self.maxcnt = maxcnt;
+        self.unlimited = maxcnt >= UNLIMITED;
+    }
+
     /// Starts a new contig stream (resets all state, keeps allocations).
     ///
-    /// * `complete_from == None`: the stream begins at the contig's first record, so every verdict
-    ///   is exact (including the `tid 0 / pos 0` iterator quirk).
-    /// * `complete_from == Some(q)`: an index-query stream; starts `>= q` are complete (stage 3
-    ///   passes `q = Yq + 1`, `Yq` being the query leaf start), earlier starts yield
-    ///   [`Verdict::Unknown`]. The first-read-at-start rule is only applied to complete starts and
-    ///   the `tid 0 / pos 0` quirk is not (a suffix stream is never the start of the iterator).
-    pub(crate) fn begin_contig(&mut self, tid: usize, complete_from: Option<u64>) {
-        self.quirk0 = tid == 0 && complete_from.is_none();
-        self.complete_from = complete_from;
+    /// * [`Complete::All`]: the stream begins at the contig's first record, so every verdict is
+    ///   exact (including the `tid 0 / pos 0` iterator quirk).
+    /// * [`Complete::From`] / [`Complete::Intervals`]: an index-query stream; starts outside the
+    ///   complete set yield [`Verdict::Unknown`]. The first-read-at-start rule is only applied to
+    ///   complete starts and the `tid 0 / pos 0` quirk is not (a suffix stream is never the start
+    ///   of the iterator).
+    pub(crate) fn begin_contig(&mut self, tid: usize, complete: Complete<'_>) {
+        self.quirk0 = tid == 0 && complete == Complete::All;
+        self.complete.clear();
+        self.all_complete = false;
+        match complete {
+            Complete::All => self.all_complete = true,
+            Complete::From(q) => self.complete.push((q, u64::MAX)),
+            Complete::Intervals(ivs) => {
+                debug_assert!(ivs.iter().all(|&(lo, hi)| lo < hi));
+                debug_assert!(ivs.windows(2).all(|w| w[0].1 <= w[1].0));
+                self.complete.extend_from_slice(ivs);
+            }
+        }
+        self.iv_idx = 0;
         self.cur_p = 0;
         self.have_cur = false;
         self.known.clear();
         self.unknown.clear();
         self.unknown_max_end0 = 0;
         self.unknown_min_start0 = u64::MAX;
+    }
+
+    /// Whether `start0` (non-decreasing between calls) is a complete start.
+    #[inline(always)]
+    fn is_complete_start(&mut self, start0: u64) -> bool {
+        if self.all_complete {
+            return true;
+        }
+        while let Some(&(_, hi)) = self.complete.get(self.iv_idx)
+            && start0 >= hi
+        {
+            self.iv_idx += 1;
+        }
+        self.complete
+            .get(self.iv_idx)
+            .is_some_and(|&(lo, _)| start0 >= lo)
     }
 
     /// Admits the next read of the contig (file order: `start0` non-decreasing). `end0 =
@@ -219,7 +278,7 @@ impl Admission {
         let new_start = !(self.have_cur && self.cur_p == start0);
         self.cur_p = start0;
         self.have_cur = true;
-        let complete = self.complete_from.is_none_or(|q| start0 >= q);
+        let complete = self.is_complete_start(start0);
         // First read at this start; the iterator quirk makes every read at tid0:0 "generic".
         let r1 = new_start && !(self.quirk0 && start0 == 0);
 
@@ -291,14 +350,30 @@ impl Admission {
     /// such read; reads admitted later only affect later or not-yet-certain columns).
     ///
     /// A column is certain iff no [`Verdict::Unknown`] read (with non-zero span) covers it, i.e.
-    /// `col >= max end0 of Unknown reads`; and, for a suffix stream, `col >= Yq` (reads covering
-    /// `col` all have `end0 > col >= Yq` and are therefore in the stream; for `col < Yq` some
-    /// could be missing). Columns of a complete stream are always certain.
+    /// `col >= max end0 of Unknown reads`; and, for a query stream, `col` lies in
+    /// `[lo - 1, hi)` of one complete interval (`lo - 1 = Yq`: reads covering `col >= Yq` all have
+    /// `end0 > Yq` and are therefore in the stream; for `col < Yq` some could be missing; `hi`
+    /// bounds what the query guarantees). Columns of a complete stream are always certain.
     #[inline]
     pub(crate) fn is_certain(&self, col: u64) -> bool {
-        self.complete_from
-            .is_none_or(|q| col >= q.saturating_sub(1))
-            && col >= self.unknown_max_end0
+        if self.all_complete {
+            return true;
+        }
+        col >= self.unknown_max_end0 && self.in_complete_span(col)
+    }
+
+    #[inline]
+    fn in_complete_span(&self, col: u64) -> bool {
+        match self.complete.as_slice() {
+            [] => false,
+            [(lo, hi)] => col >= lo.saturating_sub(1) && col < *hi,
+            ivs => {
+                // First interval whose `hi > col`; certain iff it also starts at or before `col + 1`.
+                let i = ivs.partition_point(|&(_, hi)| hi <= col);
+                ivs.get(i)
+                    .is_some_and(|&(lo, _)| col >= lo.saturating_sub(1))
+            }
+        }
     }
 
     /// Number of queued `end0` entries (memory-bound checks in tests).

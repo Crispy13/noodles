@@ -2,19 +2,25 @@
 
 use std::{cell::RefCell, io, iter::FusedIterator, ops::Range};
 
-use noodles_bam::RecordRef;
+use noodles_bam::{Index as BamIndex, RecordRef};
 use noodles_core::Position;
+use noodles_csi::binning_index::index::reference_sequence::bin::Chunk;
 use noodles_sam::alignment::record::{Flags, MappingQuality};
 
 use crate::{
     RawRecord,
+    admission::{Admission, Complete, Verdict},
     aux::{AuxValueRef, find_aux_float, find_aux_int, find_aux_raw, find_aux_str},
     block_stream::BlockStream,
     ext::{
         BAM_BASE_LUT, EffCigar, alignment_span_fast_bytes, decode_bam_sequence_into,
-        decode_bam_sequence_string_into, effective_cigar,
+        decode_bam_sequence_string_into, effective_cigar, effective_ref_span,
     },
-    planner::{RegionTask, TargetRegion, WindowTask},
+    planner::{
+        RegionTask, TargetRegion, WindowTask, leaf_floor, leaf_min_shift, pos_or_err,
+        query_index_fast, sum_chunk_comp_bytes,
+    },
+    progress::Progress,
     raw_record::RawRecord as RawRecordExt,
     reader::stream_task_raw_bytes,
 };
@@ -76,7 +82,33 @@ fn decode_bam_base_at(raw_bytes: &[u8], seq_start: usize, idx: usize) -> u8 {
 /// [`ParallelReader::par_pileup_windows`](crate::ParallelReader::par_pileup_windows).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PileupConfig {
-    /// Maximum active overlapping reads kept at any column (default: `8_000`, matching `samtools`/`pysam`).
+    /// `htslib`'s `bam_plp_set_maxcnt` (default: `8_000`, matching `samtools`/`pysam`), reproduced
+    /// **exactly** by the window-mode pileup APIs ([`ParallelReader::pileup`](crate::ParallelReader::pileup),
+    /// [`ParallelReader::pileup_regions`](crate::ParallelReader::pileup_regions),
+    /// [`ParallelReader::par_pileup_windows`](crate::ParallelReader::par_pileup_windows) and the
+    /// `par_pileup*` wrappers).
+    ///
+    /// Every column equals what an `htslib` `bam_plp` iterator over the whole contig yields for
+    /// that column: reads are admitted in file order (after the reader's
+    /// [`RecordFilter`](crate::RecordFilter)); a read that starts at the same position as the
+    /// previous admitted read is dropped when at least `max_depth` kept reads still reach that
+    /// position. The first read at each start position is always kept. Consequently:
+    ///
+    /// * the depth of a column **can exceed `max_depth`** (a deep pile of reads starting at
+    ///   different positions is not truncated); `max_depth` bounds how many reads are admitted per
+    ///   start position, as in `samtools mpileup -d`;
+    /// * `max_depth == 0` keeps only the first read at each start position (and, like `htslib`,
+    ///   nothing at `tid 0 / pos 0`);
+    /// * `max_depth >= i32::MAX` (including `usize::MAX`) means unlimited;
+    /// * reads with the `UNMAPPED` flag are skipped before admission, even if they are placed, so
+    ///   they never count and never appear in a column;
+    /// * results do not depend on regions, window boundaries, [`PlanConfig`](crate::PlanConfig)
+    ///   settings, thread count or [`IoMode`](crate::IoMode). When the index stream of a window
+    ///   cannot decide a read's admission, the window is transparently re-read from further back
+    ///   (see [`Progress::pileup_restarts`](crate::Progress::pileup_restarts)).
+    ///
+    /// The site-mode (`par_pileup_sites*`) and multi-BAM pileups still apply the previous
+    /// "at most `max_depth` active reads per column" cap.
     pub max_depth: usize,
     /// Minimum Phred base quality required for aligned bases (`M`/`=`/`X`); deletions and ref-skips
     /// are unaffected (default: `0`).
@@ -898,11 +930,79 @@ impl ActiveCursor {
     }
 }
 
+/// "No legacy depth cap": passed to the push functions by the `htslib`-exact window path, whose
+/// admission is decided by [`Admission`] before a read is pushed.
+const NO_LEGACY_CAP: usize = usize::MAX;
+
+/// Per-call context of the window-mode `max_depth` admission (see [`PileupEngine::run_window`]).
+pub(crate) struct AdmitCtx<'a> {
+    index: &'a BamIndex,
+    /// Index leaf shift (`min_shift`; 14 for BAI).
+    min_shift: u8,
+    exclude_unmapped: bool,
+    stats: Option<&'a Progress>,
+}
+
+impl<'a> AdmitCtx<'a> {
+    pub(crate) fn new(
+        index: &'a BamIndex,
+        exclude_unmapped: bool,
+        stats: Option<&'a Progress>,
+    ) -> Self {
+        Self {
+            index,
+            min_shift: leaf_min_shift(index),
+            exclude_unmapped,
+            stats,
+        }
+    }
+}
+
+/// Outcome of one pass over a window stream.
+enum PassEnd {
+    Done,
+    /// Column `resume_pos` (1-based) is not certain with this stream; nothing at or after it was
+    /// emitted.
+    Uncertain {
+        resume_pos: usize,
+    },
+}
+
 pub(crate) struct PileupEngine {
     active: Vec<ActiveCursor>,
     slab: Vec<u8>,
     live_bytes: usize,
     entries: Vec<SegmentEntry>,
+    /// `htslib` read admission; fully reset by `begin_contig` at the start of every pass, so no
+    /// state survives between tasks.
+    admission: Admission,
+}
+
+/// Reference span of `raw`'s effective (CG-resolved) CIGAR, as `bam_cigar2rlen` computes it.
+#[inline(always)]
+fn read_ref_span(raw: &[u8]) -> io::Result<u64> {
+    if u16::from_le_bytes([raw[12], raw[13]]) == 1 {
+        let off = 32 + usize::from(raw[8]);
+        if let Some(b) = raw.get(off..off + 4) {
+            let word = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            let code = word & 0x0F;
+            // A lone `<l_seq>S` may still be a `CG` placeholder; every other single op is final.
+            if code != 4 {
+                if code > 8 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("invalid BAM CIGAR op code {code}"),
+                    ));
+                }
+                return Ok(if matches!(code, 0 | 2 | 3 | 7 | 8) {
+                    u64::from(word >> 4)
+                } else {
+                    0
+                });
+            }
+        }
+    }
+    effective_ref_span(raw)
 }
 
 impl PileupEngine {
@@ -912,6 +1012,7 @@ impl PileupEngine {
             slab: Vec::new(),
             live_bytes: 0,
             entries: Vec::new(),
+            admission: Admission::new(PileupConfig::default().max_depth),
         }
     }
 
@@ -990,8 +1091,13 @@ impl PileupEngine {
         }
     }
 
+    /// Legacy (non-`htslib`) depth cap: accept a read only while fewer than `max_depth` reads are
+    /// active at `target_pos`. Used by the site-mode and multi-BAM pileups only.
+    ///
+    // TODO(stage 3b / stage 4): replace by [`Admission`] in `run_region_task_sites` and `multi.rs`,
+    // then delete this and the `max_depth` parameters of the push functions.
     #[inline]
-    fn can_accept(&mut self, target_pos: usize, max_depth: usize) -> bool {
+    fn legacy_cap_accepts(&mut self, target_pos: usize, max_depth: usize) -> bool {
         if self.active.len() >= max_depth {
             self.prune_expired(target_pos);
             if self.active.len() >= max_depth {
@@ -1014,7 +1120,7 @@ impl PileupEngine {
         code: u8,
         op_len: u32,
     ) -> io::Result<()> {
-        if align_end < target_pos || !self.can_accept(target_pos, max_depth) {
+        if align_end < target_pos || !self.legacy_cap_accepts(target_pos, max_depth) {
             return Ok(());
         }
         let align_start_u32 = u32::try_from(align_start).map_err(|_| {
@@ -1068,7 +1174,7 @@ impl PileupEngine {
         l_read_name: usize,
         eff: EffCigar,
     ) -> io::Result<()> {
-        if align_end < target_pos || !self.can_accept(target_pos, max_depth) {
+        if align_end < target_pos || !self.legacy_cap_accepts(target_pos, max_depth) {
             return Ok(());
         }
         let align_start_u32 = u32::try_from(align_start).map_err(|_| {
@@ -1335,49 +1441,181 @@ impl PileupEngine {
         }
     }
 
+    /// Pushes a read that [`Admission`] kept and that reaches `target_pos` (1-based).
+    #[inline]
+    fn push_admitted(
+        &mut self,
+        raw: &[u8],
+        align_start: usize,
+        align_end: usize,
+        target_pos: usize,
+    ) -> io::Result<()> {
+        self.push_from_raw_slice(raw, align_start, align_end, target_pos, NO_LEGACY_CAP)
+    }
+
+    /// Streams one window and emits its columns exactly as an `htslib` `bam_plp` iterator over
+    /// the whole contig would (`max_depth` admission, see [`PileupConfig::max_depth`]).
+    ///
+    /// Every mapped read of the stream is admitted, whether or not it reaches the window; only
+    /// kept reads that cover the current column enter the active set. The stream starts at the
+    /// index leaf of `task.fetch_interval`, so reads at starts up to that leaf cannot be decided
+    /// ([`Verdict::Unknown`]). A column covered by such a read is not emitted from this pass:
+    /// the pass aborts and the window is re-run with a stream that starts further back (4x longer
+    /// look-back each time, ending at the contig's first record, which is always exact), emitting
+    /// only the columns not yet emitted. Restarts affect cost only, never the output.
     pub(crate) fn run_window<F>(
         &mut self,
         task: &WindowTask,
         stream: &mut BlockStream,
         config: PileupConfig,
+        ctx: &AdmitCtx<'_>,
         mut on_column: F,
     ) -> io::Result<()>
     where
         F: FnMut(PileupColumn<'_>) -> io::Result<()>,
     {
-        self.clear_active();
-
-        let (start, end) = task.emit_range();
+        let (emit_start, emit_end) = task.emit_range();
         let ref_id = task.reference_sequence_id;
-        let mut cur_pos = start;
+        let (fetch_start, fetch_end) = task.fetch_range();
+        self.admission.set_maxcnt(config.max_depth);
 
-        stream_task_raw_bytes(
-            stream,
-            ref_id,
-            end,
-            &task.bgzf_chunks,
-            |raw, align_start| {
-                let flush_target = align_start.min(end.saturating_add(1));
-                if cur_pos < flush_target {
-                    self.flush_until(ref_id, &mut cur_pos, flush_target, config, &mut on_column)?;
-                }
-
-                if align_start > end {
-                    return Ok(false);
-                }
-
-                self.try_push_raw_if_covering(raw, align_start, cur_pos, config.max_depth)?;
-                Ok(true)
-            },
-        )?;
-
-        let end_plus_one = end.saturating_add(1);
-        if cur_pos < end_plus_one {
-            self.flush_until(ref_id, &mut cur_pos, end_plus_one, config, &mut on_column)?;
+        // `task.bgzf_chunks` is the index query of `fetch_interval`; by leaf invariance it equals
+        // the query of the leaf containing `fetch_start` (0-based `Yq`).
+        let mut leaf = leaf_floor((fetch_start - 1) as u64, ctx.min_shift);
+        let mut complete = if leaf == 0 {
+            Complete::All
+        } else {
+            Complete::From(leaf + 1)
+        };
+        let mut restart_chunks: Vec<Chunk> = Vec::new();
+        let mut restarted = false;
+        let mut resume = emit_start;
+        loop {
+            let chunks: &[Chunk] = if restarted {
+                &restart_chunks
+            } else {
+                &task.bgzf_chunks
+            };
+            let resume_pos = match self.run_window_pass(
+                ref_id,
+                emit_end,
+                stream,
+                chunks,
+                complete,
+                resume,
+                config,
+                &mut on_column,
+            )? {
+                PassEnd::Done => break,
+                PassEnd::Uncertain { resume_pos } => resume_pos,
+            };
+            if stream.is_cancelled() {
+                break;
+            }
+            debug_assert!(resume_pos >= resume);
+            resume = resume_pos;
+            let resume0 = (resume_pos - 1) as u64;
+            let new_leaf = if restarted {
+                leaf_floor(
+                    resume0.saturating_sub(4u64.saturating_mul(resume0 - leaf)),
+                    ctx.min_shift,
+                )
+            } else {
+                // Strictly before the query leaf and before the first undecided read, so that read
+                // becomes a complete start of the new stream.
+                let first_unknown = self
+                    .admission
+                    .unknown_min_start0()
+                    .map_or(u64::MAX, |s| s.saturating_sub(1));
+                leaf_floor(first_unknown.min(leaf - 1), ctx.min_shift)
+            };
+            debug_assert!(new_leaf < leaf);
+            leaf = new_leaf;
+            complete = if leaf == 0 {
+                Complete::All
+            } else {
+                Complete::From(leaf + 1)
+            };
+            restart_chunks = query_index_fast(
+                ctx.index,
+                ref_id,
+                pos_or_err(leaf as usize + 1)?,
+                pos_or_err(fetch_end)?,
+                ctx.exclude_unmapped,
+            )?;
+            if let Some(stats) = ctx.stats {
+                stats.add_pileup_restart(sum_chunk_comp_bytes(&restart_chunks));
+            }
+            restarted = true;
         }
-
         self.clear_active();
         Ok(())
+    }
+
+    /// One pass over `chunks` (the whole stream is admitted; columns `< resume` are neither
+    /// stepped nor emitted).
+    #[allow(clippy::too_many_arguments)]
+    fn run_window_pass<F>(
+        &mut self,
+        ref_id: usize,
+        end: usize,
+        stream: &mut BlockStream,
+        chunks: &[Chunk],
+        complete: Complete<'_>,
+        resume: usize,
+        config: PileupConfig,
+        on_column: &mut F,
+    ) -> io::Result<PassEnd>
+    where
+        F: FnMut(PileupColumn<'_>) -> io::Result<()>,
+    {
+        self.clear_active();
+        self.admission.begin_contig(ref_id, complete);
+
+        let mut cur_pos = resume;
+        let mut uncertain: Option<usize> = None;
+        let end_plus_one = end.saturating_add(1);
+
+        stream_task_raw_bytes(stream, ref_id, end, chunks, |raw, align_start| {
+            // `bam_plp_push` skips unmapped reads before admission.
+            if raw[14] & 0x04 != 0 {
+                return Ok(true);
+            }
+            let flush_target = align_start.min(end_plus_one);
+            if cur_pos < flush_target {
+                // Every read with start <= column has been admitted (reads are start-sorted).
+                if !self.admission.is_certain((cur_pos - 1) as u64) {
+                    uncertain = Some(cur_pos);
+                    return Ok(false);
+                }
+                self.flush_until(ref_id, &mut cur_pos, flush_target, config, on_column)?;
+            }
+
+            let span = read_ref_span(raw)?;
+            let start0 = (align_start - 1) as u64;
+            if self.admission.admit(start0, start0 + span) == Verdict::Keep && span > 0 {
+                let align_end = align_start.saturating_add(span as usize - 1);
+                if align_end >= cur_pos {
+                    self.push_admitted(raw, align_start, align_end, cur_pos.max(align_start))?;
+                }
+            }
+            Ok(true)
+        })?;
+
+        if let Some(resume_pos) = uncertain {
+            self.clear_active();
+            return Ok(PassEnd::Uncertain { resume_pos });
+        }
+        if cur_pos < end_plus_one {
+            if !self.admission.is_certain((cur_pos - 1) as u64) {
+                self.clear_active();
+                return Ok(PassEnd::Uncertain {
+                    resume_pos: cur_pos,
+                });
+            }
+            self.flush_until(ref_id, &mut cur_pos, end_plus_one, config, on_column)?;
+        }
+        Ok(PassEnd::Done)
     }
 
     pub(crate) fn run_region_task_sites<F>(

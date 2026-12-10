@@ -30,12 +30,14 @@ use crate::{
     filter::RecordFilter,
     ordered::{run_ordered_bounded, run_ordered_bounded_checked},
     pileup::{
-        LocalPileupEngine, PileupColumn, PileupConfig, PileupEngine, checkout_local_pileup_engine,
+        AdmitCtx, LocalPileupEngine, PileupColumn, PileupConfig, PileupEngine,
+        checkout_local_pileup_engine,
     },
     planner::{
         ByteChunk, PlanConfig, RegionTask, WindowTask, find_unmapped_start_vpos,
         plan_regions_for_sites_with_filter, plan_regions_with_filter,
-        plan_whole_file_with_tail_sync, plan_windows_all, resolve_closed_region,
+        plan_whole_file_with_tail_sync, plan_windows_all, plan_windows_for_pileup,
+        resolve_closed_region,
     },
     progress::{CancelToken, Progress},
     raw_record::BamRecordDecoder,
@@ -581,8 +583,12 @@ impl ParallelReader {
         Ok(tasks)
     }
 
-    /// Inspects how [`Self::par_windows`] / [`Self::par_pileup_windows`] plans `regions` with this
-    /// reader's active [`PlanConfig`] and [`RecordFilter`] (pass result to [`crate::PlanStats::from_window_tasks`]).
+    /// Inspects how [`Self::par_windows`] plans `regions` with this reader's active [`PlanConfig`]
+    /// and [`RecordFilter`] (pass result to [`crate::PlanStats::from_window_tasks`]).
+    ///
+    /// [`Self::par_pileup_windows`] and the other pileup APIs use the same plan except that
+    /// internal byte-balanced boundaries are shifted `1024` bp into their index leaf (see
+    /// [`Self::par_pileup_windows`]).
     pub fn plan_windows(&self, regions: Option<&[Region]>) -> io::Result<Vec<WindowTask>> {
         let index = self.require_index()?;
         let (windows, _) = self.install(|| {
@@ -1189,6 +1195,15 @@ impl ParallelReader {
     /// Streams per-base [`PileupColumn`]s across byte-balanced windows in parallel, reusing one
     /// per-thread pileup buffer pool and returning per-window accumulators in deterministic genomic order.
     ///
+    /// # `max_depth` and window boundaries
+    ///
+    /// Columns follow `htslib` exactly, see [`PileupConfig::max_depth`]: they do not depend on how
+    /// the windows are cut. Internal byte-balanced window boundaries are placed `1024` bp inside an
+    /// index leaf (`leaf start + 1024`) rather than on the leaf start, so the `&WindowTask` handed
+    /// to `f` can have `emit_interval` / `fetch_interval` starts that differ from
+    /// [`plan_windows`](Self::plan_windows) by that offset. Starts of user regions and cuts by
+    /// [`PlanConfig::max_window_bp`] are never moved.
+    ///
     /// # Performance
     ///
     /// Non-touching intervals in `regions` are planned as separate windows. For clustered VCF sites
@@ -1214,7 +1229,7 @@ impl ParallelReader {
         }
         self.source.advise_sequential();
         let (windows, single_prefix) = self.install(|| {
-            plan_windows_all(
+            plan_windows_for_pileup(
                 &self.header,
                 index,
                 regions,
@@ -1224,6 +1239,7 @@ impl ParallelReader {
             )
         })?;
         let call_cancel = CancelToken::new();
+        let admit_ctx = AdmitCtx::new(index, self.excludes_unmapped(), self.progress.as_deref());
         let mut results = self.run_pooled_tasks(
             windows.len(),
             single_prefix,
@@ -1234,7 +1250,9 @@ impl ParallelReader {
                 let task = &windows[i];
                 let mut acc = init();
                 let engine = engine_opt.expect("pileup engine pooled");
-                engine.run_window(task, stream, config, |col| f(&mut acc, task, col))?;
+                engine.run_window(task, stream, config, &admit_ctx, |col| {
+                    f(&mut acc, task, col)
+                })?;
                 Ok((task.window_index, acc))
             },
         )?;
@@ -1267,7 +1285,7 @@ impl ParallelReader {
         }
         self.source.advise_sequential();
         let (windows, single_prefix) = self.install(|| {
-            plan_windows_all(
+            plan_windows_for_pileup(
                 &self.header,
                 index,
                 regions,
@@ -1277,6 +1295,7 @@ impl ParallelReader {
             )
         })?;
         let call_cancel = CancelToken::new();
+        let admit_ctx = AdmitCtx::new(index, self.excludes_unmapped(), self.progress.as_deref());
         self.run_pooled_workers(
             windows.len(),
             single_prefix,
@@ -1286,7 +1305,7 @@ impl ParallelReader {
             |acc, engine_opt, stream, i| {
                 let task = &windows[i];
                 let engine = engine_opt.expect("pileup engine pooled");
-                engine.run_window(task, stream, config, |col| f(acc, task, col))
+                engine.run_window(task, stream, config, &admit_ctx, |col| f(acc, task, col))
             },
             std::convert::identity,
         )
