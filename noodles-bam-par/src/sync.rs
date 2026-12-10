@@ -9,6 +9,7 @@ use noodles_sam as sam;
 use rayon::prelude::*;
 
 use crate::{
+    aux::{AuxValueRef, find_aux_raw},
     block_stream::{BlockSource, MAX_BGZF_BLOCK_SIZE, inflate_bgzf_slice, parse_bgzf_header},
     planner::{ByteChunk, PlanConfig},
     progress::CancelToken,
@@ -653,7 +654,7 @@ fn read_u32_le(buf: &[u8]) -> Option<u32> {
 
 /// Outcome of validating the record chain starting at one candidate offset.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ChainStatus {
+pub(crate) enum ChainStatus {
     /// The chain is long enough and every record in it is plausible.
     Valid,
     /// Everything seen so far is plausible but more inflated bytes are needed to decide.
@@ -669,7 +670,12 @@ enum ChainStatus {
 /// the end of the data (`reached_end`) after two records also accepts. Cheap fixed-field checks
 /// run as soon as a record's head is available, so a random offset with a plausible `block_size`
 /// is rejected without waiting for the (possibly huge) rest of the record.
-fn chain_status(buf: &[u8], start: usize, contig_lens: &[usize], reached_end: bool) -> ChainStatus {
+pub(crate) fn chain_status(
+    buf: &[u8],
+    start: usize,
+    contig_lens: &[usize],
+    reached_end: bool,
+) -> ChainStatus {
     let more = if reached_end {
         ChainStatus::Invalid
     } else {
@@ -818,7 +824,7 @@ fn is_plausible_record_head(rec: &[u8], rec_len: usize, contig_lens: &[usize]) -
     aux_off <= rec_len
 }
 
-fn is_plausible_bam_record(rec: &[u8], contig_lens: &[usize]) -> bool {
+pub(crate) fn is_plausible_bam_record(rec: &[u8], contig_lens: &[usize]) -> bool {
     if !is_plausible_record_head(rec, rec.len(), contig_lens) {
         return false;
     }
@@ -832,24 +838,20 @@ fn is_plausible_bam_record(rec: &[u8], contig_lens: &[usize]) -> bool {
     let qual_off = seq_off + l_seq_u.div_ceil(2);
     let aux_off = qual_off + l_seq_u;
 
-    if n_cigar_op > 0 {
+    // A `CG:B,I` long CIGAR replaces the stored one (htslib `bam_tag2cigar`), which is then only a
+    // placeholder of any shape: its ops and query length are not checked.
+    if n_cigar_op > 0 && !has_cg_cigar(rec, n_cigar_op, l_seq_u, cigar_off, aux_off) {
         let mut query_len = 0usize;
         let cigar_slice = &rec[cigar_off..seq_off];
         let (ops, []) = cigar_slice.as_chunks::<4>() else {
             return false;
         };
-        let is_long_cigar_sentinel = if n_cigar_op == 2 && l_seq_u > 0 {
-            let w0 = u32::from_le_bytes(ops[0]);
-            let w1 = u32::from_le_bytes(ops[1]);
-            (w0 & 0xF) == 4 && (w0 >> 4) as usize == l_seq_u && (w1 & 0xF) == 3
-        } else {
-            false
-        };
         for &raw in ops {
             let w = u32::from_le_bytes(raw);
             let op = w & 0x0F;
             let len = (w >> 4) as usize;
-            if op > 8 || len == 0 {
+            // Zero-length ops are legal (and `0S mN` is the placeholder of an empty `SEQ`).
+            if op > 8 {
                 return false;
             }
             if ((QUERY_CONSUMING_MASK >> op) & 1) != 0 {
@@ -859,7 +861,7 @@ fn is_plausible_bam_record(rec: &[u8], contig_lens: &[usize]) -> bool {
                 query_len = next;
             }
         }
-        if l_seq_u > 0 && !is_long_cigar_sentinel && query_len != l_seq_u {
+        if l_seq_u > 0 && query_len != l_seq_u {
             return false;
         }
     }
@@ -873,6 +875,39 @@ fn is_plausible_bam_record(rec: &[u8], contig_lens: &[usize]) -> bool {
     }
 
     validate_aux_tags(&rec[aux_off..])
+}
+
+/// `true` if the effective CIGAR of the record comes from its `CG` tag, by the `bam_tag2cigar`
+/// rule (see [`effective_cigar`](crate::ext::effective_cigar)): the first stored op is
+/// `l_seq S`, the record is placed, and the first `CG` tag is a `B,I` / `B,i` array of at least
+/// `n_cigar_op` and fewer than `2^29` elements. A malformed aux block is "no".
+fn has_cg_cigar(
+    rec: &[u8],
+    n_cigar_op: usize,
+    l_seq: usize,
+    cigar_off: usize,
+    aux_off: usize,
+) -> bool {
+    let w0 = u32::from_le_bytes([
+        rec[cigar_off],
+        rec[cigar_off + 1],
+        rec[cigar_off + 2],
+        rec[cigar_off + 3],
+    ]);
+    let ref_id = i32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]);
+    let pos = i32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]);
+    // Cheap tests first (this runs for every record), like `effective_cigar`.
+    if w0 != (4 | ((l_seq as u32) << 4)) || ref_id < 0 || pos < 0 {
+        return false;
+    }
+    matches!(
+        find_aux_raw(&rec[aux_off..], *b"CG"),
+        Ok(Some(AuxValueRef::Array {
+            subtype: b'I' | b'i',
+            count,
+            ..
+        })) if count >= n_cigar_op && count < 1 << 29
+    )
 }
 
 fn validate_aux_tags(aux: &[u8]) -> bool {

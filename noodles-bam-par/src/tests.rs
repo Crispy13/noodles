@@ -1451,16 +1451,39 @@ fn test_resolve_closed_region_bounds_and_clamping() -> io::Result<()> {
         "chr1",
         Position::MIN..=Position::try_from(999_999_999).unwrap(),
     );
-    let (ref_id, start, end) = crate::planner::resolve_closed_region(&header, &huge)?;
+    let (ref_id, start, end) = crate::planner::resolve_closed_region(&header, &huge)?
+        .expect("region starts inside the contig");
     assert_eq!(ref_id, 0);
     assert_eq!(start.get(), 1);
     assert_eq!(end.get(), 200_000);
 
     let full = Region::new("chr1", ..);
-    let (f_id, f_start, f_end) = crate::planner::resolve_closed_region(&header, &full)?;
+    let (f_id, f_start, f_end) = crate::planner::resolve_closed_region(&header, &full)?
+        .expect("region starts inside the contig");
     assert_eq!(f_id, 0);
     assert_eq!(f_start.get(), 1);
     assert_eq!(f_end.get(), 200_000);
+
+    // A region that starts beyond the contig selects nothing (as in `noodles-bam` `query` and
+    // `htslib` `fetch`); a reversed one stays an error wherever it lies.
+    let at_end = Region::new(
+        "chr1",
+        Position::try_from(200_000).unwrap()..=Position::try_from(300_000).unwrap(),
+    );
+    assert!(crate::planner::resolve_closed_region(&header, &at_end)?.is_some());
+    for (s0, e0) in [(200_001usize, 300_000usize), (999_999, 1_000_000)] {
+        let beyond = Region::new(
+            "chr1",
+            Position::try_from(s0).unwrap()..=Position::try_from(e0).unwrap(),
+        );
+        assert!(crate::planner::resolve_closed_region(&header, &beyond)?.is_none());
+    }
+    let reversed_beyond = Region::new(
+        "chr1",
+        Position::try_from(300_000).unwrap()..=Position::try_from(250_000).unwrap(),
+    );
+    let err = crate::planner::resolve_closed_region(&header, &reversed_beyond).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
 
     Ok(())
 }
@@ -3153,7 +3176,7 @@ fn oracle_pileup_window_impl(
                 if !seg.is_del
                     && !seg.is_refskip
                     && config.min_base_quality > 0
-                    && seg.qual.is_none_or(|q| q < config.min_base_quality)
+                    && seg.qual.is_some_and(|q| q < config.min_base_quality)
                 {
                     continue;
                 }
@@ -4358,7 +4381,8 @@ fn test_query_index_fast_parity_bai_and_csi_with_placed_unmapped() -> io::Result
 
         for exclude_unmapped in [false, true] {
             for q in &queries {
-                let (ref_id, start, end) = crate::planner::resolve_closed_region(&header, q)?;
+                let (ref_id, start, end) = crate::planner::resolve_closed_region(&header, q)?
+                    .expect("region starts inside the contig");
                 let slow_chunks =
                     noodles_csi::BinningIndex::query(index, ref_id, (start..=end).into())?;
                 let fast_chunks =
@@ -4402,7 +4426,8 @@ fn test_query_index_fast_parity_bai_and_csi_with_placed_unmapped() -> io::Result
         }
 
         // Verify `max_off` trims trailing chunks past `chr1:16450-16450` (later bins exist at 80000/140000).
-        let (ref_id, s, e) = crate::planner::resolve_closed_region(&header, &queries[0])?;
+        let (ref_id, s, e) = crate::planner::resolve_closed_region(&header, &queries[0])?
+            .expect("region starts inside the contig");
         let slow_early = noodles_csi::BinningIndex::query(index, ref_id, (s..=e).into())?;
         let fast_early = crate::planner::query_index_fast(index, ref_id, s, e, true)?;
         let slow_end = slow_early
@@ -6244,7 +6269,8 @@ fn test_compute_max_off_128kb_and_1mb_boundaries() -> io::Result<()> {
 
         for reg_str in ["chr1:130000-131072", "chr1:1048000-1048576"] {
             let reg: Region = reg_str.parse().unwrap();
-            let (tid, start, end) = crate::planner::resolve_closed_region(r.header(), &reg)?;
+            let (tid, start, end) = crate::planner::resolve_closed_region(r.header(), &reg)?
+                .expect("region starts inside the contig");
             let chunks = crate::planner::query_index_fast(idx, tid, start, end, true)?;
             assert!(!chunks.is_empty());
 
@@ -6444,7 +6470,8 @@ fn test_region_record_stream_nested_overlapping_targets() -> io::Result<()> {
     // Brute-force intersection oracle over targets.
     let mut expected_hits: Vec<(usize, String)> = Vec::new();
     for (orig_idx, reg) in targets.iter().enumerate() {
-        let (_, ts, te) = crate::planner::resolve_closed_region(reader.header(), reg)?;
+        let (_, ts, te) = crate::planner::resolve_closed_region(reader.header(), reg)?
+            .expect("region starts inside the contig");
         let (ts_bp, te_bp) = (ts.get(), te.get());
         for rec in &records {
             let rs = rec.alignment_start().unwrap().get();
@@ -16518,7 +16545,7 @@ mod cg_long_cigar {
         let mut cols = build_oracle_columns(&data.truth[tid], 1, CHR1_LEN.max(CHR2_LEN));
         if min_q > 0 {
             for segs in cols.values_mut() {
-                segs.retain(|s| s.is_del || s.is_refskip || s.qual.is_some_and(|q| q >= min_q));
+                segs.retain(|s| s.is_del || s.is_refskip || s.qual.is_none_or(|q| q >= min_q));
             }
             cols.retain(|_, s| !s.is_empty());
         }
@@ -21427,4 +21454,5 @@ mod cycle7_batch_a {
     }
 }
 
+mod cycle7_batch_b;
 mod cycle7_batch_c;

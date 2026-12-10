@@ -4,6 +4,44 @@
 
 ### Changed
 
+  * bam-par/pileup: `PileupConfig::min_base_quality` treats a missing quality (`0xFF`, a
+    record without `QUAL`) as passing every threshold, like `record.qual()[qpos] >= min`
+    with `rust-htslib` (neither `htslib` nor `noodles` filter by base quality). Before, such
+    bases were dropped as soon as `min_base_quality > 0`. Deletions and ref-skips have no
+    query base and stay unfiltered.
+
+  * bam-par/multi: `MultiBamReader::new` returns `InvalidInput` (naming the contig, both
+    lengths and the two reader indices) when a contig present in several headers has
+    different lengths. Different contig orders and contigs missing from some samples stay
+    allowed.
+
+  * bam-par/planner: a region (or site) that starts beyond the end of its contig selects
+    nothing, as with stock `noodles-bam` `query` and `htslib` `fetch`, instead of failing
+    the whole call with `InvalidInput`. It is skipped by `plan_regions`, `plan_sites`,
+    `plan_windows`, `par_fetch_regions*`, `par_query*`, `par_windows*`, `par_pileup_*`,
+    `par_depth_windows`, `par_query_to_writer` and the `MultiBamReader` equivalents (the
+    other regions are processed; `TargetRegion::original_index` still indexes the input
+    slice); `par_depth` returns an empty `Vec`. An end past the contig is clamped as
+    before. An unknown contig name and a reversed interval (start > end, also beyond the
+    contig) stay `InvalidInput`.
+
+  * bam-par/pileup: zero-length CIGAR ops behave exactly like htslib's `resolve_cigar2`
+    (verified on 783 CIGARs against real htslib). A zero-length `M`/`=`/`X`/`D`/`N` is an op
+    of its own and takes the first column of what follows, reporting its own type there
+    (`5M0D5M`: the sixth column is a deletion, `5M0N5M`: a ref-skip; `0D5M`: the first
+    column is a deletion); zero-length `I`, `S`, `H`, `P` and `0M` between aligned ops change
+    nothing. A zero-length `I`/`D` is never an indel (`Indel::Insertion(0)` /
+    `Indel::Deletion(0)` are gone: `5M0D`, `5M0I` and `5M0D5M` report no indel at the fifth
+    column). `par_depth` / `par_depth_windows` follow the same columns (a zero-length `D`/`N` removes the
+    column it takes over, as `samtools depth` does). Reads without a zero-length op take the
+    unchanged fast path.
+
+  * bam-par/sync: the unindexed record-start check accepts any stored CIGAR when a `CG:B,I` /
+    `CG:B,i` tag replaces it (the `bam_tag2cigar` rule: first op `l_seq S`, placed record, tag
+    with at least `n_cigar_op` elements; before, only `[l_seq S, mN]`), and zero-length ops
+    (including the `0S mN` placeholder of an empty `SEQ`). Planning of such files splits
+    where it used to find no plausible record start; the records read are the same.
+
   * bam-par/writer: `ParallelWriter` is a pipeline. Full batches of staged blocks are now
     owned pool jobs (at most four in flight, buffers recycled) instead of a synchronous
     `par_iter` followed by the sink writes: the caller keeps encoding and staging while
@@ -124,6 +162,18 @@
     (was 32) and releases spill buffers larger than 1 MiB.
 
 ### Fixed
+
+  * bam-par/pileup: a cancelled pileup no longer emits columns built from the reads read
+    before the cancellation. After a `CancelToken` fired, the end-of-stream flush of window
+    mode, site mode and `MultiBamReader` (and a window of `par_depth_windows` / `par_depth`)
+    used the partial read set, so the last columns of the running tasks were too shallow (or
+    raw depth-difference markers). Now no column is emitted after the stream stopped; the
+    columns delivered before are exact. The unordered `par_*` APIs still return `Ok` with an
+    incomplete result, but a window or task cut short is no longer returned partly filled
+    (`par_pileup_windows`, `par_pileup_sites`, `par_depth_windows` and the multi-BAM ones drop
+    it; `par_depth` zeroes it; the `_fold` variants keep the columns folded before the cut).
+    Cancellation is read from the stream (not the token), so a cancel followed by a `reset`
+    is still seen, and an early stop requested by the engine is not mistaken for it.
 
   * bam-par/writer: a panic in the `predicate` of `par_filter_to_writer` /
     `par_query_to_writer` no longer leaves a truncated BAM that looks complete. The writer

@@ -1,6 +1,7 @@
 //! Synchronized multi-BAM parallel window streaming (Tumor/Normal & cohort `mpileup`).
 
 use std::{
+    collections::HashMap,
     io,
     ops::ControlFlow,
     sync::atomic::{AtomicUsize, Ordering},
@@ -203,6 +204,11 @@ pub struct MultiBamReader {
 impl MultiBamReader {
     /// Builds a synchronized reader from an ordered list of indexed [`ParallelReader`]s
     /// (e.g., `[tumor, normal]`).
+    ///
+    /// Contigs are matched by name. The BAMs may list them in a different order or lack some
+    /// (such a sample has empty columns there), but a name present in several headers must have
+    /// the same length in all of them, otherwise this returns [`io::ErrorKind::InvalidInput`]
+    /// (BAMs aligned to different reference builds cannot be piled up together).
     pub fn new(readers: Vec<ParallelReader>) -> io::Result<Self> {
         if readers.is_empty() {
             return Err(io::Error::new(
@@ -218,6 +224,23 @@ impl MultiBamReader {
                         "reader {i} is missing an index (.bai/.csi required for MultiBamReader)"
                     ),
                 ));
+            }
+        }
+        let mut first_seen: HashMap<&[u8], (usize, usize)> = HashMap::new();
+        for (i, r) in readers.iter().enumerate() {
+            for (name, rs) in r.header().reference_sequences() {
+                let len = rs.length().get();
+                let (j, first_len) = *first_seen.entry(name.as_slice()).or_insert((i, len));
+                if first_len != len {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "reference sequence {} has length {first_len} in reader {j} but \
+                             {len} in reader {i}",
+                            String::from_utf8_lossy(name.as_slice()),
+                        ),
+                    ));
+                }
             }
         }
         Ok(Self { readers })
@@ -706,6 +729,13 @@ impl MultiBamReader {
     /// offset; user region starts and [`PlanConfig::max_window_bp`](crate::PlanConfig::max_window_bp)
     /// cuts are never moved.
     ///
+    /// # Cancellation
+    ///
+    /// After a [`CancelToken`] of any reader fires the call returns `Ok` with
+    /// an incomplete result: the columns already handed to `f` are exact (none is built from
+    /// the reads read so far only), and a window or task cut short is dropped from the returned
+    /// `Vec` (`par_pileup_sites` too; the `_fold` variants keep what was folded before the cut).
+    ///
     /// # Performance
     ///
     /// Group nearby VCF sites into `2–10 kb` batch intervals before passing `regions` so adjacent
@@ -746,10 +776,12 @@ impl MultiBamReader {
             |local, streams, engines, samples, w_idx| {
                 let task = &windows[w_idx];
                 let mut acc = init();
-                run_multi_pileup_window_into(
+                // A window cut short by cancellation is dropped, not returned partly filled.
+                if run_multi_pileup_window_into(
                     task, &ctxs, streams, engines, samples, config, &mut acc, &f,
-                )?;
-                local.push((task.window_index, acc));
+                )? {
+                    local.push((task.window_index, acc));
+                }
                 Ok(())
             },
             std::convert::identity,
@@ -800,6 +832,7 @@ impl MultiBamReader {
                 run_multi_pileup_window_into(
                     task, &ctxs, streams, engines, samples, config, acc, &f,
                 )
+                .map(drop)
             },
             std::convert::identity,
         )
@@ -858,10 +891,12 @@ impl MultiBamReader {
             |local, streams, engines, samples, w_idx| {
                 let task = &tasks[w_idx];
                 let mut acc = init();
-                run_multi_pileup_sites_into(
+                // A task cut short by cancellation is dropped, not returned partly filled.
+                if run_multi_pileup_sites_into(
                     task, &ctxs, streams, engines, samples, config, &mut acc, &f,
-                )?;
-                local.push((task.task_index, acc));
+                )? {
+                    local.push((task.task_index, acc));
+                }
                 Ok(())
             },
             std::convert::identity,
@@ -910,6 +945,7 @@ impl MultiBamReader {
             |acc, streams, engines, samples, w_idx| {
                 let task = &tasks[w_idx];
                 run_multi_pileup_sites_into(task, &ctxs, streams, engines, samples, config, acc, &f)
+                    .map(drop)
             },
             std::convert::identity,
         )
@@ -1392,6 +1428,8 @@ struct BamPeekCursor {
     chunk_hint_c: u64,
     chunk_started: bool,
     exhausted: bool,
+    /// A scan ended because of cancellation: reads are missing, so no column may be emitted.
+    cancelled: bool,
     /// `(1-based start, reference span)` of the peeked read (`peek_raw`); it has not been admitted
     /// yet: a read is admitted when the column position reaches its start.
     peeked: Option<(usize, u64)>,
@@ -1405,6 +1443,7 @@ impl BamPeekCursor {
         self.chunk_hint_c = 0;
         self.chunk_started = false;
         self.exhausted = false;
+        self.cancelled = false;
         self.peeked = None;
     }
 
@@ -1605,8 +1644,9 @@ impl SampleState {
             if found_stop {
                 return Ok(());
             }
-            if stream.is_cancelled() {
+            if stream.last_scan_cancelled() {
                 cursor.exhausted = true;
+                cursor.cancelled = true;
                 return Ok(());
             }
             cursor.chunk_idx += 1;
@@ -1640,7 +1680,7 @@ impl SampleState {
     ) -> io::Result<()> {
         let c0 = (cur_pos - 1) as u64;
         while !self.admission.is_certain(c0) {
-            if stream.is_cancelled() {
+            if self.cursor.cancelled {
                 return Ok(());
             }
             self.restart_once(
@@ -1798,6 +1838,9 @@ fn admit_and_push(
 /// if it fails, only this sample's stream is restarted from further back; (3) the sample's column
 /// is stepped. `seg_end` is the end of the current segment (window fetch end / target end): the
 /// look-back query of a restart reads up to there.
+///
+/// Returns `false` if cancellation cut a sample's stream short: the columns emitted before are
+/// exact, but none is emitted from reads admitted so far only.
 #[allow(clippy::too_many_arguments)]
 fn step_multi_pileup_interval<F>(
     view: &TaskView<'_>,
@@ -1810,7 +1853,7 @@ fn step_multi_pileup_interval<F>(
     seg_end: Position,
     config: PileupConfig,
     mut on_column: F,
-) -> io::Result<()>
+) -> io::Result<bool>
 where
     F: FnMut(MultiPileupColumn<'_>) -> io::Result<()>,
 {
@@ -1832,6 +1875,9 @@ where
                     max_end,
                     engine,
                 )?;
+                if sample.cursor.cancelled {
+                    return Ok(false);
+                }
             }
             if !sample.admission.is_certain((cur_pos - 1) as u64)
                 && let Some(tid) = per_bam[i].reference_sequence_id
@@ -1847,8 +1893,8 @@ where
                     seg_end,
                     engine,
                 )?;
-                if streams[i].is_cancelled() {
-                    return Ok(());
+                if sample.cursor.cancelled {
+                    return Ok(false);
                 }
             }
             if engine.step_pos(cur_pos, config.min_base_quality)? {
@@ -1882,7 +1928,7 @@ where
 
         cur_pos += 1;
     }
-    Ok(())
+    Ok(true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1895,7 +1941,7 @@ fn run_multi_pileup_window_into<T, F>(
     config: PileupConfig,
     acc: &mut T,
     f: &F,
-) -> io::Result<()>
+) -> io::Result<bool>
 where
     F: Fn(&mut T, &MultiWindowTask, MultiPileupColumn<'_>) -> io::Result<()>,
 {
@@ -1922,7 +1968,7 @@ where
         task_end: fetch_end,
     };
 
-    step_multi_pileup_interval(
+    let complete = step_multi_pileup_interval(
         &view,
         streams,
         engines,
@@ -1939,7 +1985,7 @@ where
         engine.clear_active();
     }
 
-    Ok(())
+    Ok(complete)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1952,13 +1998,13 @@ fn run_multi_pileup_sites_into<T, F>(
     config: PileupConfig,
     acc: &mut T,
     f: &F,
-) -> io::Result<()>
+) -> io::Result<bool>
 where
     F: Fn(&mut T, MultiPileupColumn<'_>) -> io::Result<()>,
 {
     let num_bams = streams.len();
     if task.targets.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
     let max_end = task.max_target_end;
     let task_end = pos_or_err(max_end)?;
@@ -1980,13 +2026,14 @@ where
         task_end,
     };
 
+    let mut complete = true;
     for &(t_start, t_end) in &task.targets {
         for engine in engines.iter_mut() {
             if engine.has_active() {
                 engine.prune_expired(t_start);
             }
         }
-        step_multi_pileup_interval(
+        complete = step_multi_pileup_interval(
             &view,
             streams,
             engines,
@@ -1998,7 +2045,7 @@ where
             config,
             |col| f(acc, col),
         )?;
-        if streams.iter().any(BlockStream::is_cancelled) {
+        if !complete {
             break;
         }
     }
@@ -2007,7 +2054,7 @@ where
         engine.clear_active();
     }
 
-    Ok(())
+    Ok(complete)
 }
 
 /// Synchronized per-base pileup column across all BAM samples in a [`MultiBamReader`] (`mpileup`).

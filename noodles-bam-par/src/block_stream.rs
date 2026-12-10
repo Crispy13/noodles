@@ -719,6 +719,8 @@ pub struct BlockStream {
     filter: RecordFilter,
     cancel: Option<CancelToken>,
     call_cancel: Option<CancelToken>,
+    /// The last record scan ended because of cancellation (see [`Self::last_scan_cancelled`]).
+    last_scan_cancelled: bool,
     progress: Option<Arc<Progress>>,
     pending_comp_bytes: u64,
     pending_uncomp_bytes: u64,
@@ -899,6 +901,7 @@ impl BlockStream {
             filter,
             cancel,
             call_cancel,
+            last_scan_cancelled: false,
             progress,
             pending_comp_bytes: 0,
             pending_uncomp_bytes: 0,
@@ -981,6 +984,7 @@ impl BlockStream {
             filter,
             cancel,
             call_cancel,
+            last_scan_cancelled: false,
             progress,
             pending_comp_bytes: 0,
             pending_uncomp_bytes: 0,
@@ -1087,6 +1091,15 @@ impl BlockStream {
         self.stream_raw_while(start, end, |_, rec| f(rec))
     }
 
+    /// `true` if the most recent [`Self::stream_raw_ext_while`] / [`Self::scan_raw_bytes_resumable`]
+    /// call stopped because it observed cancellation (not at the range end, and not because the
+    /// callback stopped it). Unlike [`Self::is_cancelled`] it does not re-read the token, so a
+    /// later token reset cannot hide that the scan ended early.
+    #[inline(always)]
+    pub(crate) fn last_scan_cancelled(&self) -> bool {
+        self.last_scan_cancelled
+    }
+
     #[inline(always)]
     pub(crate) fn is_cancelled(&self) -> bool {
         self.cancel.as_ref().is_some_and(CancelToken::is_cancelled)
@@ -1161,6 +1174,7 @@ impl BlockStream {
         F: FnMut(&[u8], &RecExt<'_>) -> io::Result<bool>,
     {
         let mut started = false;
+        self.last_scan_cancelled = false;
         match self.scan_range_core::<EXT, _>(start, end, end_hint_c, &mut started, |raw, ext| {
             Ok(if f(raw, ext)? {
                 ControlFlow::Continue(())
@@ -1169,7 +1183,10 @@ impl BlockStream {
             })
         })? {
             ScanStop::ReachedEnd => Ok(true),
-            ScanStop::Cancelled => Ok(false),
+            ScanStop::Cancelled => {
+                self.last_scan_cancelled = true;
+                Ok(false)
+            }
             ScanStop::StoppedByCallback => {
                 self.flush_progress();
                 Ok(false)
@@ -1193,11 +1210,16 @@ impl BlockStream {
     where
         F: FnMut(&[u8]) -> io::Result<ControlFlow<()>>,
     {
+        self.last_scan_cancelled = false;
         match self
             .scan_range_core::<false, _>(start, end, end_hint_c, started, |raw, _| on_record(raw))?
         {
             ScanStop::StoppedByCallback => Ok(true),
-            ScanStop::ReachedEnd | ScanStop::Cancelled => Ok(false),
+            ScanStop::ReachedEnd => Ok(false),
+            ScanStop::Cancelled => {
+                self.last_scan_cancelled = true;
+                Ok(false)
+            }
         }
     }
 

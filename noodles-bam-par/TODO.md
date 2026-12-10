@@ -4,7 +4,6 @@
 
 - **Whole-file planning cost on large WGS `.bai`, and file-order chunk scheduling**: planning walks the whole index before the first chunk starts, and chunks are handed out in file order. Both add start-up latency and a tail on 100 GB-class inputs.
 - **`raw_records()` on unindexed long-read BAMs**: about 190 ms of planning with 512 KiB targets (0.78x vs stock). Use a larger chunk target when records are long.
-- **`sync.rs` plausibility accepts a CG placeholder only as exactly `[kS, N]`**: htslib accepts any stored CIGAR when `CG:B,I` is present (see `effective_cigar`), but the unindexed-sync plausibility check only waives the query-length test for exactly `[l_seq S, N]`. A CG record with another shape is rejected as a record start.
 
 ## Index (upstream)
 

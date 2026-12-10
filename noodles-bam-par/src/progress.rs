@@ -10,7 +10,12 @@ use std::sync::{
 /// Do not [`reset`](Self::reset) a token while a call using it is still running: the call may
 /// already have observed the cancellation. The ordered APIs latch a cancellation the first time
 /// any thread sees it (a later `reset` does not resurrect the run), but the unordered `par_*`
-/// APIs only stop early and may return `Ok` with an incomplete result.
+/// APIs only stop early and may return `Ok` with an incomplete result. After a cancellation the
+/// pileup APIs never deliver a column built from a partial read set: the columns handed to the
+/// callback are exact, and a window or task cut short is left out of the per-window / per-task
+/// results (`par_pileup_windows`, `par_pileup_sites`, `par_depth_windows`, the `MultiBamReader`
+/// equivalents) or zeroed (`par_depth`); the per-worker `*_fold` accumulators keep the columns
+/// folded before the cut.
 #[derive(Clone, Debug, Default)]
 pub struct CancelToken(Arc<TokenState>);
 

@@ -138,6 +138,12 @@
 //! # Ok::<_, Box<dyn std::error::Error>>(())
 //! ```
 //!
+//! A region that starts beyond the end of its contig selects nothing (as with stock `noodles-bam`
+//! `query` and `htslib` `fetch`) and is skipped by every region API (the other regions of the
+//! call are processed, [`TargetRegion::original_index`] still indexes the input slice;
+//! [`ParallelReader::par_depth`] returns an empty `Vec`). An end past the contig is clamped. An
+//! unknown contig name and a reversed interval (start > end) are `InvalidInput` errors.
+//!
 //! ## 5. Parallel `pysam`-style column pileup & per-base depth
 //!
 //! [`ParallelReader::pileup`] builds a fluent [`PileupQuery`] yielding `pysam`-style per-base

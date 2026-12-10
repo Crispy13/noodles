@@ -37,6 +37,26 @@ const INDEL_NONE: u8 = 0;
 const INDEL_INS: u8 = 1;
 const INDEL_DEL: u8 = 2;
 
+/// Bit of `ActiveCursor::next_indel_kind` marking a cursor that replays `htslib`'s `resolve_cigar2`.
+const EXACT_MODE: u8 = 0x80;
+
+fn invalid_cigar_op(code: u8) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("invalid BAM CIGAR op code {code}"),
+    )
+}
+
+/// `true` if the CIGAR ops in `raw_bytes[off..end]` include a zero-length one.
+#[inline]
+fn cigar_has_zero_len_op(raw_bytes: &[u8], off: usize, end: usize) -> bool {
+    raw_bytes[off..end]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|w| u32::from_le_bytes(*w) >> 4 == 0)
+}
+
 /// Rejects records whose `SEQ`/`QUAL` sections do not fit, so the cursor's fast path can index the
 /// slab without a per-record length.
 #[inline(always)]
@@ -119,8 +139,11 @@ pub struct PileupConfig {
     ///   [`Progress`] of the reader whose stream was re-read); columns are
     ///   emitted exactly once either way.
     pub max_depth: usize,
-    /// Minimum Phred base quality required for aligned bases (`M`/`=`/`X`); deletions and ref-skips
-    /// are unaffected (default: `0`).
+    /// Minimum Phred base quality required for aligned bases (`M`/`=`/`X`): a base with a quality
+    /// below it is left out of the column (default: `0`, no filtering). A missing quality
+    /// (`0xFF`, e.g. a record without `QUAL`) passes every threshold, as in
+    /// `record.qual()[qpos] >= min` with `rust-htslib`. Deletions and ref-skips have no query
+    /// base and are never filtered.
     pub min_base_quality: u8,
     /// Skip columns with zero depth (default: `true`, matching `pysam.pileup`).
     pub skip_empty: bool,
@@ -159,7 +182,10 @@ impl PileupConfig {
     }
 }
 
-/// Indel event immediately following a [`PileupSegment`]'s current column.
+/// Indel event immediately following a [`PileupSegment`]'s current column, as `htslib` reports it
+/// (`bam_pileup1_t::indel`): the length is never zero, a zero-length `I`/`D` op is no indel. For
+/// the other effects of zero-length CIGAR ops (a zero-length `M`/`D`/`N` takes the next column
+/// with its own type) the pileup mirrors `htslib`'s `resolve_cigar2` exactly.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Indel {
     /// No indel immediately follows this column.
@@ -668,7 +694,10 @@ pub(crate) struct ActiveCursor {
     next_op_off: u32,
     /// Byte offset one past the last effective CIGAR op.
     cigar_end: u32,
+    /// Code of the current op.
     op_code: u8,
+    /// Indel after the current op's last column. [`EXACT_MODE`] marks a cursor of a CIGAR with a
+    /// zero-length op, which mirrors `htslib`'s `resolve_cigar2` (see [`Self::advance_exact`]).
     next_indel_kind: u8,
 }
 
@@ -708,10 +737,47 @@ impl ActiveCursor {
             next_indel_kind: INDEL_NONE,
         };
 
+        if cigar_has_zero_len_op(raw_bytes, cigar_start as usize, cigar_end as usize) {
+            cur.init_exact(raw_bytes)?;
+            return Ok(Some(cur));
+        }
         if !cur.advance_to_pos(raw_bytes, target_pos)? {
             return Ok(None);
         }
         Ok(Some(cur))
+    }
+
+    /// Starts the `htslib` walk of a read with zero-length ops at its first column (`s->k == -1`
+    /// of `resolve_cigar2`): the first `M`/`D`/`N`/`=`/`X` op, even a zero-length one, is current.
+    ///
+    /// State of an exact cursor between columns: `next_op_off` = offset of the current op
+    /// (`s->k`), `next_query_pos` = `s->y`, `next_ref_pos` = the last column that took a step,
+    /// `op_ref_start` = the last column served `t` (`align_start` before the first) and
+    /// `op_query_start` = `y + (t - s->x)`; `op_ref_end` is `t` after a column and `0` before the
+    /// first, so every column leaves the fast path and reaches [`Self::advance_exact`].
+    fn init_exact(&mut self, raw_bytes: &[u8]) -> io::Result<()> {
+        let mut off = self.next_op_off as usize;
+        let mut y = 0u32;
+        while off < self.cigar_end as usize {
+            let (code, len) = Self::cigar_op_at(raw_bytes, off);
+            match code {
+                0 | 2 | 3 | 7 | 8 => break,
+                1 | 4 => y = y.saturating_add(len),
+                5 | 6 => {}
+                _ => return Err(invalid_cigar_op(code)),
+            }
+            off += 4;
+        }
+        // A read without a reference-consuming op has no span and is never pushed.
+        debug_assert!(off < self.cigar_end as usize);
+        self.next_op_off = off as u32;
+        self.next_query_pos = y;
+        self.next_ref_pos = self.align_start;
+        self.op_ref_start = self.align_start;
+        self.op_query_start = y;
+        self.op_ref_end = 0;
+        self.next_indel_kind = EXACT_MODE;
+        Ok(())
     }
 
     #[inline(always)]
@@ -726,6 +792,9 @@ impl ActiveCursor {
     }
 
     fn advance_to_pos(&mut self, raw_bytes: &[u8], target_pos: u32) -> io::Result<bool> {
+        if self.next_indel_kind & EXACT_MODE != 0 {
+            return self.advance_exact(raw_bytes, target_pos);
+        }
         let mut op_off = self.next_op_off as usize;
         let mut ref_pos = self.next_ref_pos;
         let mut q_pos = self.next_query_pos;
@@ -744,9 +813,7 @@ impl ActiveCursor {
             match code {
                 // Reference- and query-consuming (`M`, `=`, `X`).
                 0 | 7 | 8 => {
-                    if len == 0 {
-                        continue;
-                    }
+                    debug_assert!(len > 0, "zero-length ops use the exact cursor");
                     let op_end = ref_pos.saturating_add(len - 1);
                     let q_end = q_pos.saturating_add(len);
                     let r_next = ref_pos.saturating_add(len);
@@ -768,9 +835,7 @@ impl ActiveCursor {
                 }
                 // Reference-consuming only (`D`, `N`).
                 2 | 3 => {
-                    if len == 0 {
-                        continue;
-                    }
+                    debug_assert!(len > 0, "zero-length ops use the exact cursor");
                     let op_end = ref_pos.saturating_add(len - 1);
                     let r_next = ref_pos.saturating_add(len);
                     if target_pos <= op_end {
@@ -876,6 +941,143 @@ impl ActiveCursor {
         }
     }
 
+    /// Base and quality of query position `qpos`, or `None` if the base is below
+    /// `min_base_quality`. A missing quality (`0xFF`) passes every threshold; a position past
+    /// `SEQ` (a record without sequence) has none.
+    #[inline(always)]
+    fn base_and_qual(
+        &self,
+        raw_bytes: &[u8],
+        qpos: usize,
+        min_base_quality: u8,
+    ) -> Option<(u8, u8)> {
+        if qpos < self.l_seq as usize {
+            let q = raw_bytes[self.qual_start as usize + qpos];
+            if q < min_base_quality && q != 0xFF {
+                return None;
+            }
+            Some((
+                decode_bam_base_at(raw_bytes, self.seq_start as usize, qpos),
+                q,
+            ))
+        } else {
+            Some((0, 0xFF))
+        }
+    }
+
+    /// Moves a cursor of a CIGAR with a zero-length op to column `pos` exactly as `htslib` does
+    /// (`resolve_cigar2`, one step per column), leaving the op of the column in the fields the
+    /// regular path reads (`op_code`, a single-column `op_ref_start == op_ref_end == pos`,
+    /// `op_query_start`, the indel). Returns `false` if the read has no op left.
+    ///
+    /// `htslib` moves to the next op only once per column and treats a zero-length
+    /// `M`/`=`/`X`/`D`/`N` as a current op, so such an op takes the first column of what follows
+    /// and reports its own type there (`5M0D5M`: the sixth column is a deletion, and nothing is
+    /// reported as an indel after the fifth). Columns not visited (site mode) are replayed: only
+    /// the steps due before `pos` matter, not the columns. Never reports a zero-length indel.
+    #[cold]
+    #[inline(never)]
+    fn advance_exact(&mut self, raw_bytes: &[u8], pos: u32) -> io::Result<bool> {
+        let end = self.cigar_end as usize;
+        let t = i64::from(pos);
+        let mut off = self.next_op_off as usize;
+        let mut y = i64::from(self.next_query_pos);
+        let mut x = i64::from(self.op_ref_start) - (i64::from(self.op_query_start) - y);
+        let mut last = i64::from(self.next_ref_pos);
+        let is_aligned = |c: u8| matches!(c, 0 | 7 | 8);
+        let consumes_ref = |c: u8| matches!(c, 0 | 2 | 3 | 7 | 8);
+        loop {
+            let (code, len) = Self::cigar_op_at(raw_bytes, off);
+            let due = (last + 1).max(x + i64::from(len));
+            if due > t {
+                break;
+            }
+            // Step to the next op (`pos - s->x >= l`): directly if it is an `M`/`D`/`N`/`=`/`X`,
+            // else the next such op, adding the query length of the `I`/`S` ops passed.
+            if is_aligned(code) {
+                y = y.saturating_add(i64::from(len));
+            }
+            x += i64::from(len);
+            off += 4;
+            loop {
+                if off >= end {
+                    return Ok(false);
+                }
+                let (c, l) = Self::cigar_op_at(raw_bytes, off);
+                if c > 8 {
+                    return Err(invalid_cigar_op(c));
+                }
+                if consumes_ref(c) {
+                    break;
+                }
+                if matches!(c, 1 | 4) {
+                    y = y.saturating_add(i64::from(l));
+                }
+                off += 4;
+            }
+            last = due;
+        }
+        let (code, len) = Self::cigar_op_at(raw_bytes, off);
+        let (mut indel_kind, mut indel_len) = (INDEL_NONE, 0u64);
+        // The last column of the op by length (never true for a zero-length op).
+        if x + i64::from(len) - 1 == t && off + 4 < end {
+            let (c2, l2) = Self::cigar_op_at(raw_bytes, off + 4);
+            let mut k = off + 8;
+            if c2 == 2 && code != 2 {
+                // A deletion starts: `1D2D` is `3D`.
+                indel_kind = INDEL_DEL;
+                indel_len = u64::from(l2);
+                while k < end {
+                    let (c, l) = Self::cigar_op_at(raw_bytes, k);
+                    if c != 2 {
+                        break;
+                    }
+                    indel_len += u64::from(l);
+                    k += 4;
+                }
+            } else if c2 == 1 {
+                indel_kind = INDEL_INS;
+                indel_len = u64::from(l2);
+                while k < end {
+                    let (c, l) = Self::cigar_op_at(raw_bytes, k);
+                    match c {
+                        1 => indel_len += u64::from(l),
+                        6 => {}
+                        _ => break,
+                    }
+                    k += 4;
+                }
+            } else if c2 == 6 && k < end {
+                // `P` followed by `I` ops, up to the next `M`/`D`/`N`/`=`/`X`.
+                while k < end {
+                    let (c, l) = Self::cigar_op_at(raw_bytes, k);
+                    if c == 1 {
+                        indel_len += u64::from(l);
+                    } else if consumes_ref(c) {
+                        break;
+                    }
+                    k += 4;
+                }
+                if indel_len > 0 {
+                    indel_kind = INDEL_INS;
+                }
+            }
+            if indel_len == 0 {
+                indel_kind = INDEL_NONE;
+            }
+        }
+        self.next_op_off = off as u32;
+        self.next_query_pos = y as u32;
+        self.next_ref_pos = last as u32;
+        self.op_code = code;
+        self.op_ref_start = pos;
+        self.op_ref_end = pos;
+        self.op_query_start = (y + (t - x)).max(0) as u32;
+        self.next_indel_kind = EXACT_MODE | indel_kind;
+        self.next_indel_len = indel_len.min(u64::from(u32::MAX)) as u32;
+        Ok(true)
+    }
+
     #[inline(always)]
     fn segment_at(
         &mut self,
@@ -889,20 +1091,8 @@ impl ActiveCursor {
         // 2-branch fast path for interior M/=/X bases (neither head, tail, nor adjacent indel).
         if pos > self.op_ref_start && pos < self.op_ref_end && matches!(self.op_code, 0 | 7 | 8) {
             let qpos = (self.op_query_start + (pos - self.op_ref_start)) as usize;
-            let (base, qual) = if qpos < self.l_seq as usize {
-                let q = raw_bytes[self.qual_start as usize + qpos];
-                if min_base_quality > 0 && (q == 0xFF || q < min_base_quality) {
-                    return Ok(None);
-                }
-                (
-                    decode_bam_base_at(raw_bytes, self.seq_start as usize, qpos),
-                    q,
-                )
-            } else {
-                if min_base_quality > 0 {
-                    return Ok(None);
-                }
-                (0, 0xFF)
+            let Some((base, qual)) = self.base_and_qual(raw_bytes, qpos, min_base_quality) else {
+                return Ok(None);
             };
             return Ok(Some(SegmentEntry {
                 raw_offset: self.raw_offset,
@@ -957,20 +1147,8 @@ impl ActiveCursor {
         let qpos = (self.op_query_start + (pos - self.op_ref_start)) as usize;
         flags |= SEG_FLAG_HAS_QUERY_POS;
 
-        let (base, qual) = if qpos < self.l_seq as usize {
-            let q = raw_bytes[self.qual_start as usize + qpos];
-            if min_base_quality > 0 && (q == 0xFF || q < min_base_quality) {
-                return Ok(None);
-            }
-            (
-                decode_bam_base_at(raw_bytes, self.seq_start as usize, qpos),
-                q,
-            )
-        } else {
-            if min_base_quality > 0 {
-                return Ok(None);
-            }
-            (0, 0xFF)
+        let Some((base, qual)) = self.base_and_qual(raw_bytes, qpos, min_base_quality) else {
+            return Ok(None);
         };
 
         Ok(Some(SegmentEntry {
@@ -1013,6 +1191,8 @@ impl<'a> AdmitCtx<'a> {
 /// Outcome of one pass over a window stream.
 enum PassEnd {
     Done,
+    /// The stream was cut short by cancellation: only the columns emitted so far are final.
+    Cancelled,
     /// Column `resume_pos` (1-based) is not certain with this stream; nothing at or after it was
     /// emitted.
     Uncertain {
@@ -1434,6 +1614,9 @@ impl PileupEngine {
     /// the pass aborts and the window is re-run with a stream that starts further back (4x longer
     /// look-back each time, ending at the contig's first record, which is always exact), emitting
     /// only the columns not yet emitted. Restarts affect cost only, never the output.
+    ///
+    /// Returns `false` if cancellation cut the stream short: the columns emitted before are exact
+    /// but the window is incomplete (never a column built from the reads admitted so far).
     pub(crate) fn run_window<F>(
         &mut self,
         task: &WindowTask,
@@ -1441,7 +1624,7 @@ impl PileupEngine {
         config: PileupConfig,
         ctx: &AdmitCtx<'_>,
         mut on_column: F,
-    ) -> io::Result<()>
+    ) -> io::Result<bool>
     where
         F: FnMut(PileupColumn<'_>) -> io::Result<()>,
     {
@@ -1478,10 +1661,15 @@ impl PileupEngine {
                 &mut on_column,
             )? {
                 PassEnd::Done => break,
+                PassEnd::Cancelled => {
+                    self.clear_active();
+                    return Ok(false);
+                }
                 PassEnd::Uncertain { resume_pos } => resume_pos,
             };
             if stream.is_cancelled() {
-                break;
+                self.clear_active();
+                return Ok(false);
             }
             debug_assert!(resume_pos >= resume);
             resume = resume_pos;
@@ -1520,7 +1708,7 @@ impl PileupEngine {
             restarted = true;
         }
         self.clear_active();
-        Ok(())
+        Ok(true)
     }
 
     /// One pass over `chunks` (the whole stream is admitted; columns `< resume` are neither
@@ -1547,7 +1735,7 @@ impl PileupEngine {
         let mut uncertain: Option<usize> = None;
         let end_plus_one = end.saturating_add(1);
 
-        stream_task_raw_bytes(stream, ref_id, end, chunks, |raw, align_start| {
+        let cancelled = stream_task_raw_bytes(stream, ref_id, end, chunks, |raw, align_start| {
             // `bam_plp_push` skips unmapped reads before admission.
             if raw[14] & 0x04 != 0 {
                 return Ok(true);
@@ -1576,6 +1764,11 @@ impl PileupEngine {
         if let Some(resume_pos) = uncertain {
             self.clear_active();
             return Ok(PassEnd::Uncertain { resume_pos });
+        }
+        if cancelled {
+            // The reads past the cut are missing: flushing now would emit too shallow columns.
+            self.clear_active();
+            return Ok(PassEnd::Cancelled);
         }
         if cur_pos < end_plus_one {
             if !self.admission.is_certain((cur_pos - 1) as u64) {
@@ -1607,6 +1800,9 @@ impl PileupEngine {
     /// that target with a stream that starts further back (4x longer look-back each time,
     /// ending at the contig's first record, which is always exact), emitting only the columns not
     /// emitted yet. Restarts affect cost only, never the output.
+    ///
+    /// Returns `false` if cancellation cut the stream short: the columns emitted before are exact
+    /// but later targets (or the rest of one) are missing (see [`Self::run_window`]).
     pub(crate) fn run_region_task_sites<F>(
         &mut self,
         task: &RegionTask,
@@ -1615,12 +1811,12 @@ impl PileupEngine {
         config: PileupConfig,
         ctx: &AdmitCtx<'_>,
         mut on_column: F,
-    ) -> io::Result<()>
+    ) -> io::Result<bool>
     where
         F: FnMut(PileupColumn<'_>) -> io::Result<()>,
     {
         if task.targets.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
         self.admission.set_maxcnt(config.max_depth);
         let mut ivs = std::mem::take(&mut self.site_ivs);
@@ -1648,7 +1844,7 @@ impl PileupEngine {
         config: PileupConfig,
         ctx: &AdmitCtx<'_>,
         on_column: &mut F,
-    ) -> io::Result<()>
+    ) -> io::Result<bool>
     where
         F: FnMut(PileupColumn<'_>) -> io::Result<()>,
     {
@@ -1665,7 +1861,7 @@ impl PileupEngine {
                 Some(r) if r.l == 0 => (&r.chunks, Complete::All),
                 Some(r) => (&r.chunks, Complete::Intervals(&r.ivs)),
             };
-            if !self.run_sites_pass(
+            match self.run_sites_pass(
                 ref_id,
                 targets,
                 max_end_bp,
@@ -1677,10 +1873,12 @@ impl PileupEngine {
                 config,
                 on_column,
             )? {
-                return Ok(());
+                PassEnd::Done => return Ok(true),
+                PassEnd::Cancelled => return Ok(false),
+                PassEnd::Uncertain { .. } => {}
             }
             if stream.is_cancelled() {
-                return Ok(());
+                return Ok(false);
             }
             // Column `cur_pos` of target `target_idx` is not certain: nothing at or after it was
             // emitted. Choose the new stream start `l` (an index leaf start, 0-based).
@@ -1765,8 +1963,9 @@ impl PileupEngine {
     }
 
     /// One pass over `chunks`. `target_idx` / `cur_pos` are the first target / column still to emit
-    /// and are advanced as columns are emitted. Returns `true` iff the pass stopped because column
-    /// `cur_pos` of target `target_idx` is not certain (nothing at or after it was emitted).
+    /// and are advanced as columns are emitted. Returns [`PassEnd::Uncertain`] iff the pass stopped
+    /// because column `cur_pos` of target `target_idx` is not certain (nothing at or after it was
+    /// emitted), and [`PassEnd::Cancelled`] if cancellation cut the stream short.
     #[allow(clippy::too_many_arguments)]
     fn run_sites_pass<F>(
         &mut self,
@@ -1780,7 +1979,7 @@ impl PileupEngine {
         complete: Complete<'_>,
         config: PileupConfig,
         on_column: &mut F,
-    ) -> io::Result<bool>
+    ) -> io::Result<PassEnd>
     where
         F: FnMut(PileupColumn<'_>) -> io::Result<()>,
     {
@@ -1788,49 +1987,55 @@ impl PileupEngine {
         self.admission.begin_contig(ref_id, complete);
         let mut uncertain = false;
 
-        stream_task_raw_bytes(stream, ref_id, max_end_bp, chunks, |raw, align_start| {
-            // `bam_plp_push` skips unmapped reads before admission.
-            if raw[14] & 0x04 != 0 {
-                return Ok(true);
-            }
-            // Columns before this read's start are final (the call is a no-op otherwise).
-            if *cur_pos < align_start
-                && self.flush_sites_until(
-                    ref_id,
-                    targets,
-                    target_idx,
-                    cur_pos,
-                    align_start,
-                    config,
-                    on_column,
-                )?
-            {
-                uncertain = true;
-                return Ok(false);
-            }
-            if *target_idx >= targets.len() {
-                return Ok(false);
-            }
-
-            let span = read_ref_span(raw)?;
-            let start0 = (align_start - 1) as u64;
-            match self.admission.admit(start0, start0 + span) {
-                Verdict::Keep if span > 0 => {
-                    let align_end = align_start.saturating_add(span as usize - 1);
-                    if align_end >= *cur_pos {
-                        self.push_admitted(
-                            raw,
-                            align_start,
-                            align_end,
-                            (*cur_pos).max(align_start),
-                        )?;
-                    }
+        let cancelled =
+            stream_task_raw_bytes(stream, ref_id, max_end_bp, chunks, |raw, align_start| {
+                // `bam_plp_push` skips unmapped reads before admission.
+                if raw[14] & 0x04 != 0 {
+                    return Ok(true);
                 }
-                _ => {}
-            }
-            Ok(true)
-        })?;
+                // Columns before this read's start are final (the call is a no-op otherwise).
+                if *cur_pos < align_start
+                    && self.flush_sites_until(
+                        ref_id,
+                        targets,
+                        target_idx,
+                        cur_pos,
+                        align_start,
+                        config,
+                        on_column,
+                    )?
+                {
+                    uncertain = true;
+                    return Ok(false);
+                }
+                if *target_idx >= targets.len() {
+                    return Ok(false);
+                }
 
+                let span = read_ref_span(raw)?;
+                let start0 = (align_start - 1) as u64;
+                match self.admission.admit(start0, start0 + span) {
+                    Verdict::Keep if span > 0 => {
+                        let align_end = align_start.saturating_add(span as usize - 1);
+                        if align_end >= *cur_pos {
+                            self.push_admitted(
+                                raw,
+                                align_start,
+                                align_end,
+                                (*cur_pos).max(align_start),
+                            )?;
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(true)
+            })?;
+
+        if cancelled && !uncertain {
+            // The reads past the cut are missing: flushing now would emit too shallow columns.
+            self.clear_active();
+            return Ok(PassEnd::Cancelled);
+        }
         if !uncertain {
             uncertain = self.flush_sites_until(
                 ref_id,
@@ -1843,7 +2048,13 @@ impl PileupEngine {
             )?;
         }
         self.clear_active();
-        Ok(uncertain)
+        Ok(if uncertain {
+            PassEnd::Uncertain {
+                resume_pos: *cur_pos,
+            }
+        } else {
+            PassEnd::Done
+        })
     }
 
     /// Emits the columns of the targets in `[cur_pos, limit_pos)`; every read with a start `<=` the

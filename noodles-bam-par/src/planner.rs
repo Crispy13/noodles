@@ -1217,6 +1217,10 @@ fn build_tile_work_items(
     work
 }
 
+/// Resolves every region against the header and maps it with `map_item(ref_id, start, end,
+/// contig_len, original_index)`. A region that starts beyond its contig's end selects nothing
+/// (as in stock `noodles-bam` `query` and `htslib` `fetch`) and is skipped; `original_index` keeps
+/// pointing at the position in `regions`.
 pub(crate) fn resolve_regions_parallel<T: Send>(
     header: &sam::Header,
     regions: &[Region],
@@ -1231,9 +1235,11 @@ pub(crate) fn resolve_regions_parallel<T: Send>(
                 let mut cache = ContigCache::default();
                 let mut local = Vec::with_capacity(slice.len());
                 for (off, reg) in slice.iter().enumerate() {
-                    let (ref_id, s, e, contig_len) =
-                        resolve_closed_region_cached(header, reg, &mut cache)?;
-                    local.push(map_item(ref_id, s, e, contig_len, base + off));
+                    if let Some((ref_id, s, e, contig_len)) =
+                        resolve_closed_region_cached(header, reg, &mut cache)?
+                    {
+                        local.push(map_item(ref_id, s, e, contig_len, base + off));
+                    }
                 }
                 Ok(local)
             })
@@ -1243,8 +1249,11 @@ pub(crate) fn resolve_regions_parallel<T: Send>(
         let mut cache = ContigCache::default();
         let mut v = Vec::with_capacity(regions.len());
         for (orig_idx, reg) in regions.iter().enumerate() {
-            let (ref_id, s, e, contig_len) = resolve_closed_region_cached(header, reg, &mut cache)?;
-            v.push(map_item(ref_id, s, e, contig_len, orig_idx));
+            if let Some((ref_id, s, e, contig_len)) =
+                resolve_closed_region_cached(header, reg, &mut cache)?
+            {
+                v.push(map_item(ref_id, s, e, contig_len, orig_idx));
+            }
         }
         Ok(v)
     }
@@ -1771,7 +1780,7 @@ fn resolve_closed_region_cached<'a>(
     header: &sam::Header,
     region: &'a Region,
     cache: &mut ContigCache<'a>,
-) -> io::Result<(usize, Position, Position, usize)> {
+) -> io::Result<Option<(usize, Position, Position, usize)>> {
     let name_bytes = region.name().as_ref();
     let (ref_id, contig_len) = if let Some((cached_name, cid, clen)) = cache.last
         && cached_name == name_bytes
@@ -1795,12 +1804,18 @@ fn resolve_closed_region_cached<'a>(
         cache.last = Some((name_bytes, ref_id, contig_len));
         (ref_id, contig_len)
     };
-    let (start, end) = resolve_region_bounds(region, contig_len)?;
-    Ok((ref_id, start, end, contig_len))
+    Ok(resolve_region_bounds(region, contig_len)?
+        .map(|(start, end)| (ref_id, start, end, contig_len)))
 }
 
+/// The 1-based closed span of `region` on a contig of `contig_len` bases (an end past the contig
+/// is clamped), or `None` if it starts beyond the contig's end. A reversed region is an error,
+/// whether or not it lies inside the contig.
 #[inline]
-fn resolve_region_bounds(region: &Region, contig_len: usize) -> io::Result<(Position, Position)> {
+fn resolve_region_bounds(
+    region: &Region,
+    contig_len: usize,
+) -> io::Result<Option<(Position, Position)>> {
     let max_pos = pos_or_err(contig_len)?;
 
     let start = match region.start() {
@@ -1812,7 +1827,7 @@ fn resolve_region_bounds(region: &Region, contig_len: usize) -> io::Result<(Posi
     };
 
     let end = match region.end() {
-        Bound::Included(p) => p.min(max_pos),
+        Bound::Included(p) => p,
         Bound::Excluded(p) => {
             if p.get() <= 1 {
                 return Err(io::Error::new(
@@ -1820,9 +1835,10 @@ fn resolve_region_bounds(region: &Region, contig_len: usize) -> io::Result<(Posi
                     format!("empty or reversed region interval: {region:?}"),
                 ));
             }
-            pos_or_err((p.get() - 1).min(contig_len))?
+            pos_or_err(p.get() - 1)?
         }
-        Bound::Unbounded => max_pos,
+        // `max(start)`: an open-ended region past the contig is empty, not reversed.
+        Bound::Unbounded => max_pos.max(start),
     };
 
     if start > end {
@@ -1831,17 +1847,21 @@ fn resolve_region_bounds(region: &Region, contig_len: usize) -> io::Result<(Posi
             format!("empty or reversed region interval: {region:?}"),
         ));
     }
+    if start > max_pos {
+        return Ok(None);
+    }
 
-    Ok((start, end))
+    Ok(Some((start, end.min(max_pos))))
 }
 
+/// [`resolve_closed_region_cached`] for a single region (`None`: it starts beyond its contig).
 pub(crate) fn resolve_closed_region(
     header: &sam::Header,
     region: &Region,
-) -> io::Result<(usize, Position, Position)> {
+) -> io::Result<Option<(usize, Position, Position)>> {
     let mut cache = ContigCache::default();
-    let (ref_id, start, end, _) = resolve_closed_region_cached(header, region, &mut cache)?;
-    Ok((ref_id, start, end))
+    Ok(resolve_closed_region_cached(header, region, &mut cache)?
+        .map(|(ref_id, start, end, _)| (ref_id, start, end)))
 }
 
 #[inline]

@@ -988,29 +988,37 @@ impl ParallelReader {
     /// / `samtools depth`, exclude `UNMAPPED | SECONDARY | QC_FAIL | DUPLICATE`).
     /// Placed-unmapped reads that carry a CIGAR are counted unless `UNMAPPED` is excluded (a pileup
     /// always skips them). `CG:B,I` long CIGARs are honoured.
+    ///
+    /// A window cut short by cancellation is not passed to `f` (and has no entry in the result).
     pub fn par_depth_windows<T, F>(&self, regions: Option<&[Region]>, f: F) -> io::Result<Vec<T>>
     where
         T: Send,
         F: Fn(&WindowTask, &[u32]) -> io::Result<T> + Sync,
     {
-        self.par_windows_with(regions, Vec::new, |scratch: &mut Vec<u32>, task, stream| {
-            let (start, end) = task.emit_range();
-            let fetch_end_bp = task.fetch_interval.end().map_or(end, |p| p.get());
-            scratch.clear();
-            scratch.resize(task.emit_len(), 0);
-            stream_task_raw_bytes(
-                stream.stream,
-                task.reference_sequence_id,
-                fetch_end_bp,
-                &task.bgzf_chunks,
-                |raw, align_start_bp| {
-                    accumulate_raw_depth_diff(raw, align_start_bp, start, end, scratch)?;
-                    Ok(true)
-                },
-            )?;
-            finalize_depth_diff(scratch);
-            f(task, scratch)
-        })
+        let parts =
+            self.par_windows_with(regions, Vec::new, |scratch: &mut Vec<u32>, task, stream| {
+                let (start, end) = task.emit_range();
+                let fetch_end_bp = task.fetch_interval.end().map_or(end, |p| p.get());
+                scratch.clear();
+                scratch.resize(task.emit_len(), 0);
+                let cancelled = stream_task_raw_bytes(
+                    stream.stream,
+                    task.reference_sequence_id,
+                    fetch_end_bp,
+                    &task.bgzf_chunks,
+                    |raw, align_start_bp| {
+                        accumulate_raw_depth_diff(raw, align_start_bp, start, end, scratch)?;
+                        Ok(true)
+                    },
+                )?;
+                if cancelled {
+                    // Reads are missing: never hand a partly accumulated window to `f`.
+                    return Ok(None);
+                }
+                finalize_depth_diff(scratch);
+                f(task, scratch).map(Some)
+            })?;
+        Ok(parts.into_iter().flatten().collect())
     }
 
     /// Computes per-base CIGAR-aware read depth (`M`, `=`, `X` ops; `D`/`N` skipped) over a single
@@ -1020,12 +1028,20 @@ impl ParallelReader {
     /// / `samtools depth`, exclude `UNMAPPED | SECONDARY | QC_FAIL | DUPLICATE`).
     /// Placed-unmapped reads that carry a CIGAR are counted unless `UNMAPPED` is excluded (a pileup
     /// always skips them). `CG:B,I` long CIGARs are honoured.
+    ///
+    /// A `region` that starts beyond its contig gives an empty `Vec`; an end past the contig is
+    /// clamped. Windows not computed because of cancellation are all zero.
     pub fn par_depth(&self, region: &Region) -> io::Result<Vec<u32>> {
         let index = self.require_index()?;
         if self.cancel_token.is_cancelled() {
             return Ok(Vec::new());
         }
-        let (_ref_id, start, end) = crate::planner::resolve_closed_region(&self.header, region)?;
+        let Some((_ref_id, start, end)) =
+            crate::planner::resolve_closed_region(&self.header, region)?
+        else {
+            // The region starts beyond its contig: no position of it exists.
+            return Ok(Vec::new());
+        };
         let region_start = start.get();
         let total_len = end.get() - region_start + 1;
         let mut out = vec![0u32; total_len];
@@ -1084,7 +1100,7 @@ impl ParallelReader {
                     let stream = stream_opt.as_mut().expect("checked-out stream present");
                     let (win_start, win_end) = task.emit_range();
                     let fetch_end_bp = task.fetch_interval.end().map_or(win_end, |p| p.get());
-                    if let Err(e) = stream_task_raw_bytes(
+                    match stream_task_raw_bytes(
                         stream,
                         task.reference_sequence_id,
                         fetch_end_bp,
@@ -1100,10 +1116,15 @@ impl ParallelReader {
                             Ok(true)
                         },
                     ) {
-                        call_cancel.cancel();
-                        return Err(e);
+                        Ok(false) => finalize_depth_diff(slice),
+                        // Cut short by cancellation: the window holds raw difference markers;
+                        // leave it all zero like a window that never started.
+                        Ok(true) => slice.fill(0),
+                        Err(e) => {
+                            call_cancel.cancel();
+                            return Err(e);
+                        }
                     }
-                    finalize_depth_diff(slice);
                     Ok(())
                 },
             )
@@ -1221,6 +1242,13 @@ impl ParallelReader {
     /// [`plan_windows`](Self::plan_windows) by that offset. Starts of user regions and cuts by
     /// [`PlanConfig::max_window_bp`] are never moved.
     ///
+    /// # Cancellation
+    ///
+    /// After a [`CancelToken`] fires the call returns `Ok` with an incomplete result: the
+    /// columns already handed to `f` are exact (never built from the reads read so far only),
+    /// and a window cut short is dropped from the returned `Vec` instead of returned partly
+    /// filled.
+    ///
     /// # Performance
     ///
     /// Non-touching intervals in `regions` are planned as separate windows. For clustered VCF sites
@@ -1267,15 +1295,16 @@ impl ParallelReader {
                 let task = &windows[i];
                 let mut acc = init();
                 let engine = engine_opt.expect("pileup engine pooled");
-                engine.run_window(task, stream, config, &admit_ctx, |col| {
+                let complete = engine.run_window(task, stream, config, &admit_ctx, |col| {
                     f(&mut acc, task, col)
                 })?;
-                Ok((task.window_index, acc))
+                // A window cut short by cancellation is dropped, not returned partly filled.
+                Ok((task.window_index, complete.then_some(acc)))
             },
         )?;
 
         results.sort_unstable_by_key(|(idx, _)| *idx);
-        Ok(results.into_iter().map(|(_, v)| v).collect())
+        Ok(results.into_iter().filter_map(|(_, v)| v).collect())
     }
 
     /// Like [`Self::par_pileup_windows`], keeping **one** reusable accumulator `T` per Rayon
@@ -1322,7 +1351,9 @@ impl ParallelReader {
             |acc, engine_opt, stream, i| {
                 let task = &windows[i];
                 let engine = engine_opt.expect("pileup engine pooled");
-                engine.run_window(task, stream, config, &admit_ctx, |col| f(acc, task, col))
+                engine
+                    .run_window(task, stream, config, &admit_ctx, |col| f(acc, task, col))
+                    .map(drop)
             },
             std::convert::identity,
         )
@@ -1343,6 +1374,10 @@ impl ParallelReader {
     /// back ([`Progress::pileup_restarts`]). As in the window mode, internal byte-balanced splits
     /// of long multi-leaf sites are placed `1024` bp inside an index leaf, so [`Self::plan_sites`]
     /// (which reports the unsnapped plan) can differ from the tasks actually run for such sites.
+    ///
+    /// After a [`CancelToken`] fires the call returns `Ok` with an incomplete result: the columns
+    /// already handed to `f` are exact, and a task cut short is dropped from the returned `Vec`
+    /// (see [`Self::par_pileup_windows`]).
     ///
     /// Note that records rejected by the reader's pushed-down [`RecordFilter`] never enter
     /// `PileupEngine`, so with `config.skip_empty = true` (default) a site covered only by
@@ -1395,7 +1430,7 @@ impl ParallelReader {
                 let task = &tasks[i];
                 let mut acc = init();
                 let engine = engine_opt.expect("pileup engine pooled");
-                engine.run_region_task_sites(
+                let complete = engine.run_region_task_sites(
                     task,
                     &queries[task.task_index],
                     stream,
@@ -1403,12 +1438,13 @@ impl ParallelReader {
                     &admit_ctx,
                     |col| f(&mut acc, col),
                 )?;
-                Ok((task.task_index, acc))
+                // A task cut short by cancellation is dropped, not returned partly filled.
+                Ok((task.task_index, complete.then_some(acc)))
             },
         )?;
 
         results.sort_unstable_by_key(|(idx, _)| *idx);
-        Ok(results.into_iter().map(|(_, v)| v).collect())
+        Ok(results.into_iter().filter_map(|(_, v)| v).collect())
     }
 
     /// Like [`Self::par_pileup_sites`], keeping **one** reusable accumulator `T` per Rayon worker
@@ -1457,14 +1493,16 @@ impl ParallelReader {
             |acc, engine_opt, stream, i| {
                 let task = &tasks[i];
                 let engine = engine_opt.expect("pileup engine pooled");
-                engine.run_region_task_sites(
-                    task,
-                    &queries[task.task_index],
-                    stream,
-                    config,
-                    &admit_ctx,
-                    |col| f(acc, col),
-                )
+                engine
+                    .run_region_task_sites(
+                        task,
+                        &queries[task.task_index],
+                        stream,
+                        config,
+                        &admit_ctx,
+                        |col| f(acc, col),
+                    )
+                    .map(drop)
             },
             std::convert::identity,
         )
@@ -1790,8 +1828,17 @@ impl ParallelReader {
 
         let mut spans: Vec<(usize, usize, usize)> = Vec::with_capacity(regions.len());
         for region in regions {
-            let (ref_id, start, end) = resolve_closed_region(&self.header, region)?;
-            spans.push((ref_id, start.get(), end.get()));
+            // A region that starts beyond its contig selects no record: skipped.
+            if let Some((ref_id, start, end)) = resolve_closed_region(&self.header, region)? {
+                spans.push((ref_id, start.get(), end.get()));
+            }
+        }
+        if spans.is_empty() {
+            if self.cancel_token.is_cancelled() {
+                writer.mark_failed();
+                return Err(interrupted_err());
+            }
+            return Ok(0);
         }
         spans.sort_unstable();
 
@@ -2550,13 +2597,17 @@ pub(crate) fn chunk_readahead_hint(bgzf_chunks: &[Chunk], idx: usize) -> u64 {
     hint_end
 }
 
+/// Streams the records of one task to `f` (`false` from `f` stops the stream early).
+///
+/// Returns `true` iff the stream was cut short by cancellation, i.e. `f` did not see all the
+/// records of the task. A stop requested by `f` or by the task's end is `false`.
 pub(crate) fn stream_task_raw_bytes<F>(
     stream: &mut BlockStream,
     ref_id: usize,
     max_end_bp: usize,
     bgzf_chunks: &[Chunk],
     mut f: F,
-) -> io::Result<()>
+) -> io::Result<bool>
 where
     F: FnMut(&[u8], usize) -> io::Result<bool>,
 {
@@ -2590,11 +2641,11 @@ where
         )?;
 
         if !keep_going {
-            break;
+            return Ok(stream.last_scan_cancelled());
         }
     }
 
-    Ok(())
+    Ok(false)
 }
 
 pub(crate) fn stream_interval_records<F>(
@@ -2640,6 +2691,7 @@ where
             Ok(true)
         },
     )
+    .map(|_| ())
 }
 
 /// Discovers and loads an associated `.bai` or `.csi` index (`<bam>.bai`, `.bai`, `<bam>.csi`, `.csi`).
@@ -2748,6 +2800,15 @@ pub(crate) fn accumulate_raw_depth_diff(
     let (chunks, remainder) = cigar_bytes.as_chunks::<4>();
     debug_assert!(remainder.is_empty());
 
+    // A zero-length `M`/`D`/`N`/`=`/`X` op changes which op htslib reports at the columns after
+    // it (`resolve_cigar2`): rare, replayed column by column.
+    if chunks.iter().any(|c| {
+        let w = u32::from_le_bytes(*c);
+        w >> 4 == 0 && matches!(w & 0x0F, 0 | 2 | 3 | 7 | 8)
+    }) {
+        return accumulate_zero_len_depth_diff(chunks, align_start_bp, start, end, depths);
+    }
+
     let mut ref_pos = align_start_bp;
     for &chunk in chunks {
         let word = u32::from_le_bytes(chunk);
@@ -2776,6 +2837,64 @@ pub(crate) fn accumulate_raw_depth_diff(
         }
     }
 
+    Ok(())
+}
+
+/// [`accumulate_raw_depth_diff`] for a CIGAR with a zero-length `M`/`D`/`N`/`=`/`X` op: replays
+/// htslib's `resolve_cigar2` per column (one op jump per column, `ops` that do not consume the
+/// reference are skipped) and counts the columns whose reported op is `M`/`=`/`X`.
+fn accumulate_zero_len_depth_diff(
+    ops: &[[u8; 4]],
+    align_start_bp: usize,
+    start: usize,
+    end: usize,
+    depths: &mut [u32],
+) -> io::Result<()> {
+    let mut ref_ops: Vec<(u32, usize)> = Vec::with_capacity(ops.len());
+    for &chunk in ops {
+        let word = u32::from_le_bytes(chunk);
+        let code = word & 0x0F;
+        if code > 8 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid BAM CIGAR op code {code}"),
+            ));
+        }
+        if matches!(code, 0 | 2 | 3 | 7 | 8) {
+            ref_ops.push((code, (word >> 4) as usize));
+        }
+    }
+    let span: usize = ref_ops.iter().map(|&(_, l)| l).sum();
+    let read_end = align_start_bp.saturating_add(span); // exclusive; zero span: no column
+    let last_col = end.min(read_end.saturating_sub(1));
+    let (mut k, mut x, mut last) = (0usize, align_start_bp, align_start_bp);
+    let mut run: Option<usize> = None;
+    let mut flush = |run_start: usize, run_end: usize| {
+        add_depth_interval_diff(depths, run_start, run_end - run_start, start, end);
+    };
+    for t in align_start_bp..=last_col {
+        let due = (last + 1).max(x + ref_ops[k].1);
+        if due <= t {
+            x += ref_ops[k].1;
+            k += 1;
+            last = due;
+            if k >= ref_ops.len() {
+                break;
+            }
+        }
+        let counted = matches!(ref_ops[k].0, 0 | 7 | 8);
+        match (counted, run) {
+            (true, None) if t >= start => run = Some(t),
+            (false, Some(r)) => {
+                flush(r, t);
+                run = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(r) = run {
+        flush(r, last_col + 1);
+    }
     Ok(())
 }
 
