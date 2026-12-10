@@ -599,3 +599,133 @@ impl RecordRefExt for Record {
         decode_bam_quality_ascii_string_into(self.quality_scores().as_bytes(), dst);
     }
 }
+
+/// Location of the CIGAR that htslib would use for a record, see [`effective_cigar`].
+// Allowed until the pileup engines consume it: wired in stage 3.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct EffCigar {
+    /// Byte offset into the record bytes (without `block_size`) of the first little-endian
+    /// `u32` CIGAR op: either the stored CIGAR or the payload of the `CG:B,I`/`CG:B,i` tag.
+    pub off: usize,
+    /// Number of `u32` ops starting at `off`.
+    pub n_ops: u32,
+    /// `true` when the ops come from the `CG` tag (htslib `bam_tag2cigar` returns 1).
+    pub from_cg: bool,
+}
+
+#[inline]
+fn invalid_data(msg: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg)
+}
+
+/// Locates the effective CIGAR of a raw BAM record exactly like htslib's `bam_tag2cigar`
+/// (`sam.c`), without copying anything.
+///
+/// `raw` is the record without the leading `block_size` (like `RawRecord::as_bytes()`).
+/// The `CG` tag is used iff all of the following hold (same order as htslib):
+///
+/// 1. `n_cigar_op != 0` and the first stored op equals `l_seq << 4 | BAM_CSOFT_CLIP`;
+/// 2. `ref_id >= 0` and `pos >= 0`;
+/// 3. the aux block has a `CG` tag (first occurrence) and it is `B` typed with subtype `I` or `i`;
+/// 4. `CG` array length `>= n_cigar_op` and `< 1 << 29`.
+///
+/// If any check fails the stored CIGAR is returned. Differences from htslib, both stricter and
+/// both only for malformed records: a `CG` array whose payload does not fit in the aux block is
+/// an `InvalidData` error (htslib would read past the buffer), and a malformed aux block reached
+/// before the `CG` tag is an error (htslib returns -1 too). Aux type `d` (not in the BAM spec) is
+/// rejected by [`find_aux_raw`].
+#[allow(dead_code)] // wired in stage 3
+#[inline]
+pub(crate) fn effective_cigar(raw: &[u8]) -> io::Result<EffCigar> {
+    if raw.len() < 32 {
+        return Err(invalid_data("BAM record shorter than 32 bytes"));
+    }
+    let ref_id = i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    let pos = i32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+    let l_read_name = usize::from(raw[8]);
+    let n_cigar = usize::from(u16::from_le_bytes([raw[12], raw[13]]));
+    let l_seq = i32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]);
+    if l_seq < 0 {
+        return Err(invalid_data("negative BAM l_seq"));
+    }
+    let cigar_off = 32 + l_read_name;
+    let cigar_end = cigar_off + n_cigar * 4;
+    if cigar_end > raw.len() {
+        return Err(invalid_data("BAM CIGAR exceeds record"));
+    }
+    let stored = EffCigar {
+        off: cigar_off,
+        n_ops: n_cigar as u32,
+        from_cg: false,
+    };
+
+    // Easy case first (htslib: `n_cigar == 0 || test_CG != cigar[0]`).
+    const CIGAR_SOFT_CLIP: u32 = 4;
+    if n_cigar == 0 {
+        return Ok(stored);
+    }
+    let first = u32::from_le_bytes([
+        raw[cigar_off],
+        raw[cigar_off + 1],
+        raw[cigar_off + 2],
+        raw[cigar_off + 3],
+    ]);
+    if first != (CIGAR_SOFT_CLIP | ((l_seq as u32) << 4)) {
+        return Ok(stored);
+    }
+    if ref_id < 0 || pos < 0 {
+        return Ok(stored);
+    }
+
+    let l_seq = l_seq as usize;
+    let aux_off = cigar_end + l_seq.div_ceil(2) + l_seq;
+    let Some(aux) = raw.get(aux_off..) else {
+        return Err(invalid_data("BAM sequence/quality exceed record"));
+    };
+    let Some(AuxValueRef::Array {
+        subtype: b'I' | b'i',
+        count,
+        bytes,
+    }) = find_aux_raw(aux, *b"CG")?
+    else {
+        return Ok(stored);
+    };
+    if count < n_cigar || count >= 1 << 29 {
+        return Ok(stored);
+    }
+    // `bytes` is a subslice of `raw`; recover its offset without unsafe code.
+    let off = bytes.as_ptr() as usize - raw.as_ptr() as usize;
+    debug_assert!(off + count * 4 <= raw.len());
+    Ok(EffCigar {
+        off,
+        n_ops: count as u32,
+        from_cg: true,
+    })
+}
+
+/// The effective CIGAR ops of `raw` as little-endian `u32` bytes (see [`effective_cigar`]).
+#[allow(dead_code)] // wired in stage 3
+#[inline]
+pub(crate) fn effective_cigar_bytes(raw: &[u8]) -> io::Result<&[u8]> {
+    let c = effective_cigar(raw)?;
+    Ok(&raw[c.off..c.off + c.n_ops as usize * 4])
+}
+
+/// Reference span of `raw` computed like htslib's `bam_cigar2rlen` over the effective CIGAR:
+/// the sum of the lengths of `M`, `D`, `N`, `=` and `X` ops. Op codes above 8 contribute nothing
+/// (as in htslib), and a zero result is returned as `0` (callers must not clamp it to 1; that is
+/// `bam_endpos`, not what `bam_plp_push` uses).
+#[allow(dead_code)] // wired in stage 3
+#[inline]
+pub(crate) fn effective_ref_span(raw: &[u8]) -> io::Result<u64> {
+    let bytes = effective_cigar_bytes(raw)?;
+    let (chunks, _) = bytes.as_chunks::<4>();
+    let mut span = 0u64;
+    for &c in chunks {
+        let w = u32::from_le_bytes(c);
+        let keep = (REF_CONSUMING_CIGAR_MASK >> (w & 0x0F)) & 1;
+        span += u64::from(w >> 4) * u64::from(keep);
+    }
+    Ok(span)
+}

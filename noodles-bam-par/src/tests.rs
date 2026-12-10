@@ -13696,3 +13696,1970 @@ mod cycle8_job_panics {
         Ok(())
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Stage 1 building blocks: effective CIGAR (CG tag), htslib `bam_plp` admission (`max_depth`),
+// leaf-invariance of index queries. Nothing here is wired into the pileup engines yet.
+// ---------------------------------------------------------------------------------------------
+mod admission_suite {
+    use super::*;
+    use crate::{
+        admission::{Admission, Verdict},
+        ext::{EffCigar, effective_cigar, effective_cigar_bytes, effective_ref_span},
+        planner::{leaf_end, leaf_floor, query_index_fast},
+    };
+    use noodles_csi::binning_index::index::reference_sequence::index::{BinnedIndex, LinearIndex};
+
+    /// Iteration scale: full counts in release, small in debug so the suite stays fast.
+    fn scaled(release: usize, debug: usize) -> usize {
+        if cfg!(debug_assertions) {
+            debug
+        } else {
+            release
+        }
+    }
+
+    /// Deterministic splitmix64.
+    struct Rng(u64);
+
+    impl Rng {
+        fn new(seed: u64) -> Self {
+            Self(seed)
+        }
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        /// Uniform in `lo..=hi`.
+        fn range(&mut self, lo: u64, hi: u64) -> u64 {
+            lo + self.next() % (hi - lo + 1)
+        }
+        fn chance(&mut self, pct: u64) -> bool {
+            self.next() % 100 < pct
+        }
+        fn pick<T: Copy>(&mut self, xs: &[T]) -> T {
+            xs[(self.next() % xs.len() as u64) as usize]
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // effective_cigar / effective_ref_span
+    // ------------------------------------------------------------------------------------------
+
+    fn op(code: u32, len: u32) -> u32 {
+        (len << 4) | code
+    }
+
+    const M: u32 = 0;
+    const I: u32 = 1;
+    const D: u32 = 2;
+    const N: u32 = 3;
+    const S: u32 = 4;
+    const H: u32 = 5;
+    const P: u32 = 6;
+    const EQ: u32 = 7;
+    const X: u32 = 8;
+
+    /// Raw BAM record bytes (no `block_size`) with arbitrary stored CIGAR and aux bytes.
+    fn raw_rec(tid: i32, pos: i32, flag: u16, cigar: &[u32], l_seq: i32, aux: &[u8]) -> Vec<u8> {
+        let name = b"r\0";
+        let mut v = Vec::new();
+        v.extend(tid.to_le_bytes());
+        v.extend(pos.to_le_bytes());
+        v.push(name.len() as u8);
+        v.push(30);
+        v.extend(0u16.to_le_bytes());
+        v.extend((cigar.len() as u16).to_le_bytes());
+        v.extend(flag.to_le_bytes());
+        v.extend(l_seq.to_le_bytes());
+        v.extend((-1i32).to_le_bytes());
+        v.extend((-1i32).to_le_bytes());
+        v.extend(0i32.to_le_bytes());
+        v.extend(name);
+        for c in cigar {
+            v.extend(c.to_le_bytes());
+        }
+        let l = l_seq.max(0) as usize;
+        v.extend(vec![0x11u8; l.div_ceil(2)]);
+        v.extend(vec![30u8; l]);
+        v.extend(aux);
+        v
+    }
+
+    /// `CG:B:<sub>` aux field holding `ops`.
+    fn cg_aux(sub: u8, ops: &[u32]) -> Vec<u8> {
+        let mut a = vec![b'C', b'G', b'B', sub];
+        a.extend((ops.len() as u32).to_le_bytes());
+        for o in ops {
+            a.extend(o.to_le_bytes());
+        }
+        a
+    }
+
+    /// Fake stored CIGAR `[l_seq S, ref_span N]` as written by htslib for long CIGARs.
+    fn fake(l_seq: u32, ref_span: u32) -> Vec<u32> {
+        vec![op(S, l_seq), op(N, ref_span)]
+    }
+
+    fn ops_at(raw: &[u8], c: &EffCigar) -> Vec<u32> {
+        raw[c.off..c.off + 4 * c.n_ops as usize]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| u32::from_le_bytes(*b))
+            .collect()
+    }
+
+    /// Reference implementation of `bam_cigar2rlen` independent of the bit-mask trick.
+    fn ref_span_naive(ops: &[u32]) -> u64 {
+        ops.iter()
+            .filter(|&&o| matches!(o & 15, M | D | N | EQ | X))
+            .map(|&o| u64::from(o >> 4))
+            .sum()
+    }
+
+    #[test]
+    #[allow(clippy::vec_init_then_push)]
+    fn effective_cigar_detection_branches() {
+        let l_seq = 8i32;
+        let real = vec![op(S, 2), op(M, 4), op(I, 1), op(M, 1)];
+        let stored_fake = fake(l_seq as u32, 5);
+        let cg = cg_aux(b'I', &real);
+
+        // (label, raw, expect from_cg)
+        let mut cases: Vec<(&str, Vec<u8>, bool)> = Vec::new();
+        cases.push((
+            "positive CG:B,I",
+            raw_rec(0, 100, 0, &stored_fake, l_seq, &cg),
+            true,
+        ));
+        cases.push((
+            "positive CG:B,i",
+            raw_rec(0, 100, 0, &stored_fake, l_seq, &cg_aux(b'i', &real)),
+            true,
+        ));
+        cases.push((
+            "no aux at all",
+            raw_rec(0, 100, 0, &stored_fake, l_seq, &[]),
+            false,
+        ));
+        cases.push(("n_cigar == 0", raw_rec(0, 100, 0, &[], l_seq, &cg), false));
+        cases.push((
+            "first op not soft clip",
+            raw_rec(0, 100, 0, &[op(M, l_seq as u32), op(N, 5)], l_seq, &cg),
+            false,
+        ));
+        cases.push((
+            "soft clip len != l_seq",
+            raw_rec(0, 100, 0, &[op(S, l_seq as u32 - 1), op(N, 5)], l_seq, &cg),
+            false,
+        ));
+        cases.push((
+            "hard clip with l_seq len",
+            raw_rec(0, 100, 0, &[op(H, l_seq as u32), op(N, 5)], l_seq, &cg),
+            false,
+        ));
+        cases.push((
+            "tid < 0",
+            raw_rec(-1, 100, 0, &stored_fake, l_seq, &cg),
+            false,
+        ));
+        cases.push((
+            "pos < 0",
+            raw_rec(0, -1, 0, &stored_fake, l_seq, &cg),
+            false,
+        ));
+        cases.push((
+            "tid 0 pos 0 is fine",
+            raw_rec(0, 0, 0, &stored_fake, l_seq, &cg),
+            true,
+        ));
+        cases.push((
+            "flag unmapped does not matter (htslib does not check it)",
+            raw_rec(0, 100, 4, &stored_fake, l_seq, &cg),
+            true,
+        ));
+        cases.push((
+            "CG is a Z string",
+            raw_rec(0, 100, 0, &stored_fake, l_seq, b"CGZ4M\0"),
+            false,
+        ));
+        cases.push((
+            "CG is an int",
+            raw_rec(
+                0,
+                100,
+                0,
+                &stored_fake,
+                l_seq,
+                &[b'C', b'G', b'I', 1, 0, 0, 0],
+            ),
+            false,
+        ));
+        for sub in *b"SsCcf" {
+            let mut a = vec![b'C', b'G', b'B', sub];
+            let w = if matches!(sub, b'S' | b's') {
+                2
+            } else if matches!(sub, b'f') {
+                4
+            } else {
+                1
+            };
+            a.extend(4u32.to_le_bytes());
+            a.extend(vec![0u8; 4 * w]);
+            cases.push((
+                "CG array subtype not I/i",
+                raw_rec(0, 100, 0, &stored_fake, l_seq, &a),
+                false,
+            ));
+        }
+        cases.push((
+            "CG array shorter than n_cigar",
+            raw_rec(0, 100, 0, &stored_fake, l_seq, &cg_aux(b'I', &[op(M, 8)])),
+            false,
+        ));
+        cases.push((
+            "CG array len == n_cigar",
+            raw_rec(
+                0,
+                100,
+                0,
+                &stored_fake,
+                l_seq,
+                &cg_aux(b'I', &[op(S, 8), op(M, 3)]),
+            ),
+            true,
+        ));
+        cases.push((
+            "CG array empty",
+            raw_rec(0, 100, 0, &stored_fake, l_seq, &cg_aux(b'I', &[])),
+            false,
+        ));
+        cases.push((
+            "other tags before CG",
+            raw_rec(
+                0,
+                100,
+                0,
+                &stored_fake,
+                l_seq,
+                &[
+                    b"NMC\x03".as_slice(),
+                    b"XAZhello\0",
+                    b"XBBs\x02\0\0\0\x01\0\x02\0",
+                    b"XCf\0\0\x80\x3f",
+                    &cg,
+                ]
+                .concat(),
+            ),
+            true,
+        ));
+        cases.push((
+            "first of two CG tags wins (htslib bam_aux_get)",
+            raw_rec(
+                0,
+                100,
+                0,
+                &stored_fake,
+                l_seq,
+                &[cg.clone(), cg_aux(b'I', &[op(S, 8), op(M, 9)])].concat(),
+            ),
+            true,
+        ));
+        cases.push((
+            "first CG is not B,I, second is: first wins -> stored",
+            raw_rec(
+                0,
+                100,
+                0,
+                &stored_fake,
+                l_seq,
+                &[b"CGC\x01".to_vec(), cg.clone()].concat(),
+            ),
+            false,
+        ));
+        cases.push((
+            "n_cigar == 1 with CG (htslib handles any n_cigar >= 1)",
+            raw_rec(0, 100, 0, &[op(S, 8)], l_seq, &cg),
+            true,
+        ));
+        cases.push((
+            "n_cigar == 3 with CG",
+            raw_rec(0, 100, 0, &[op(S, 8), op(N, 1), op(N, 2)], l_seq, &cg),
+            true,
+        ));
+        cases.push((
+            "l_seq == 0, zero-length soft clip",
+            raw_rec(0, 100, 0, &[op(S, 0), op(N, 5)], 0, &cg),
+            true,
+        ));
+
+        for (label, raw, expect_cg) in &cases {
+            let c = effective_cigar(raw).unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert_eq!(c.from_cg, *expect_cg, "{label}");
+            if c.from_cg {
+                assert_eq!(c.n_ops as usize * 4 + c.off, c.off + 4 * c.n_ops as usize);
+                assert!(c.off + 4 * c.n_ops as usize <= raw.len(), "{label} oob");
+            } else {
+                assert_eq!(c.off, 32 + 2, "{label}: stored CIGAR starts after the name");
+                assert_eq!(
+                    c.n_ops,
+                    u32::from(u16::from_le_bytes([raw[12], raw[13]])),
+                    "{label}"
+                );
+            }
+            let bytes = effective_cigar_bytes(raw).unwrap();
+            assert_eq!(bytes.len(), 4 * c.n_ops as usize, "{label}");
+            assert_eq!(
+                effective_ref_span(raw).unwrap(),
+                ref_span_naive(&ops_at(raw, &c)),
+                "{label}"
+            );
+        }
+
+        // The resolved ops are exactly the CG payload.
+        let raw = raw_rec(0, 100, 0, &stored_fake, l_seq, &cg);
+        let c = effective_cigar(&raw).unwrap();
+        assert_eq!(ops_at(&raw, &c), real);
+        assert_eq!(effective_ref_span(&raw).unwrap(), 4 + 1);
+    }
+
+    #[test]
+    fn effective_cigar_more_than_65535_ops_and_span_sums() {
+        // 70,000 ops cannot live in the u16 n_cigar_op field: this is the CG use case.
+        let l_seq = 70_000u32;
+        let mut ops = Vec::with_capacity(70_000);
+        let mut expect = 0u64;
+        for i in 0..70_000u32 {
+            let code = [M, I, D, N, S, EQ, X, H, P][(i % 9) as usize];
+            let len = 1 + (i % 1000);
+            ops.push(op(code, len));
+            if matches!(code, M | D | N | EQ | X) {
+                expect += u64::from(len);
+            }
+        }
+        for sub in *b"Ii" {
+            let raw = raw_rec(
+                2,
+                12_345,
+                0,
+                &fake(l_seq, 77),
+                l_seq as i32,
+                &[b"NMC\x01".to_vec(), cg_aux(sub, &ops)].concat(),
+            );
+            let c = effective_cigar(&raw).unwrap();
+            assert!(c.from_cg);
+            assert_eq!(c.n_ops, 70_000);
+            assert_eq!(ops_at(&raw, &c), ops);
+            assert_eq!(effective_ref_span(&raw).unwrap(), expect);
+        }
+        // Without CG the fake stored CIGAR would claim a span of only 77.
+        let raw = raw_rec(2, 12_345, 0, &fake(l_seq, 77), l_seq as i32, &[]);
+        assert_eq!(effective_ref_span(&raw).unwrap(), 77);
+        // Op codes above 8 contribute nothing (bam_cigar_type == 0), like htslib.
+        let raw = raw_rec(0, 0, 0, &[op(9, 5), op(15, 7), op(M, 3)], 0, &[]);
+        assert_eq!(effective_ref_span(&raw).unwrap(), 3);
+        // Zero span is reported as zero (not clamped to 1 like bam_endpos).
+        let raw = raw_rec(0, 0, 0, &[op(S, 5), op(I, 5)], 0, &[]);
+        assert_eq!(effective_ref_span(&raw).unwrap(), 0);
+    }
+
+    #[test]
+    fn effective_cigar_malformed_inputs_error_without_panic() {
+        let l_seq = 8i32;
+        let stored = fake(l_seq as u32, 5);
+        let real = [op(S, 2), op(M, 6)];
+        let cg = cg_aux(b'I', &real);
+
+        // Record structure.
+        assert!(effective_cigar(&[]).is_err());
+        assert!(effective_cigar(&[0u8; 31]).is_err());
+        let good = raw_rec(0, 100, 0, &stored, l_seq, &cg);
+        // Stored CIGAR / seq / qual running past the record.
+        assert!(effective_cigar(&good[..34 + 4]).is_err());
+        assert!(effective_cigar(&good[..34 + 8 + 4]).is_err());
+        let mut neg = good.clone();
+        neg[16..20].copy_from_slice(&(-1i32).to_le_bytes());
+        assert!(effective_cigar(&neg).is_err());
+        // Easy cases never look at the aux block: a corrupt aux is irrelevant without a candidate.
+        let junk_aux = raw_rec(0, 100, 0, &[op(M, 8)], l_seq, b"\xff\xff\xff\xff\xff");
+        assert!(!effective_cigar(&junk_aux).unwrap().from_cg);
+        let junk_aux = raw_rec(-1, 100, 0, &stored, l_seq, b"\xff\xff\xff\xff\xff");
+        assert!(!effective_cigar(&junk_aux).unwrap().from_cg);
+
+        // Corrupt aux *before* any CG tag is an error (htslib: bam_aux_get -> -1).
+        for bad in [
+            b"XX".as_slice(),            // truncated tag header
+            b"XXZunterminated",          // unterminated Z
+            b"XXQ\x01\x02\x03",          // unknown type
+            b"XXB\x7f\x01\0\0\0\0",      // bad array subtype
+            b"XXBc\xff\xff\xff\x7f\x00", // array count past the end
+            b"XXI\x01\x02",              // truncated int
+            b"XXBI\x02\0\0\0\x01\0\0\0", // array payload truncated
+        ] {
+            let raw = raw_rec(0, 100, 0, &stored, l_seq, &[bad, &cg].concat());
+            assert!(effective_cigar(&raw).is_err(), "{bad:?}");
+            let raw = raw_rec(0, 100, 0, &stored, l_seq, bad);
+            assert!(effective_cigar(&raw).is_err(), "{bad:?} alone");
+        }
+        // CG found first: garbage after it is never inspected (same as htslib).
+        let raw = raw_rec(
+            0,
+            100,
+            0,
+            &stored,
+            l_seq,
+            &[cg.clone(), b"\xff\xfe".to_vec()].concat(),
+        );
+        assert!(effective_cigar(&raw).unwrap().from_cg);
+
+        // CG payload not fully present: error (htslib would read out of bounds).
+        let mut short = cg.clone();
+        short.truncate(short.len() - 3);
+        let raw = raw_rec(0, 100, 0, &stored, l_seq, &short);
+        assert!(effective_cigar(&raw).is_err());
+        // CG count claiming >= 2^29 entries, but only a few present.
+        let mut huge = vec![b'C', b'G', b'B', b'I'];
+        huge.extend((1u32 << 29).to_le_bytes());
+        huge.extend(real[0].to_le_bytes());
+        let raw = raw_rec(0, 100, 0, &stored, l_seq, &huge);
+        assert!(effective_cigar(&raw).is_err());
+
+        // Exhaustive truncation + random mutation: never panics, results always in bounds.
+        let full = raw_rec(
+            3,
+            7,
+            0,
+            &stored,
+            l_seq,
+            &[b"NMC\x01".to_vec(), b"XAZab\0".to_vec(), cg.clone()].concat(),
+        );
+        let check = |raw: &[u8]| {
+            if let Ok(c) = effective_cigar(raw) {
+                assert!(c.off + 4 * c.n_ops as usize <= raw.len());
+                let _ = effective_ref_span(raw);
+            } else {
+                assert!(effective_ref_span(raw).is_err());
+            }
+        };
+        for len in 0..=full.len() {
+            check(&full[..len]);
+        }
+        let mut rng = Rng::new(0xC16_A12);
+        for _ in 0..scaled(60_000, 20_000) {
+            let mut m = full.clone();
+            for _ in 0..rng.range(1, 4) {
+                let i = rng.range(0, m.len() as u64 - 1) as usize;
+                m[i] = rng.next() as u8;
+            }
+            let cut = rng.range(m.len() as u64 - 6, m.len() as u64) as usize;
+            check(&m[..cut]);
+        }
+    }
+
+    #[test]
+    fn effective_cigar_agrees_with_noodles_bam_record_cigar() -> io::Result<()> {
+        let l_seq = 10i32;
+        let real = [op(S, 3), op(M, 4), op(D, 2), op(M, 3)];
+        let bytes_of = |raw: &[u8]| -> io::Result<Vec<u8>> {
+            let rec = RawRecord::from_raw_bytes(raw)?.to_bam_record()?;
+            Ok(rec.cigar().as_bytes().to_vec())
+        };
+
+        // Canonical htslib/BAM-spec layout (`[l_seq S, ref_span N]` + CG:B,I): both resolve CG.
+        for (sub, tid, pos) in [(b'I', 0, 0), (b'i', 1, 5), (b'I', 7, 1 << 20)] {
+            let aux = [b"NMC\x01".to_vec(), cg_aux(sub, &real)].concat();
+            let raw = raw_rec(tid, pos, 0, &fake(l_seq as u32, 9), l_seq, &aux);
+            let c = effective_cigar(&raw)?;
+            assert!(c.from_cg);
+            assert_eq!(effective_cigar_bytes(&raw)?, bytes_of(&raw)?.as_slice());
+            assert_eq!(effective_ref_span(&raw)?, 9);
+            let rec = RawRecord::from_raw_bytes(&raw)?;
+            assert_eq!(
+                rec.alignment_span_fast()?,
+                Some(effective_ref_span(&raw)? as usize)
+            );
+        }
+
+        // Plain stored CIGARs: identical.
+        for stored in [
+            vec![],
+            vec![op(M, 10)],
+            vec![op(M, 4), op(I, 1), op(M, 5)],
+            vec![op(S, 10), op(M, 5)], // soft clip of l_seq but no CG tag
+            vec![op(S, 10), op(N, 5)],
+        ] {
+            let raw = raw_rec(0, 5, 0, &stored, l_seq, &[]);
+            assert_eq!(effective_cigar_bytes(&raw)?, bytes_of(&raw)?.as_slice());
+        }
+
+        // Documented divergences: noodles' `RecordRef::cigar` only resolves CG for exactly
+        // `[l_seq S, N]` and does not look at tid/pos nor at the CG subtype. htslib
+        // (`bam_tag2cigar`), which the pileup must reproduce, is a superset for n_cigar != 2 and
+        // stricter for tid/pos < 0 and for subtypes other than I/i. We follow htslib.
+        let aux = cg_aux(b'I', &real);
+        let one = raw_rec(0, 5, 0, &[op(S, 10)], l_seq, &aux);
+        assert!(effective_cigar(&one)?.from_cg);
+        assert_eq!(bytes_of(&one)?, op(S, 10).to_le_bytes());
+        let three = raw_rec(0, 5, 0, &[op(S, 10), op(N, 1), op(N, 1)], l_seq, &aux);
+        assert!(effective_cigar(&three)?.from_cg);
+        assert_eq!(bytes_of(&three)?.len(), 12);
+        let unplaced = raw_rec(-1, -1, 4, &fake(l_seq as u32, 9), l_seq, &aux);
+        assert!(!effective_cigar(&unplaced)?.from_cg);
+        assert_eq!(
+            bytes_of(&unplaced)?.len(),
+            16,
+            "noodles resolves CG for unplaced reads"
+        );
+        let sub_s = raw_rec(
+            0,
+            5,
+            0,
+            &fake(l_seq as u32, 9),
+            l_seq,
+            &[b'C', b'G', b'B', b'S', 2, 0, 0, 0, 0x10, 0, 0x20, 0],
+        );
+        assert!(!effective_cigar(&sub_s)?.from_cg);
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // HtsPlpSim: literal port of htslib's `bam_plp` iterator (sam.c, htslib 1.2x) used as oracle.
+    // ------------------------------------------------------------------------------------------
+
+    /// Synthetic read: `(id, tid, pos, flag, cigar ops (code, len))`. The CIGAR is the
+    /// *effective* one (CG already resolved).
+    #[derive(Clone, Debug)]
+    struct SimRead {
+        id: u32,
+        tid: i32,
+        pos: i64,
+        flag: u16,
+        cigar: Vec<(u8, u32)>,
+    }
+
+    impl SimRead {
+        /// Port of `bam_cigar2rlen` (sam.c L665): `bam_cigar_type(op) & 2`.
+        fn rlen(&self) -> i64 {
+            self.cigar
+                .iter()
+                .filter(|(c, _)| matches!(*c, 0 | 2 | 3 | 7 | 8))
+                .map(|&(_, l)| i64::from(l))
+                .sum()
+        }
+        /// Mapped, placed, i.e. what `bam_plp_push` does not skip.
+        fn mapped(&self) -> bool {
+            self.tid >= 0 && self.flag & 4 == 0
+        }
+    }
+
+    const NIL: usize = usize::MAX;
+
+    /// `lbnode_t` (sam.c L5338): only the fields that influence list structure.
+    #[derive(Clone, Copy, Default)]
+    struct LbNode {
+        tid: i32, // b.core.tid (stale after reuse, like htslib's recycled nodes)
+        id: u32,
+        beg: i64,
+        end: i64,
+        next: usize,
+    }
+
+    /// `bam_plp_s` + `mempool_t`.
+    struct HtsPlpSim {
+        // mempool: calloc'ed nodes are appended to `nodes`; `pool` is the LIFO free stack (`buf`).
+        nodes: Vec<LbNode>,
+        pool: Vec<usize>,
+        cnt: i64,
+        head: usize,
+        tail: usize,
+        tid: i32,
+        max_tid: i32,
+        pos: i64,
+        max_pos: i64,
+        is_eof: bool,
+        error: bool,
+        maxcnt: i64,
+        /// `iter->plp`, ids of the reads of the last emitted column.
+        plp: Vec<u32>,
+        /// ids of reads appended to the list (i.e. kept), in push order.
+        kept: Vec<u32>,
+    }
+
+    impl HtsPlpSim {
+        /// `mp_alloc` (L5367).
+        fn mp_alloc(&mut self) -> usize {
+            self.cnt += 1;
+            if let Some(p) = self.pool.pop() {
+                p
+            } else {
+                self.nodes.push(LbNode {
+                    next: NIL,
+                    ..LbNode::default()
+                });
+                self.nodes.len() - 1
+            }
+        }
+
+        /// `mp_free` (L5373).
+        fn mp_free(&mut self, p: usize) {
+            self.cnt -= 1;
+            self.nodes[p].next = NIL;
+            self.pool.push(p);
+        }
+
+        /// `bam_plp_init` (L5647) + `bam_plp_set_maxcnt` (L6175). `calloc` zeroes tid/pos.
+        fn new(maxcnt: i64) -> Self {
+            let mut s = Self {
+                nodes: Vec::new(),
+                pool: Vec::new(),
+                cnt: 0,
+                head: NIL,
+                tail: NIL,
+                tid: 0,
+                max_tid: -1,
+                pos: 0,
+                max_pos: -1,
+                is_eof: false,
+                error: false,
+                maxcnt,
+                plp: Vec::new(),
+                kept: Vec::new(),
+            };
+            let n = s.mp_alloc();
+            s.head = n;
+            s.tail = n;
+            s
+        }
+
+        /// `bam_plp_push` (L6063). `Err(())` mirrors a `-1` return.
+        fn push(&mut self, b: Option<&SimRead>) -> Result<(), ()> {
+            if self.error {
+                return Err(());
+            }
+            if let Some(b) = b {
+                if b.tid < 0 {
+                    return Ok(()); // L6066
+                }
+                if b.flag & 4 != 0 {
+                    return Ok(()); // L6068 BAM_FUNMAP
+                }
+                // L6070: the maxcnt check.
+                if self.tid == b.tid && self.pos == b.pos && self.cnt > self.maxcnt {
+                    return Ok(());
+                }
+                // L6074-6081: bam_copy1 into the tail node (even if it is not appended below).
+                let tail = self.tail;
+                self.nodes[tail].id = b.id;
+                self.nodes[tail].tid = b.tid;
+                self.nodes[tail].beg = b.pos;
+                self.nodes[tail].end = b.pos + b.rlen();
+                if b.tid < self.max_tid {
+                    self.error = true; // L6082
+                    return Err(());
+                }
+                if b.tid == self.max_tid && self.nodes[tail].beg < self.max_pos {
+                    self.error = true; // L6087
+                    return Err(());
+                }
+                self.max_tid = b.tid; // L6092
+                self.max_pos = self.nodes[tail].beg;
+                // L6093: append only if end > iter->pos (or a later tid).
+                if self.nodes[tail].end > self.pos || self.nodes[tail].tid > self.tid {
+                    let next = self.mp_alloc();
+                    self.kept.push(b.id);
+                    self.nodes[tail].next = next;
+                    self.tail = next;
+                }
+            } else {
+                self.is_eof = true; // L6114
+            }
+            Ok(())
+        }
+
+        /// `bam_plp64_next` (L5993). Emitted ids are left in `self.plp`.
+        fn next(&mut self) -> Option<(i32, i64)> {
+            if self.error {
+                return None;
+            }
+            if self.is_eof && self.head == self.tail {
+                return None; // L5997
+            }
+            // L5998
+            while self.is_eof
+                || self.max_tid > self.tid
+                || (self.max_tid == self.tid && self.max_pos > self.pos)
+            {
+                self.plp.clear();
+                // L6001-6025: walk the list through a "pointer to pointer".
+                let mut prev = NIL;
+                let mut cur = self.head;
+                while cur != self.tail {
+                    let p = cur;
+                    let n = self.nodes[p];
+                    if n.tid < self.tid || (n.tid == self.tid && n.end <= self.pos) {
+                        // L6006: then remove
+                        if prev == NIL {
+                            self.head = n.next;
+                        } else {
+                            self.nodes[prev].next = n.next;
+                        }
+                        self.mp_free(p);
+                        cur = n.next;
+                    } else {
+                        if n.tid == self.tid && n.beg <= self.pos {
+                            self.plp.push(n.id); // L6016: add to pileup
+                        }
+                        prev = p;
+                        cur = n.next;
+                    }
+                }
+                let (out_tid, out_pos) = (self.tid, self.pos); // L6024
+                // L6026: update iter->tid and iter->pos
+                if self.head != self.tail && self.tid > self.nodes[self.head].tid {
+                    self.error = true; // "Unsorted input. Pileup aborts"
+                    return None;
+                }
+                let h = self.nodes[self.head];
+                if self.tid < h.tid {
+                    self.tid = h.tid;
+                    self.pos = h.beg;
+                } else if self.pos < h.beg {
+                    self.pos = h.beg;
+                } else {
+                    self.pos += 1;
+                }
+                if !self.plp.is_empty() {
+                    return Some((out_tid, out_pos)); // L6041
+                }
+                if self.is_eof && self.head == self.tail {
+                    break; // L6042
+                }
+            }
+            None
+        }
+
+        /// `bam_plp64_auto` (L6119): pull the next column, feeding reads on demand.
+        fn auto(&mut self, src: &mut std::slice::Iter<'_, SimRead>) -> Option<(i32, i64)> {
+            if self.error {
+                return None;
+            }
+            if let Some(c) = self.next() {
+                return Some(c);
+            }
+            if self.is_eof {
+                return None;
+            }
+            for r in src {
+                if self.push(Some(r)).is_err() {
+                    return None;
+                }
+                if let Some(c) = self.next() {
+                    return Some(c);
+                }
+            }
+            if self.push(None).is_err() {
+                return None;
+            }
+            self.next()
+        }
+    }
+
+    /// Maximal run of consecutive columns with the same read ids.
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    struct Run {
+        tid: i32,
+        start: u64,
+        end: u64, // exclusive
+        ids: Vec<u32>,
+    }
+
+    fn push_run(runs: &mut Vec<Run>, tid: i32, pos: u64, len: u64, ids: &[u32]) {
+        if let Some(l) = runs.last_mut()
+            && l.tid == tid
+            && l.end == pos
+            && l.ids == ids
+        {
+            l.end += len;
+            return;
+        }
+        runs.push(Run {
+            tid,
+            start: pos,
+            end: pos + len,
+            ids: ids.to_vec(),
+        });
+    }
+
+    struct SimOut {
+        runs: Vec<Run>,
+        kept: Vec<u32>,
+        errored: bool,
+    }
+
+    /// Drives the simulator like `bam_plp_auto`. Columns (non-empty only, as htslib returns them)
+    /// are run-length merged on the fly; `columns_of` below expands them for tiny unit tests.
+    fn run_sim(reads: &[SimRead], maxcnt: usize) -> SimOut {
+        let mut sim = HtsPlpSim::new(maxcnt.min(i32::MAX as usize) as i64);
+        let mut it = reads.iter();
+        let mut runs = Vec::new();
+        while let Some((tid, pos)) = sim.auto(&mut it) {
+            push_run(&mut runs, tid, pos as u64, 1, &sim.plp);
+        }
+        SimOut {
+            runs,
+            kept: sim.kept,
+            errored: sim.error,
+        }
+    }
+
+    fn columns_of(runs: &[Run]) -> Vec<(i32, u64, Vec<u32>)> {
+        runs.iter()
+            .flat_map(|r| (r.start..r.end).map(move |p| (r.tid, p, r.ids.clone())))
+            .collect()
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Column derivation from admission verdicts
+    // ------------------------------------------------------------------------------------------
+
+    #[derive(Clone, Copy, Debug)]
+    struct KeptRead {
+        id: u32,
+        start: u64,
+        end: u64,
+    }
+
+    /// Runs of columns of the kept reads of one contig (file order, start-sorted).
+    fn runs_from_kept(tid: i32, kept: &[KeptRead], runs: &mut Vec<Run>) {
+        let spanning: Vec<KeptRead> = kept.iter().copied().filter(|k| k.end > k.start).collect();
+        let mut bounds: Vec<u64> = spanning.iter().flat_map(|k| [k.start, k.end]).collect();
+        bounds.sort_unstable();
+        bounds.dedup();
+        let mut active: Vec<KeptRead> = Vec::new();
+        let mut next = 0;
+        for w in bounds.windows(2) {
+            let b = w[0];
+            active.retain(|a| a.end > b);
+            while next < spanning.len() && spanning[next].start <= b {
+                active.push(spanning[next]);
+                next += 1;
+            }
+            if active.is_empty() {
+                continue;
+            }
+            let ids: Vec<u32> = active.iter().map(|a| a.id).collect();
+            push_run(runs, tid, b, w[1] - b, &ids);
+        }
+    }
+
+    struct AdmissionOut {
+        runs: Vec<Run>,
+        kept: Vec<u32>,
+        unknown: usize,
+    }
+
+    /// Feeds every contig of a (sorted) stream to `Admission` from its first record.
+    fn run_admission_full(reads: &[SimRead], maxcnt: usize) -> AdmissionOut {
+        let mut adm = Admission::new(maxcnt);
+        let mut out = AdmissionOut {
+            runs: Vec::new(),
+            kept: Vec::new(),
+            unknown: 0,
+        };
+        let mut cur_tid = -1;
+        let mut kept: Vec<KeptRead> = Vec::new();
+        for r in reads.iter().filter(|r| r.mapped()) {
+            if r.tid != cur_tid {
+                runs_from_kept(cur_tid, &kept, &mut out.runs);
+                kept.clear();
+                cur_tid = r.tid;
+                adm.begin_contig(r.tid as usize, None);
+            }
+            let (s, e) = (r.pos as u64, (r.pos + r.rlen()) as u64);
+            match adm.admit(s, e) {
+                Verdict::Keep => {
+                    out.kept.push(r.id);
+                    kept.push(KeptRead {
+                        id: r.id,
+                        start: s,
+                        end: e,
+                    });
+                }
+                Verdict::Drop | Verdict::NotKept => {}
+                Verdict::Unknown => out.unknown += 1,
+            }
+        }
+        runs_from_kept(cur_tid, &kept, &mut out.runs);
+        out
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Generators
+    // ------------------------------------------------------------------------------------------
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Class {
+        Shallow,
+        PileNearMaxcnt,
+        DeepSaturated,
+        ZeroSpanHeavy,
+        LongMixed,
+        BigN,
+        MaxcntZero,
+        Unlimited,
+    }
+
+    const CLASSES: [Class; 8] = [
+        Class::Shallow,
+        Class::PileNearMaxcnt,
+        Class::DeepSaturated,
+        Class::ZeroSpanHeavy,
+        Class::LongMixed,
+        Class::BigN,
+        Class::MaxcntZero,
+        Class::Unlimited,
+    ];
+
+    impl Class {
+        fn maxcnt(self, rng: &mut Rng) -> usize {
+            match self {
+                Class::Shallow => rng.pick(&[8000, 8000, 8000, 50]),
+                Class::PileNearMaxcnt => rng.pick(&[2, 3, 7, 8]),
+                Class::DeepSaturated => rng.pick(&[1, 2, 3]),
+                Class::ZeroSpanHeavy => rng.pick(&[0, 1, 2, 3, 7, 8000]),
+                Class::LongMixed => rng.pick(&[3, 7, 8, 50, 8000]),
+                Class::BigN => rng.pick(&[1, 3, 8, 8000]),
+                Class::MaxcntZero => 0,
+                Class::Unlimited => usize::MAX,
+            }
+        }
+    }
+
+    fn gen_cigar(rng: &mut Rng, class: Class, bign_left: &mut u32) -> Vec<(u8, u32)> {
+        let (w_zero, w_long, w_deep) = match class {
+            Class::ZeroSpanHeavy | Class::MaxcntZero => (45, 5, 5),
+            Class::LongMixed => (5, 35, 5),
+            Class::DeepSaturated => (5, 0, 5),
+            _ => (8, 4, 6),
+        };
+        let r = rng.range(0, 99);
+        if class == Class::BigN && *bign_left > 0 && rng.chance(8) {
+            *bign_left -= 1;
+            return vec![(0, 10), (3, 100_000), (0, 10)];
+        }
+        if r < w_zero {
+            return match rng.range(0, 3) {
+                0 => vec![],
+                1 => vec![(4, 10)],
+                2 => vec![(4, 5), (1, 5)],
+                _ => vec![(5, 7), (1, 3)],
+            };
+        }
+        if r < w_zero + w_long {
+            return vec![(0, rng.range(100, 3000) as u32)];
+        }
+        if r < w_zero + w_long + w_deep {
+            return vec![
+                (0, rng.range(1, 20) as u32),
+                (2, rng.range(1, 9) as u32),
+                (0, rng.range(1, 20) as u32),
+            ];
+        }
+        match rng.range(0, 5) {
+            0 => vec![(7, rng.range(1, 15) as u32), (8, rng.range(1, 5) as u32)],
+            1 => vec![
+                (4, 3),
+                (0, rng.range(1, 40) as u32),
+                (1, 2),
+                (0, rng.range(1, 10) as u32),
+                (4, 2),
+            ],
+            2 => vec![
+                (0, rng.range(1, 6) as u32),
+                (3, rng.range(1, 300) as u32),
+                (0, 5),
+            ],
+            _ => vec![(0, rng.range(1, 60) as u32)],
+        }
+    }
+
+    /// One contig: start-sorted reads (ids unassigned), including placed-unmapped reads.
+    fn gen_contig(rng: &mut Rng, class: Class, tid: i32, start_at_zero: bool) -> Vec<SimRead> {
+        let mut reads = Vec::new();
+        let groups = match class {
+            Class::BigN => rng.range(1, 12),
+            Class::Shallow => rng.range(1, 40),
+            _ => rng.range(1, 30),
+        };
+        let mut pos: i64 = if start_at_zero {
+            0
+        } else {
+            rng.range(1, 40) as i64
+        };
+        let mut bign_left = 1u32;
+        for _ in 0..groups {
+            let pile = match class {
+                Class::DeepSaturated | Class::PileNearMaxcnt => {
+                    if rng.chance(55) {
+                        rng.range(2, 16)
+                    } else {
+                        1
+                    }
+                }
+                Class::Shallow => {
+                    if rng.chance(15) {
+                        rng.range(2, 5)
+                    } else {
+                        1
+                    }
+                }
+                _ => {
+                    if rng.chance(30) {
+                        rng.range(2, 12)
+                    } else {
+                        1
+                    }
+                }
+            };
+            for _ in 0..pile {
+                let flag = if rng.chance(8) {
+                    4
+                } else {
+                    rng.pick(&[0u16, 0, 0, 16, 1024])
+                };
+                reads.push(SimRead {
+                    id: 0,
+                    tid,
+                    pos,
+                    flag,
+                    cigar: gen_cigar(rng, class, &mut bign_left),
+                });
+            }
+            pos += match rng.range(0, 99) {
+                0..=49 => 1,
+                50..=79 => rng.range(2, 10) as i64,
+                80..=94 => rng.range(11, 200) as i64,
+                _ => rng.range(2000, 3000) as i64,
+            };
+        }
+        reads
+    }
+
+    /// Several contigs (skipping tids), placed-unmapped and unplaced reads, ids assigned.
+    fn gen_stream(rng: &mut Rng) -> (Vec<SimRead>, usize, Class) {
+        let class = rng.pick(&CLASSES);
+        let maxcnt = if rng.chance(25) {
+            rng.pick(&[0usize, 1, 2, 3, 7, 8000, usize::MAX])
+        } else {
+            class.maxcnt(rng)
+        };
+        let mut reads = Vec::new();
+        let mut tid = rng.pick(&[0, 0, 0, 1, 4]);
+        for _ in 0..rng.range(1, 3) {
+            let zero = rng.chance(45);
+            reads.extend(gen_contig(rng, class, tid, zero));
+            tid += rng.range(1, 3) as i32;
+        }
+        for _ in 0..rng.range(0, 2) {
+            reads.push(SimRead {
+                id: 0,
+                tid: -1,
+                pos: -1,
+                flag: 4,
+                cigar: vec![],
+            });
+        }
+        for (i, r) in reads.iter_mut().enumerate() {
+            r.id = i as u32;
+        }
+        (reads, maxcnt, class)
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Port sanity checks
+    // ------------------------------------------------------------------------------------------
+
+    fn rd(id: u32, tid: i32, pos: i64, len: u32) -> SimRead {
+        SimRead {
+            id,
+            tid,
+            pos,
+            flag: 0,
+            cigar: vec![(0, len)],
+        }
+    }
+
+    #[test]
+    fn hts_plp_sim_basic_columns_and_maxcnt() {
+        // Two reads overlapping on 2 columns: classic pileup.
+        let reads = vec![rd(0, 0, 10, 4), rd(1, 0, 12, 4)];
+        let out = run_sim(&reads, 8000);
+        assert_eq!(out.kept, vec![0, 1]);
+        let cols = columns_of(&out.runs);
+        let got: Vec<(u64, Vec<u32>)> = cols.iter().map(|c| (c.1, c.2.clone())).collect();
+        assert_eq!(
+            got,
+            vec![
+                (10, vec![0]),
+                (11, vec![0]),
+                (12, vec![0, 1]),
+                (13, vec![0, 1]),
+                (14, vec![1]),
+                (15, vec![1]),
+            ]
+        );
+
+        // maxcnt 2: R1 at 5 (kept), then #kept with end >= 5 is 1 < 2 keep, then 2 >= 2 drop.
+        let reads: Vec<SimRead> = (0..5).map(|i| rd(i, 0, 5, 3)).collect();
+        let out = run_sim(&reads, 2);
+        assert_eq!(out.kept, vec![0, 1]);
+        // R1 is always kept even with maxcnt 0 (when not at chr0:0) ...
+        let reads: Vec<SimRead> = (0..3).map(|i| rd(i, 0, 5, 3)).collect();
+        assert_eq!(run_sim(&reads, 0).kept, vec![0]);
+        // ... but at tid 0 / pos 0 the calloc'ed iterator state makes R1 a checked read.
+        let reads: Vec<SimRead> = (0..3).map(|i| rd(i, 0, 0, 3)).collect();
+        assert!(run_sim(&reads, 0).kept.is_empty());
+        let reads: Vec<SimRead> = (0..3).map(|i| rd(i, 1, 0, 3)).collect();
+        assert_eq!(run_sim(&reads, 0).kept, vec![0]);
+        // A read whose last base is P-1 still counts at P (end0 == P).
+        let reads = vec![rd(0, 0, 5, 5), rd(1, 0, 10, 1), rd(2, 0, 10, 1)];
+        assert_eq!(run_sim(&reads, 1).kept, vec![0, 1]);
+        // ... but one ending at P-1 (last base P-2) is gone.
+        let reads = vec![rd(0, 0, 5, 4), rd(1, 0, 10, 1), rd(2, 0, 10, 1)];
+        assert_eq!(run_sim(&reads, 1).kept, vec![0, 1]);
+        // Zero-span non-R1 read: passes the check but is not appended.
+        let mut z = rd(1, 0, 5, 3);
+        z.cigar = vec![(4, 3)];
+        let reads = vec![rd(0, 0, 5, 3), z.clone(), rd(2, 0, 5, 3)];
+        assert_eq!(run_sim(&reads, 8000).kept, vec![0, 2]);
+        // Zero-span R1 is kept.
+        let mut z0 = z.clone();
+        z0.id = 0;
+        let reads = vec![z0, rd(1, 0, 5, 3)];
+        assert_eq!(run_sim(&reads, 8000).kept, vec![0, 1]);
+        // Unmapped and tid<0 reads are skipped.
+        let mut u = rd(0, 0, 5, 3);
+        u.flag = 4;
+        let mut t = rd(1, -1, -1, 3);
+        t.flag = 4;
+        assert!(run_sim(&[u, t], 8000).kept.is_empty());
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Oracle tests
+    // ------------------------------------------------------------------------------------------
+
+    #[test]
+    fn admission_full_stream_equals_htslib_simulation() {
+        let n = scaled(12_000, 4_000);
+        let mut per_class = [0usize; 8];
+        let mut with_drops = 0usize;
+        for seed in 0..n as u64 {
+            let mut rng = Rng::new(0xAD_0000 + seed);
+            let (reads, maxcnt, class) = gen_stream(&mut rng);
+            let sim = run_sim(&reads, maxcnt);
+            assert!(!sim.errored, "seed {seed}: sim error");
+            let ours = run_admission_full(&reads, maxcnt);
+            assert_eq!(ours.unknown, 0, "seed {seed}");
+            assert_eq!(
+                ours.kept, sim.kept,
+                "seed {seed} class {class:?} maxcnt {maxcnt}: kept set differs\nreads {reads:?}"
+            );
+            assert_eq!(
+                ours.runs, sim.runs,
+                "seed {seed} class {class:?} maxcnt {maxcnt}: columns differ\nreads {reads:?}"
+            );
+            let mapped = reads.iter().filter(|r| r.mapped()).count();
+            if mapped != sim.kept.len() {
+                with_drops += 1;
+            }
+            per_class[CLASSES.iter().position(|c| *c == class).unwrap()] += 1;
+        }
+        eprintln!(
+            "full-stream oracle: {n} streams, {with_drops} with a non-kept read; per class {per_class:?}"
+        );
+        assert!(with_drops > n / 10, "generators must exercise drops");
+    }
+
+    #[test]
+    fn admission_deliberate_corner_streams_equal_htslib_simulation() {
+        let check = |label: &str, reads: Vec<SimRead>, maxcnt: usize| {
+            let mut reads = reads;
+            for (i, r) in reads.iter_mut().enumerate() {
+                r.id = i as u32;
+            }
+            let sim = run_sim(&reads, maxcnt);
+            let ours = run_admission_full(&reads, maxcnt);
+            assert_eq!(ours.kept, sim.kept, "{label} maxcnt {maxcnt}");
+            assert_eq!(ours.runs, sim.runs, "{label} maxcnt {maxcnt}");
+        };
+        let cg = |cigar: Vec<(u8, u32)>, tid: i32, pos: i64| SimRead {
+            id: 0,
+            tid,
+            pos,
+            flag: 0,
+            cigar,
+        };
+        for maxcnt in [0usize, 1, 2, 3, 7, 8000, usize::MAX] {
+            // Zero-span read first at chr0:0, then spanning reads at chr0:0.
+            check(
+                "zero-span@0:0",
+                vec![
+                    cg(vec![(4, 10)], 0, 0),
+                    cg(vec![(0, 5)], 0, 0),
+                    cg(vec![(0, 5)], 0, 0),
+                ],
+                maxcnt,
+            );
+            check(
+                "empty cigar @0:0 then later",
+                vec![
+                    cg(vec![], 0, 0),
+                    cg(vec![(0, 5)], 0, 3),
+                    cg(vec![(0, 5)], 0, 3),
+                ],
+                maxcnt,
+            );
+            // 100 kb N op reads.
+            check(
+                "N 100k",
+                vec![
+                    cg(vec![(0, 10), (3, 100_000), (0, 10)], 0, 0),
+                    cg(vec![(0, 10)], 0, 5),
+                    cg(vec![(0, 10)], 0, 5),
+                    cg(vec![(0, 10)], 0, 99_000),
+                    cg(vec![(0, 10)], 0, 99_000),
+                    cg(vec![(0, 10)], 0, 120_000),
+                ],
+                maxcnt,
+            );
+            // Same start, mixed spans and ends exactly at the next start.
+            check(
+                "end == next start",
+                vec![
+                    cg(vec![(0, 5)], 2, 10),
+                    cg(vec![(0, 5)], 2, 10),
+                    cg(vec![(0, 5)], 2, 15),
+                    cg(vec![(0, 5)], 2, 15),
+                    cg(vec![(0, 5)], 2, 15),
+                    cg(vec![(0, 5)], 2, 16),
+                ],
+                maxcnt,
+            );
+            // Contig change with leftover long reads of the previous contig.
+            check(
+                "contig switch",
+                vec![
+                    cg(vec![(0, 1000)], 0, 5),
+                    cg(vec![(0, 1000)], 0, 5),
+                    cg(vec![(0, 1000)], 0, 5),
+                    cg(vec![(0, 10)], 3, 0),
+                    cg(vec![(0, 10)], 3, 0),
+                    cg(vec![(0, 10)], 3, 0),
+                ],
+                maxcnt,
+            );
+        }
+        // A real default-depth pile larger than maxcnt (8000) at one start, plus staggered starts.
+        let big = scaled(9_000, 1_200);
+        let mc = if cfg!(debug_assertions) { 1_000 } else { 8000 };
+        let mut reads: Vec<SimRead> = (0..big).map(|_| cg(vec![(0, 40)], 1, 1000)).collect();
+        reads.extend(
+            (0..big / 4).map(|i| cg(vec![(0, 40 + (i % 7) as u32)], 1, 1001 + (i / 50) as i64)),
+        );
+        check("big pile", reads, mc);
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Certificate soundness on index-like suffix streams
+    // ------------------------------------------------------------------------------------------
+
+    #[derive(Clone, Default)]
+    struct CertStats {
+        cases: usize,
+        skipped_empty: usize,
+        cases_with_unknown: usize,
+        unknown_reads: usize,
+        stream_reads: usize,
+        cols: usize,
+        cols_uncertain: usize,
+        /// Uncertain columns that no incomplete-start read can explain (depth-induced).
+        cols_uncertain_depth: usize,
+        complete_unknown_reads: usize,
+        low_cases: usize,
+        low_cases_with_unknown: usize,
+    }
+
+    /// Ids of the oracle column at `(tid, c)`.
+    fn ids_at(runs: &[Run], tid: i32, c: u64) -> &[u32] {
+        let i = runs.partition_point(|r| (r.tid, r.end) <= (tid, c));
+        match runs.get(i) {
+            Some(r) if r.tid == tid && r.start <= c && c < r.end => &r.ids,
+            _ => &[],
+        }
+    }
+
+    fn cert_case(rng: &mut Rng, class: Class, stats: &mut CertStats, ctx: &str) {
+        let tid = rng.pick(&[0, 0, 1, 3]);
+        let start_zero = rng.chance(35);
+        let mut reads = gen_contig(rng, class, tid, start_zero);
+        for (i, r) in reads.iter_mut().enumerate() {
+            r.id = i as u32;
+        }
+        let maxcnt = class.maxcnt(rng);
+        let sim = run_sim(&reads, maxcnt);
+        assert!(!sim.errored);
+        let kept_set: std::collections::HashSet<u32> = sim.kept.iter().copied().collect();
+        let pass: Vec<&SimRead> = reads.iter().filter(|r| r.mapped()).collect();
+        if pass.is_empty() {
+            stats.skipped_empty += 1;
+            return;
+        }
+        let span = |r: &SimRead| (r.pos as u64, (r.pos + r.rlen()) as u64);
+        let max_end = pass.iter().map(|r| span(r).1).max().unwrap();
+        let ctx = format!("{ctx} class {class:?} maxcnt {maxcnt} tid {tid}");
+
+        // (d) from the contig's first record everything is exact, with and without `Some(0)`.
+        let full = run_admission_full(&reads, maxcnt);
+        assert_eq!(full.unknown, 0, "{ctx}");
+        assert_eq!(full.kept, sim.kept, "{ctx}: full kept");
+        assert_eq!(full.runs, sim.runs, "{ctx}: full runs");
+        if tid != 0 {
+            // No iterator quirk for tid > 0: `Some(0)` (all starts complete) is also exact.
+            let mut adm = Admission::new(maxcnt);
+            adm.begin_contig(tid as usize, Some(0));
+            for r in &pass {
+                let (s, e) = span(r);
+                let v = adm.admit(s, e);
+                assert_ne!(v, Verdict::Unknown, "{ctx}: Some(0) must be exact");
+                assert_eq!(
+                    v == Verdict::Keep,
+                    kept_set.contains(&r.id),
+                    "{ctx}: Some(0) r{}",
+                    r.id
+                );
+            }
+        }
+
+        // The index-like suffix stream.
+        let ms: u8 = rng.pick(&[4, 5, 6, 6, 14]);
+        let limit = max_end.min(4000) + 40;
+        let yq = leaf_floor(rng.range(0, limit), ms);
+        let q = yq + 1;
+        let f = pass
+            .iter()
+            .position(|r| span(r).1 > yq)
+            .unwrap_or(pass.len());
+        let s = match rng.range(0, 2) {
+            0 => f,
+            1 => 0,
+            _ => rng.range(0, f as u64) as usize,
+        };
+        let stream = &pass[s..];
+
+        // Candidate columns: dense around the leaf, plus every read boundary.
+        let mut cands: Vec<u64> = (yq.saturating_sub(3)..yq + 300).collect();
+        for r in stream {
+            let (a, b) = span(r);
+            for c in [a, a + 1, b.saturating_sub(1), b, b + 1] {
+                if c + 3 >= yq {
+                    cands.push(c);
+                }
+            }
+        }
+        cands.sort_unstable();
+        cands.dedup();
+
+        let mut adm = Admission::new(maxcnt);
+        adm.begin_contig(tid as usize, Some(q));
+        let mut verdicts: Vec<Verdict> = Vec::with_capacity(stream.len());
+        let mut kept_list: Vec<KeptRead> = Vec::new();
+        let mut i = 0;
+        let admit_next = |adm: &mut Admission,
+                          verdicts: &mut Vec<Verdict>,
+                          kept: &mut Vec<KeptRead>,
+                          i: &mut usize| {
+            let r = stream[*i];
+            let (a, b) = span(r);
+            let v = adm.admit(a, b);
+            if v == Verdict::Keep {
+                kept.push(KeptRead {
+                    id: r.id,
+                    start: a,
+                    end: b,
+                });
+            }
+            verdicts.push(v);
+            *i += 1;
+        };
+        let mut cols = 0usize;
+        let mut uncertain = 0usize;
+        let mut uncertain_depth = 0usize;
+        let max_unknown_end_by_construction = stream
+            .iter()
+            .filter(|r| span(r).0 < q && span(r).1 > span(r).0)
+            .map(|r| span(r).1)
+            .max()
+            .unwrap_or(0);
+        // L_j for the liveness precondition (complete-start reads only).
+        let low = (0..stream.len()).all(|j| {
+            let p = span(stream[j]).0;
+            if p < q {
+                return true;
+            }
+            let cnt = (0..=j).filter(|&k| span(stream[k]).1 >= p).count();
+            cnt < maxcnt
+        });
+        for &c in &cands {
+            while i < stream.len() && span(stream[i]).0 <= c {
+                admit_next(&mut adm, &mut verdicts, &mut kept_list, &mut i);
+            }
+            let certain = adm.is_certain(c);
+            if c < yq {
+                assert!(!certain, "{ctx}: column {c} < Yq {yq} must not be certain");
+                continue;
+            }
+            cols += 1;
+            if certain {
+                // (b) the column content equals the htslib column exactly.
+                let ours: Vec<u32> = kept_list
+                    .iter()
+                    .filter(|k| k.start <= c && c < k.end)
+                    .map(|k| k.id)
+                    .collect();
+                assert_eq!(
+                    ours,
+                    ids_at(&sim.runs, tid, c),
+                    "{ctx}: certain column {c} wrong (Yq {yq} ms {ms} stream from #{s}/{})\nreads {reads:?}",
+                    pass.len()
+                );
+            } else {
+                uncertain += 1;
+                uncertain_depth += usize::from(c >= max_unknown_end_by_construction);
+                assert!(
+                    !low || c < max_unknown_end_by_construction,
+                    "{ctx}: (c) low-depth stream has uncertain column {c} >= {max_unknown_end_by_construction}"
+                );
+            }
+        }
+        while i < stream.len() {
+            admit_next(&mut adm, &mut verdicts, &mut kept_list, &mut i);
+        }
+
+        // (a) every non-Unknown verdict equals the oracle's kept status.
+        let mut n_unknown = 0;
+        let mut n_complete_unknown = 0;
+        for (r, v) in stream.iter().zip(&verdicts) {
+            let oracle_kept = kept_set.contains(&r.id);
+            match v {
+                Verdict::Keep => assert!(
+                    oracle_kept,
+                    "{ctx}: Keep but oracle dropped r{}\nreads {reads:?}",
+                    r.id
+                ),
+                Verdict::Drop | Verdict::NotKept => {
+                    assert!(
+                        !oracle_kept,
+                        "{ctx}: {v:?} but oracle kept r{}\nreads {reads:?}",
+                        r.id
+                    )
+                }
+                Verdict::Unknown => {
+                    n_unknown += 1;
+                    n_complete_unknown += usize::from(span(r).0 >= q);
+                }
+            }
+            // (c) liveness: complete starts are never Unknown in low-depth streams.
+            if low && span(r).0 >= q {
+                assert_ne!(
+                    *v,
+                    Verdict::Unknown,
+                    "{ctx}: (c) Unknown at complete start in low-depth stream"
+                );
+            }
+        }
+
+        stats.cases += 1;
+        stats.cases_with_unknown += usize::from(n_unknown > 0);
+        stats.unknown_reads += n_unknown;
+        stats.stream_reads += stream.len();
+        stats.cols += cols;
+        stats.cols_uncertain += uncertain;
+        stats.cols_uncertain_depth += uncertain_depth;
+        stats.complete_unknown_reads += n_complete_unknown;
+        if low {
+            stats.low_cases += 1;
+            stats.low_cases_with_unknown += usize::from(n_unknown > 0);
+        }
+    }
+
+    #[test]
+    fn admission_certificate_soundness_and_liveness_on_suffix_streams() {
+        let n_per_class = scaled(1_600, 500);
+        let mut table: Vec<(Class, CertStats)> =
+            CLASSES.iter().map(|c| (*c, CertStats::default())).collect();
+        for (ci, (class, stats)) in table.iter_mut().enumerate() {
+            for k in 0..n_per_class as u64 {
+                let seed = 0xCE_0000 + (ci as u64) * 1_000_003 + k;
+                let mut rng = Rng::new(seed);
+                cert_case(&mut rng, *class, stats, &format!("seed {seed}"));
+            }
+        }
+        eprintln!("certificate failure rates per generator class (index-like suffix streams):");
+        eprintln!(
+            "{:<16} {:>6} {:>10} {:>13} {:>13} {:>14} {:>14} {:>9} {:>9}",
+            "class",
+            "cases",
+            "w/Unknown",
+            "unknown/rds",
+            "complete-unk",
+            "uncertain/cols",
+            "depth-uncert",
+            "low",
+            "low+unk"
+        );
+        let mut tot_unknown_low = 0;
+        for (class, s) in &table {
+            eprintln!(
+                "{:<16} {:>6} {:>9.1}% {:>6}/{:<6} {:>13} {:>6}/{:<7} {:>14} {:>9} {:>9}",
+                format!("{class:?}"),
+                s.cases,
+                100.0 * s.cases_with_unknown as f64 / s.cases.max(1) as f64,
+                s.unknown_reads,
+                s.stream_reads,
+                s.complete_unknown_reads,
+                s.cols_uncertain,
+                s.cols,
+                s.cols_uncertain_depth,
+                s.low_cases,
+                s.low_cases_with_unknown
+            );
+            tot_unknown_low += s.low_cases_with_unknown;
+            assert!(s.cases > n_per_class / 2, "{class:?}: too many empty cases");
+        }
+        let _ = tot_unknown_low;
+        // Saturated classes must actually produce Unknowns (otherwise the test proves nothing).
+        for (class, s) in &table {
+            if matches!(
+                class,
+                Class::DeepSaturated | Class::PileNearMaxcnt | Class::MaxcntZero
+            ) {
+                assert!(
+                    s.unknown_reads > 0,
+                    "{class:?} never produced Unknown reads"
+                );
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Direct unit checks of Admission semantics
+    // ------------------------------------------------------------------------------------------
+
+    #[test]
+    fn admission_verdict_semantics_unit() {
+        use Verdict::*;
+        // Complete stream, maxcnt 2: R1 keep, 2nd keep (K=1<2), 3rd drop (K=2).
+        let mut a = Admission::new(2);
+        a.begin_contig(1, None);
+        assert_eq!(a.admit(10, 20), Keep);
+        assert_eq!(a.admit(10, 20), Keep);
+        assert_eq!(a.admit(10, 20), Drop);
+        // New start: R1 always kept even though 2 live reads exist.
+        assert_eq!(a.admit(11, 12), Keep);
+        // Zero-span non-R1: dropped by count (K = 3 >= 2), nothing is pushed.
+        assert_eq!(a.admit(11, 11), Drop);
+        // Reads ending exactly at P still count (end0 == P).
+        let mut a = Admission::new(1);
+        a.begin_contig(1, None);
+        assert_eq!(a.admit(0, 5), Keep);
+        assert_eq!(a.admit(5, 6), Keep); // R1
+        assert_eq!(a.admit(5, 6), Drop); // read (0,5) and R1 (5,6) count: K = 2
+        let mut a = Admission::new(1);
+        a.begin_contig(1, None);
+        assert_eq!(a.admit(0, 4), Keep);
+        assert_eq!(a.admit(5, 6), Keep);
+        assert_eq!(a.admit(5, 7), Drop); // only R1 counts (K=1 >= 1)
+        // Zero-span non-R1 below the limit is NotKept and does not count afterwards.
+        let mut a = Admission::new(2);
+        a.begin_contig(1, None);
+        assert_eq!(a.admit(5, 9), Keep);
+        assert_eq!(a.admit(5, 5), NotKept);
+        assert_eq!(a.admit(5, 9), Keep);
+        assert_eq!(a.admit(5, 9), Drop);
+        // Zero-span R1 is kept and counts for the same start only.
+        let mut a = Admission::new(1);
+        a.begin_contig(1, None);
+        assert_eq!(a.admit(5, 5), Keep);
+        assert_eq!(a.admit(5, 9), Drop);
+        assert_eq!(a.admit(6, 9), Keep);
+        // tid 0 / pos 0 quirk.
+        let mut a = Admission::new(0);
+        a.begin_contig(0, None);
+        assert_eq!(a.admit(0, 5), Drop);
+        assert_eq!(a.admit(0, 5), Drop);
+        assert_eq!(a.admit(1, 5), Keep);
+        a.begin_contig(1, None);
+        assert_eq!(a.admit(0, 5), Keep);
+        let mut a = Admission::new(8000);
+        a.begin_contig(0, None);
+        assert_eq!(a.admit(0, 0), NotKept); // zero-span "R1" at chr0:0 is generic
+        assert_eq!(a.admit(0, 3), Keep);
+        // Unlimited.
+        let mut a = Admission::new(usize::MAX);
+        a.begin_contig(0, None);
+        for _ in 0..50 {
+            assert_eq!(a.admit(3, 9), Keep);
+        }
+        assert_eq!(a.admit(3, 3), NotKept);
+        assert_eq!(a.admit(4, 4), Keep);
+        assert_eq!(Admission::new(i32::MAX as usize).admit(0, 1), Keep);
+    }
+
+    #[test]
+    fn admission_suffix_stream_semantics_unit() {
+        use Verdict::*;
+        // Leaf starts at Yq = 10 => q = 11. maxcnt 2.
+        let mut a = Admission::new(2);
+        a.begin_contig(3, Some(11));
+        assert_eq!(a.admit(4, 30), Unknown); // incomplete start
+        assert_eq!(a.admit(10, 40), Unknown);
+        assert_eq!(a.unknown_min_start0(), Some(4));
+        assert_eq!(a.unknown_max_end0(), Some(40));
+        assert!(!a.is_certain(5)); // < Yq
+        assert!(!a.is_certain(10)); // covered by Unknown reads
+        assert!(!a.is_certain(39));
+        assert!(a.is_certain(40));
+        // First read at a complete start is always kept.
+        assert_eq!(a.admit(12, 14), Keep);
+        // K = 1, U = 2 (both unknown reads still cover 12): K + U >= 2 and K < 2 => Unknown.
+        assert_eq!(a.admit(12, 15), Unknown);
+        // Zero-span non-R1 can never matter: NotKept without becoming Unknown.
+        assert_eq!(a.admit(12, 12), NotKept);
+        // At 45 nothing but the new R1 is live.
+        assert_eq!(a.admit(45, 50), Keep);
+        assert_eq!(a.admit(45, 50), Keep);
+        assert_eq!(a.admit(45, 50), Drop); // K = 2
+        // Zero-span read at an incomplete start: Unknown but untracked (never in a column).
+        let mut a = Admission::new(2);
+        a.begin_contig(3, Some(11));
+        assert_eq!(a.admit(7, 7), Unknown);
+        assert_eq!(a.unknown_max_end0(), None);
+        assert!(a.is_certain(10));
+        assert!(!a.is_certain(9));
+        // Low depth: complete starts are decided even with Unknown reads around.
+        let mut a = Admission::new(8000);
+        a.begin_contig(3, Some(11));
+        assert_eq!(a.admit(0, 100), Unknown);
+        assert_eq!(a.admit(11, 20), Keep);
+        assert_eq!(a.admit(11, 20), Keep);
+        assert_eq!(a.admit(30, 31), Keep);
+        // Unlimited keeps span>0 reads at incomplete starts (no history needed).
+        let mut a = Admission::new(usize::MAX);
+        a.begin_contig(3, Some(11));
+        assert_eq!(a.admit(2, 9), Keep);
+        assert_eq!(a.admit(2, 2), Unknown);
+        assert!(a.is_certain(10));
+        // maxcnt 0: complete non-R1 reads are dropped (K = 0 >= 0), R1 stays.
+        let mut a = Admission::new(0);
+        a.begin_contig(3, Some(11));
+        assert_eq!(a.admit(12, 20), Keep);
+        assert_eq!(a.admit(12, 20), Drop);
+        // begin_contig resets everything.
+        a.begin_contig(4, None);
+        assert_eq!(a.unknown_min_start0(), None);
+        assert!(a.is_certain(0));
+    }
+
+    #[test]
+    fn admission_queue_memory_stays_bounded_with_huge_maxcnt() {
+        // maxcnt just below "unlimited": the exact path is never needed, yet the queue must not
+        // grow with the number of reads of the contig.
+        let mut a = Admission::new(i32::MAX as usize - 1);
+        a.begin_contig(1, None);
+        for i in 0..200_000u64 {
+            assert_eq!(a.admit(i * 3, i * 3 + 100), Verdict::Keep);
+        }
+        assert!(a.queue_len() <= 4 * 1024, "queue len {}", a.queue_len());
+    }
+
+    /// `cargo test --release admission_microbench -- --ignored --nocapture`
+    #[test]
+    #[ignore = "microbenchmark, prints ns per admit"]
+    fn admission_microbench() {
+        use std::{hint::black_box, time::Instant};
+        // (label, start step, reads per start, read length, maxcnt); live depth = len / step * per.
+        for (label, step, per, len, maxcnt) in [
+            (
+                "depth 30, 1 read/start, maxcnt 8000",
+                100u64,
+                1u64,
+                3_000u64,
+                8000usize,
+            ),
+            ("depth 30, 4 reads/start, maxcnt 8000", 400, 4, 3_000, 8000),
+            ("depth 8000, 2 reads/start, maxcnt 8000", 2, 2, 8_000, 8000),
+            (
+                "depth 20000, 2 reads/start, maxcnt 8000",
+                1,
+                2,
+                10_000,
+                8000,
+            ),
+            (
+                "depth 20000, 1 read/start (all R1), maxcnt 8000",
+                1,
+                1,
+                20_000,
+                8000,
+            ),
+        ] {
+            let n = 3_000_000u64;
+            let mut a = Admission::new(maxcnt);
+            a.begin_contig(1, None);
+            let t = Instant::now();
+            let mut keep = 0u64;
+            let mut total = 0u64;
+            for i in 0..n / per {
+                let s = i * step;
+                for _ in 0..per {
+                    let v = a.admit(black_box(s), black_box(s + len));
+                    keep += u64::from(black_box(v) == Verdict::Keep);
+                    total += 1;
+                }
+            }
+            let ns = t.elapsed().as_nanos() as f64 / total as f64;
+            eprintln!("admit {label}: {ns:.1} ns/read ({keep}/{total} kept)");
+        }
+    }
+
+    /// Writes a corpus of random streams plus the simulator's expected columns, to be replayed
+    /// through the real htslib `bam_plp` by an out-of-tree checker (rust-htslib), see stage 1 notes:
+    /// `ADMISSION_CORPUS_OUT=/path/corpus.txt cargo test --release dump_admission_corpus -- --ignored`.
+    #[test]
+    #[ignore = "writes $ADMISSION_CORPUS_OUT for the real-htslib cross-check"]
+    fn dump_admission_corpus_for_real_htslib() {
+        use std::fmt::Write as _;
+        let Ok(path) = std::env::var("ADMISSION_CORPUS_OUT") else {
+            return;
+        };
+        let n: u64 = std::env::var("ADMISSION_CORPUS_N")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(3000);
+        let mut out = String::new();
+        for seed in 0..n {
+            let mut rng = Rng::new(0xAD_0000 + seed);
+            let (reads, maxcnt, _) = gen_stream(&mut rng);
+            let sim = run_sim(&reads, maxcnt);
+            let _ = writeln!(out, "STREAM {seed} {}", maxcnt.min(i32::MAX as usize));
+            for r in &reads {
+                let cig: String = if r.cigar.is_empty() {
+                    "*".into()
+                } else {
+                    r.cigar
+                        .iter()
+                        .map(|&(c, l)| format!("{l}{}", b"MIDNSHP=X"[c as usize] as char))
+                        .collect()
+                };
+                let _ = writeln!(out, "READ {} {} {} {} {}", r.id, r.tid, r.pos, r.flag, cig);
+            }
+            for run in &sim.runs {
+                let ids: Vec<String> = run.ids.iter().map(u32::to_string).collect();
+                let _ = writeln!(
+                    out,
+                    "EXPECT {} {} {} {}",
+                    run.tid,
+                    run.start,
+                    run.end,
+                    ids.join(",")
+                );
+            }
+            let _ = writeln!(out, "END");
+        }
+        std::fs::write(path, out).unwrap();
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Leaf invariance of query_index_fast
+    // ------------------------------------------------------------------------------------------
+
+    #[derive(Clone, Copy, Debug)]
+    enum IdxKind {
+        Bai,
+        Csi { min_shift: u8, depth: u8 },
+    }
+
+    /// Builds a BAI/CSI over synthetic records `(tid, start1, end1_inclusive, mapped)`
+    /// (start-sorted per tid) with strictly increasing fake virtual positions.
+    fn synthetic_index(
+        kind: IdxKind,
+        n_refs: usize,
+        recs: &[(usize, usize, usize, bool)],
+        rng: &mut Rng,
+    ) -> noodles_bam::Index {
+        let mut vpos = Vec::with_capacity(recs.len() + 1);
+        let mut coff = 0u64;
+        for _ in 0..=recs.len() {
+            coff += rng.range(1, 3);
+            vpos.push(bgzf::VirtualPosition::from(
+                (coff << 16) | rng.range(0, 60_000),
+            ));
+        }
+        let ctx = |&(tid, s, e, mapped): &(usize, usize, usize, bool)| {
+            Some((
+                tid,
+                Position::try_from(s).unwrap(),
+                Position::try_from(e).unwrap(),
+                mapped,
+            ))
+        };
+        match kind {
+            IdxKind::Bai => {
+                let mut ix = Indexer::<LinearIndex>::default();
+                for (i, r) in recs.iter().enumerate() {
+                    ix.add_record(ctx(r), Chunk::new(vpos[i], vpos[i + 1]))
+                        .unwrap();
+                }
+                noodles_bam::Index::Bai(ix.build(n_refs))
+            }
+            IdxKind::Csi { min_shift, depth } => {
+                let mut ix = Indexer::<BinnedIndex>::new(min_shift, depth).unwrap();
+                for (i, r) in recs.iter().enumerate() {
+                    ix.add_record(ctx(r), Chunk::new(vpos[i], vpos[i + 1]))
+                        .unwrap();
+                }
+                noodles_bam::Index::Csi(ix.build(n_refs))
+            }
+        }
+    }
+
+    #[test]
+    fn leaf_helpers_and_query_index_fast_leaf_invariance() {
+        assert_eq!((leaf_floor(0, 14), leaf_end(0, 14)), (0, 16_384));
+        assert_eq!((leaf_floor(16_383, 14), leaf_end(16_383, 14)), (0, 16_384));
+        assert_eq!(
+            (leaf_floor(16_384, 14), leaf_end(16_384, 14)),
+            (16_384, 32_768)
+        );
+        assert_eq!((leaf_floor(37, 5), leaf_end(37, 5)), (32, 64));
+
+        let kinds = [
+            IdxKind::Bai,
+            IdxKind::Csi {
+                min_shift: 14,
+                depth: 5,
+            },
+            IdxKind::Csi {
+                min_shift: 14,
+                depth: 6,
+            },
+            IdxKind::Csi {
+                min_shift: 12,
+                depth: 5,
+            },
+            IdxKind::Csi {
+                min_shift: 12,
+                depth: 6,
+            },
+        ];
+        let n_idx = scaled(60, 15);
+        let n_q = scaled(400, 150);
+        let mut checked = 0usize;
+        let mut nonempty = 0usize;
+        let mut widened_differs = 0usize;
+        for (ki, kind) in kinds.iter().enumerate() {
+            for it in 0..n_idx as u64 {
+                let seed = 0x1EAF_0000 + (ki as u64) * 10_007 + it;
+                let mut rng = Rng::new(seed);
+                let n_refs = 3usize;
+                let mut recs: Vec<(usize, usize, usize, bool)> = Vec::new();
+                for tid in 0..n_refs {
+                    for _ in 0..rng.range(0, 60) {
+                        let start = rng.range(1, 300_000) as usize;
+                        let len = match rng.range(0, 9) {
+                            0 => rng.range(20_000, 150_000),
+                            1..=2 => rng.range(1_000, 20_000),
+                            _ => rng.range(1, 400),
+                        } as usize;
+                        let mapped = !rng.chance(8);
+                        recs.push((
+                            tid,
+                            start,
+                            if mapped { start + len - 1 } else { start },
+                            mapped,
+                        ));
+                    }
+                }
+                recs.sort_by_key(|r| (r.0, r.1));
+                let index = synthetic_index(*kind, n_refs, &recs, &mut rng);
+                let min_shift = match &index {
+                    noodles_bam::Index::Bai(_) => 14,
+                    noodles_bam::Index::Csi(c) => noodles_csi::BinningIndex::min_shift(c),
+                };
+                assert_eq!(crate::planner::index_shift(&index), usize::from(min_shift));
+                for _ in 0..n_q {
+                    let tid = rng.range(0, n_refs as u64 - 1) as usize;
+                    // 0-based inclusive query [y0, e0] ...
+                    let y0 = rng.range(0, 450_000);
+                    let e0 = y0
+                        + match rng.range(0, 3) {
+                            0 => 0,
+                            1 => rng.range(0, 60),
+                            2 => rng.range(0, 20_000),
+                            _ => rng.range(0, 200_000),
+                        };
+                    // ... as the 1-based inclusive Positions query_index_fast takes.
+                    let (y1, e1) = (y0 as usize + 1, e0 as usize + 1);
+                    // Leaf-widened interval: first position of Y's leaf, last position of E's leaf
+                    // (`leaf_end` is exclusive 0-based == inclusive 1-based).
+                    let (wy1, we1) = (
+                        leaf_floor(y0, min_shift) as usize + 1,
+                        leaf_end(e0, min_shift) as usize,
+                    );
+                    if wy1 != y1 || we1 != e1 {
+                        widened_differs += 1;
+                    }
+                    for exclude_unmapped in [false, true] {
+                        let a = query_index_fast(
+                            &index,
+                            tid,
+                            Position::try_from(y1).unwrap(),
+                            Position::try_from(e1).unwrap(),
+                            exclude_unmapped,
+                        );
+                        let b = query_index_fast(
+                            &index,
+                            tid,
+                            Position::try_from(wy1).unwrap(),
+                            Position::try_from(we1).unwrap(),
+                            exclude_unmapped,
+                        );
+                        match (a, b) {
+                            (Ok(a), Ok(b)) => {
+                                nonempty += usize::from(!a.is_empty());
+                                assert_eq!(
+                                    a, b,
+                                    "seed {seed} {kind:?} tid {tid} 1-based [{y1},{e1}] vs leaf [{wy1},{we1}] excl {exclude_unmapped}"
+                                );
+                            }
+                            (Err(a), Err(b)) => assert_eq!(a.kind(), b.kind()),
+                            (a, b) => panic!(
+                                "seed {seed} {kind:?} [{y1},{e1}] vs [{wy1},{we1}]: {a:?} vs {b:?}"
+                            ),
+                        }
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "leaf invariance: {checked} query pairs ({nonempty} non-empty, {widened_differs} actually widened)"
+        );
+        assert!(nonempty > checked / 4 && widened_differs > 0);
+    }
+}

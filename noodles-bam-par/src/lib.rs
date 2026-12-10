@@ -260,6 +260,7 @@
 //!
 //! Unlike a single-threaded `pysam`/`rust-htslib` `pileup()` iterator, each worker owns a disjoint `task.emit_interval` (`[start, end]`) and reuses a thread-local `scratch[pos - start]` buffer across windows.
 
+mod admission;
 pub mod aux;
 pub mod block_stream;
 pub mod ext;

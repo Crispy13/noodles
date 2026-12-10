@@ -280,6 +280,28 @@ pub(crate) fn index_shift(index: &BamIndex) -> usize {
     }
 }
 
+/// First 0-based coordinate of the index leaf (a `2^min_shift` window, the BAI linear-index /
+/// CSI leaf-bin granule) that contains the 0-based coordinate `pos0`.
+///
+/// Coordinate convention: this and [`leaf_end`] are **0-based**, while [`query_index_fast`] takes
+/// 1-based inclusive [`Position`]s. To query the leaf-widened interval of the 0-based inclusive
+/// interval `[y0, e0]` use `Position(leaf_floor(y0) + 1)` and `Position(leaf_end(e0))`.
+// Allowed until the pileup engines consume it: wired in stage 3.
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn leaf_floor(pos0: u64, min_shift: u8) -> u64 {
+    (pos0 >> min_shift) << min_shift
+}
+
+/// Exclusive 0-based end of the index leaf containing `pos0`; equivalently the **1-based
+/// inclusive** last position of that leaf, which is what [`query_index_fast`] expects as `end`.
+// Allowed until the pileup engines consume it: wired in stage 3.
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn leaf_end(pos0: u64, min_shift: u8) -> u64 {
+    ((pos0 >> min_shift) + 1) << min_shift
+}
+
 /// Plans balanced whole-file chunks (`[header_end, eof)`), preserving trailing unmapped reads.
 ///
 /// Accepts either `.bai` or `.csi` (`noodles_bam::Index`). Returned tasks are ordered descending by
