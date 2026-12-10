@@ -1,6 +1,7 @@
 //! High-level Rayon-backed parallel BAM reader (`ParallelReader`).
 
 use std::{
+    collections::VecDeque,
     fmt,
     fs::File,
     io,
@@ -8,6 +9,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
+        mpsc,
     },
 };
 
@@ -36,7 +38,8 @@ use crate::{
         plan_whole_file_with_tail_sync, plan_windows_all, resolve_closed_region,
     },
     progress::{CancelToken, Progress},
-    raw_record::raw_bytes_into_bam_record,
+    raw_record::BamRecordDecoder,
+    stream_reader::wait_pool_job,
     sync::plan_unindexed_range,
     writer::{
         MAX_BGZF_UNCOMPRESSED_SIZE, ParallelWriter, compress_bgzf_block, compress_bgzf_slices,
@@ -1767,18 +1770,20 @@ impl ParallelReader {
     }
 
     /// Returns a pull-based iterator yielding owned [`RawRecord`]s across the whole file in strict
-    /// file order, decoding batches of chunks in parallel across Rayon on demand with bounded
-    /// memory (zero leaked background threads if dropped early).
+    /// file order, decoding chunks in parallel ahead of the consumer with bounded
+    /// memory (see [`ParallelRawRecords`] for the pipeline and its in-flight bound; zero leaked
+    /// background threads if dropped early).
     pub fn raw_records(&self) -> io::Result<ParallelRawRecords<'_>> {
         ParallelRawRecords::new(self)
     }
 
     /// Returns a pull-based iterator yielding owned [`noodles_bam::Record`]s across the whole file
-    /// in strict file order, decoding batches of chunks in parallel on demand (zero leaked threads
+    /// in strict file order, decoding chunks in parallel ahead of the consumer (zero leaked threads
     /// if dropped early).
     pub fn bam_records(&self) -> io::Result<ParallelBamRecords<'_>> {
         Ok(ParallelBamRecords {
             inner: self.raw_records()?,
+            decoder: BamRecordDecoder::default(),
         })
     }
 
@@ -2826,6 +2831,9 @@ impl BamBlockPacker {
     }
 }
 
+/// Record `(start, end)` ranges inside a chunk slab.
+type RangeVec = Vec<(usize, usize)>;
+
 /// Output of one chunk of a pull-iterator batch.
 struct ChunkBatch {
     slab: Vec<u8>,
@@ -2843,8 +2851,81 @@ enum ChunkEnd {
     Failed(io::Error),
 }
 
+/// Chunk jobs kept in flight per pool thread by the pull iterators (see
+/// [`ParallelRawRecords`]).
+const PULL_JOBS_PER_THREAD: usize = 1;
+
+/// Everything a pull-iterator chunk job needs, all cheap to share (`'static`, `Send + Sync`).
+struct PullFactory {
+    source: BlockSource,
+    verify_crc: bool,
+    filter: RecordFilter,
+    cancel: CancelToken,
+    call_cancel: CancelToken,
+    progress: Option<Arc<Progress>>,
+}
+
+impl PullFactory {
+    /// Streams the records of `chunk` into `out` (called on a pool worker).
+    fn run_chunk(&self, chunk: ByteChunk, out: &mut ChunkBatch) {
+        if self.call_cancel.is_cancelled() {
+            // The iterator was dropped or already failed: skip the work.
+            out.end = ChunkEnd::Cancelled;
+            return;
+        }
+        let stream_res = BlockStream::checkout_from_tls(
+            self.source.clone(),
+            self.verify_crc,
+            self.filter,
+            Some(self.cancel.clone()),
+            Some(self.call_cancel.clone()),
+            self.progress.clone(),
+        );
+        let mut stream = match stream_res {
+            Ok(s) => s,
+            Err(e) => {
+                out.end = ChunkEnd::Failed(e);
+                return;
+            }
+        };
+        out.slab.reserve(
+            (chunk.estimated_comp_bytes as usize)
+                .saturating_mul(2)
+                .min(4 * 1024 * 1024),
+        );
+        let res = stream.stream_raw_while(chunk.start, chunk.end, |raw, _| {
+            let s = out.slab.len();
+            out.slab.extend_from_slice(raw);
+            out.ranges.push((s, out.slab.len()));
+            Ok(true)
+        });
+        out.end = match res {
+            Ok(true) => ChunkEnd::Complete,
+            // The callback never stops the scan, so `false` means cancelled.
+            Ok(false) => ChunkEnd::Cancelled,
+            Err(e) => ChunkEnd::Failed(e),
+        };
+    }
+}
+
 /// Pull-based bounded-memory iterator yielding owned [`RawRecord`]s in strict file order,
-/// inflating and filtering chunks in parallel batches across Rayon on demand.
+/// inflating and filtering chunks in parallel ahead of the consumer.
+///
+/// # Pipeline and memory
+///
+/// Up to `read_ahead = max(pool_threads, 2)` chunk jobs are kept in flight as owned jobs on the
+/// reader's pool (or the global pool), so the pool keeps inflating while the caller consumes
+/// (measured: a window of one job per thread is optimal; deeper windows only add cache pressure
+/// and slow the consumer). Each job fills its own buffer; records are served straight from
+/// that buffer (there is no second copy) and buffers are recycled through a free list. Resident
+/// memory is therefore bounded by about `read_ahead` buffers (in-flight plus the one being
+/// consumed), i.e. roughly `read_ahead` times the uncompressed size of one chunk (a few MiB for
+/// the default 512 KiB compressed chunks), independent of the file size.
+///
+/// The iterator may be driven from a worker thread of its own pool (for example within
+/// `pool.install`, even on a 1-thread pool): while waiting it keeps executing pool work instead
+/// of blocking. Dropping the iterator never waits: in-flight jobs are told to stop early and
+/// their results are discarded.
 ///
 /// # Errors and cancellation
 ///
@@ -2857,11 +2938,19 @@ enum ChunkEnd {
 /// created after [`CancelToken::reset`] starts from the beginning of the file.
 pub struct ParallelRawRecords<'a> {
     reader: &'a ParallelReader,
+    factory: Arc<PullFactory>,
     chunks: Vec<ByteChunk>,
+    /// Index of the next chunk to dispatch.
     next_chunk_idx: usize,
-    batch_size: usize,
+    /// Maximum number of chunk jobs in flight (the `read_ahead`).
+    read_ahead: usize,
+    /// Dispatched chunks, oldest (next in file order) first.
+    inflight: VecDeque<mpsc::Receiver<ChunkBatch>>,
+    /// Recycled `(slab, ranges)` buffer pairs.
+    free: Vec<(Vec<u8>, RangeVec)>,
+    /// Slab and record ranges of the chunk currently being served.
     slab: Vec<u8>,
-    ranges: Vec<(usize, usize)>,
+    ranges: RangeVec,
     range_idx: usize,
     call_cancel: CancelToken,
     /// Error to report once the records before it have been delivered.
@@ -2901,15 +2990,25 @@ impl<'a> ParallelRawRecords<'a> {
             ),
         })?;
         chunks.sort_unstable_by_key(|c| c.chunk_index);
-        let batch_size = reader.pool_num_threads().max(1);
+        let read_ahead = (reader.pool_num_threads() * PULL_JOBS_PER_THREAD).max(2);
 
         Ok(Self {
             reader,
+            factory: Arc::new(PullFactory {
+                source: reader.source.clone(),
+                verify_crc: reader.verify_crc,
+                filter: reader.filter,
+                cancel: reader.cancel_token.clone(),
+                call_cancel: call_cancel.clone(),
+                progress: reader.progress.clone(),
+            }),
             chunks,
             next_chunk_idx: 0,
-            batch_size,
-            slab: Vec::with_capacity(batch_size * 512 * 1024),
-            ranges: Vec::with_capacity(4096),
+            read_ahead,
+            inflight: VecDeque::with_capacity(read_ahead),
+            free: Vec::new(),
+            slab: Vec::new(),
+            ranges: Vec::new(),
             range_idx: 0,
             call_cancel,
             pending_err: None,
@@ -2922,96 +3021,85 @@ impl<'a> ParallelRawRecords<'a> {
         self.reader.cancel_token.is_cancelled()
     }
 
-    /// Ends the iteration with `err` (reported once by the caller).
+    /// Ends the iteration with `err` (reported once by the caller) and tells in-flight jobs to
+    /// stop early.
     fn fail<T>(&mut self, err: io::Error) -> io::Result<T> {
         self.finished = true;
         self.pending_err = None;
+        self.call_cancel.cancel();
+        self.inflight.clear();
         self.slab.clear();
         self.ranges.clear();
         self.range_idx = 0;
         Err(err)
     }
 
-    /// Inflates the next batch of chunks in parallel and stages its records in file order.
-    ///
-    /// Stops at the first chunk (in file order) that failed: its valid prefix is staged and the
-    /// error is deferred until those records were delivered. A cancelled chunk discards the whole
-    /// batch (`Interrupted`) so no partial or gappy output is ever served.
-    fn fill_next_batch(&mut self) {
-        let end = (self.next_chunk_idx + self.batch_size).min(self.chunks.len());
-        let batch = &self.chunks[self.next_chunk_idx..end];
-        self.next_chunk_idx = end;
+    /// Dispatches chunk jobs until `read_ahead` are in flight.
+    fn fill_inflight(&mut self) {
+        while self.inflight.len() < self.read_ahead
+            && self.next_chunk_idx < self.chunks.len()
+            && !self.is_cancelled()
+        {
+            let chunk = self.chunks[self.next_chunk_idx];
+            self.next_chunk_idx += 1;
+            let (slab, ranges) = self.free.pop().unwrap_or_default();
+            let factory = Arc::clone(&self.factory);
+            let (tx, rx) = mpsc::channel();
+            let job = move || {
+                let mut out = ChunkBatch {
+                    slab,
+                    ranges,
+                    end: ChunkEnd::Complete,
+                };
+                out.slab.clear();
+                out.ranges.clear();
+                factory.run_chunk(chunk, &mut out);
+                // The iterator may have been dropped; ignore a closed channel.
+                let _ = tx.send(out);
+            };
+            match self.reader.pool.as_deref() {
+                Some(pool) => pool.spawn(job),
+                None => rayon::spawn(job),
+            }
+            self.inflight.push_back(rx);
+        }
+    }
 
-        let reader = self.reader;
-        let call_cancel = &self.call_cancel;
-        let per_chunk: Vec<ChunkBatch> = reader.install(|| {
-            batch
-                .par_iter()
-                .map_init(
-                    || reader.checkout_stream(Some(call_cancel)),
-                    |stream_res, chunk| {
-                        let mut out = ChunkBatch {
-                            slab: Vec::new(),
-                            ranges: Vec::new(),
-                            end: ChunkEnd::Complete,
-                        };
-                        let stream = match stream_res {
-                            Ok(s) => s,
-                            Err(e) => {
-                                out.end = ChunkEnd::Failed(io::Error::new(e.kind(), e.to_string()));
-                                return out;
-                            }
-                        };
-                        out.slab.reserve(
-                            (chunk.estimated_comp_bytes as usize)
-                                .saturating_mul(2)
-                                .min(4 * 1024 * 1024),
-                        );
-                        let res = stream.stream_raw_while(chunk.start, chunk.end, |raw, _| {
-                            let s = out.slab.len();
-                            out.slab.extend_from_slice(raw);
-                            out.ranges.push((s, out.slab.len()));
-                            Ok(true)
-                        });
-                        out.end = match res {
-                            Ok(true) => ChunkEnd::Complete,
-                            // The callback never stops the scan, so `false` means cancelled.
-                            Ok(false) => ChunkEnd::Cancelled,
-                            Err(e) => ChunkEnd::Failed(e),
-                        };
-                        out
-                    },
-                )
-                .collect()
-        });
-
-        self.slab.clear();
-        self.ranges.clear();
+    /// Moves the (exhausted) current buffers to the free list.
+    fn recycle_current(&mut self) {
+        if self.slab.capacity() != 0 && self.free.len() < self.read_ahead + 1 {
+            self.free.push((
+                std::mem::take(&mut self.slab),
+                std::mem::take(&mut self.ranges),
+            ));
+        }
+        self.slab = Vec::new();
+        self.ranges = Vec::new();
         self.range_idx = 0;
+    }
 
-        for chunk in per_chunk {
-            match chunk.end {
-                ChunkEnd::Complete | ChunkEnd::Failed(_) => {
-                    let base = self.slab.len();
-                    self.slab.extend_from_slice(&chunk.slab);
-                    self.ranges.reserve(chunk.ranges.len());
-                    for (s, e) in chunk.ranges {
-                        self.ranges.push((base + s, base + e));
-                    }
-                    if let ChunkEnd::Failed(e) = chunk.end {
-                        // Later chunks follow the failure in file order and are never delivered.
-                        self.pending_err = Some(e);
-                        return;
-                    }
-                }
-                ChunkEnd::Cancelled => {
-                    self.slab.clear();
-                    self.ranges.clear();
-                    self.pending_err = Some(interrupted_err());
-                    return;
-                }
+    /// Waits for the oldest in-flight chunk and stages its records.
+    ///
+    /// A failed chunk stages its valid prefix and defers the error until those records were
+    /// delivered (later chunks are never delivered). A cancelled chunk is discarded together
+    /// with everything after it (`Interrupted`), so no partial or gappy output is ever served.
+    fn stage_next_chunk(&mut self, rx: &mpsc::Receiver<ChunkBatch>) -> io::Result<()> {
+        let batch = wait_pool_job(self.reader.pool.as_deref(), rx)
+            .ok_or_else(|| io::Error::other("BAM chunk worker terminated unexpectedly"))?;
+        match batch.end {
+            ChunkEnd::Complete => {}
+            ChunkEnd::Failed(e) => self.pending_err = Some(e),
+            ChunkEnd::Cancelled => {
+                // Keep the buffers for recycling but serve nothing.
+                self.free.push((batch.slab, batch.ranges));
+                self.pending_err = Some(interrupted_err());
+                return Ok(());
             }
         }
+        self.slab = batch.slab;
+        self.ranges = batch.ranges;
+        self.range_idx = 0;
+        Ok(())
     }
 
     #[inline]
@@ -3031,14 +3119,25 @@ impl<'a> ParallelRawRecords<'a> {
             if let Some(e) = self.pending_err.take() {
                 return self.fail(e);
             }
-            if self.next_chunk_idx >= self.chunks.len() {
+            if self.inflight.is_empty() && self.next_chunk_idx >= self.chunks.len() {
                 self.finished = true;
                 return Ok(None);
             }
             if self.is_cancelled() {
                 return self.fail(interrupted_err());
             }
-            self.fill_next_batch();
+            self.recycle_current();
+            self.fill_inflight();
+            let Some(rx) = self.inflight.pop_front() else {
+                // Unreachable in practice (cancellation was ruled out above).
+                self.finished = true;
+                return Ok(None);
+            };
+            // Refill the slot just freed before blocking so the pool never starves.
+            self.fill_inflight();
+            if let Err(e) = self.stage_next_chunk(&rx) {
+                return self.fail(e);
+            }
         }
     }
 
@@ -3055,6 +3154,13 @@ impl<'a> ParallelRawRecords<'a> {
     }
 }
 
+impl Drop for ParallelRawRecords<'_> {
+    fn drop(&mut self) {
+        // In-flight jobs notice this at their next block and finish without delivering.
+        self.call_cancel.cancel();
+    }
+}
+
 impl Iterator for ParallelRawRecords<'_> {
     type Item = io::Result<RawRecord>;
 
@@ -3068,21 +3174,24 @@ impl Iterator for ParallelRawRecords<'_> {
 }
 
 /// Pull-based bounded-memory iterator yielding owned [`noodles_bam::Record`]s in strict file
-/// order, decoding batches of chunks in parallel on demand (zero leaked threads on early drop).
+/// order, decoding chunks in parallel ahead of the consumer (zero leaked threads on early drop).
 ///
-/// Errors and cancellation behave exactly like [`ParallelRawRecords`]: the exact file-order prefix
-/// is delivered, then one `Err` (`Interrupted` on cancellation), then `None` forever.
+/// Errors, cancellation, memory bound and pool re-entrancy behave exactly like
+/// [`ParallelRawRecords`]: the exact file-order prefix is delivered, then one `Err`
+/// (`Interrupted` on cancellation), then `None` forever.
 pub struct ParallelBamRecords<'a> {
     inner: ParallelRawRecords<'a>,
+    decoder: BamRecordDecoder,
 }
 
 impl ParallelBamRecords<'_> {
-    /// Pulls the next matching record into `dst` (reusing `dst`'s buffer).
+    /// Pulls the next matching record into `dst` (reusing `dst`'s buffer; no allocation per
+    /// record once `dst` has grown to the largest record).
     pub fn next_into(&mut self, dst: &mut bam::Record) -> io::Result<bool> {
         let Some(slice) = self.inner.next_raw_slice()? else {
             return Ok(false);
         };
-        raw_bytes_into_bam_record(slice, dst)?;
+        self.decoder.decode_into(slice, dst)?;
         Ok(true)
     }
 }
@@ -3091,10 +3200,9 @@ impl Iterator for ParallelBamRecords<'_> {
     type Item = io::Result<bam::Record>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let mut rec = bam::Record::default();
-        match self.next_into(&mut rec) {
-            Ok(true) => Some(Ok(rec)),
-            Ok(false) => None,
+        match self.inner.next_raw_slice() {
+            Ok(Some(slice)) => Some(self.decoder.decode_owned(slice)),
+            Ok(None) => None,
             Err(e) => Some(Err(e)),
         }
     }

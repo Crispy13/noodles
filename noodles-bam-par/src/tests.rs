@@ -12550,3 +12550,736 @@ mod cycle6_correctness {
         }
     }
 }
+
+/// Pull-iterator pipeline (C1) and allocation-free `bam::Record` decoding (C2).
+mod cycle7_perf {
+    use super::*;
+    use crate::raw_record::BamRecordDecoder;
+    use std::{alloc::GlobalAlloc, cell::Cell, time::Duration};
+
+    // ----- per-thread allocation counter ---------------------------------------------------
+
+    struct CountingAlloc;
+
+    thread_local! {
+        static ALLOCS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    // SAFETY: forwards every call to `System` unchanged; the counter is a const-initialized
+    // thread-local `Cell`, which never allocates.
+    unsafe impl GlobalAlloc for CountingAlloc {
+        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+            let _ = ALLOCS.try_with(|c| c.set(c.get() + 1));
+            unsafe { std::alloc::System.alloc(layout) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+            unsafe { std::alloc::System.dealloc(ptr, layout) }
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new: usize) -> *mut u8 {
+            let _ = ALLOCS.try_with(|c| c.set(c.get() + 1));
+            unsafe { std::alloc::System.realloc(ptr, layout, new) }
+        }
+        unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+            let _ = ALLOCS.try_with(|c| c.set(c.get() + 1));
+            unsafe { std::alloc::System.alloc_zeroed(layout) }
+        }
+    }
+
+    #[global_allocator]
+    static COUNTING: CountingAlloc = CountingAlloc;
+
+    fn allocs_during<R>(f: impl FnOnce() -> R) -> (R, usize) {
+        let before = ALLOCS.with(Cell::get);
+        let r = f();
+        (r, ALLOCS.with(Cell::get) - before)
+    }
+
+    // ----- helpers -------------------------------------------------------------------------
+
+    fn watchdog<R: Send + 'static>(label: &str, f: impl FnOnce() -> R + Send + 'static) -> R {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)));
+        });
+        match rx.recv_timeout(Duration::from_secs(120)) {
+            Ok(Ok(v)) => v,
+            Ok(Err(p)) => std::panic::resume_unwind(p),
+            Err(_) => panic!("{label}: no completion within 120s (deadlock)"),
+        }
+    }
+
+    fn pool(n: usize) -> Arc<rayon::ThreadPool> {
+        Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(n)
+                .build()
+                .unwrap(),
+        )
+    }
+
+    /// Raw payloads of every record of the BAM at `path`, read by stock noodles.
+    fn stock_payloads(path: &Path) -> io::Result<Vec<Vec<u8>>> {
+        let mut reader = File::open(path).map(noodles_bam::io::Reader::new)?;
+        let header = reader.read_header()?;
+        let mut out = Vec::new();
+        let mut rec = Record::default();
+        while reader.read_record(&mut rec)? != 0 {
+            out.push(RawRecord::from_alignment_record(&header, &rec)?.into_vec());
+        }
+        Ok(out)
+    }
+
+    /// Every record through the four pull flavours, as raw payloads.
+    fn drain_all_flavours(
+        reader: &ParallelReader,
+        header: &sam::Header,
+    ) -> io::Result<Vec<Vec<Vec<u8>>>> {
+        let mut all = Vec::new();
+        let mut v = Vec::new();
+        for r in reader.raw_records()? {
+            v.push(r?.into_vec());
+        }
+        all.push(v);
+        let mut v = Vec::new();
+        for r in reader.bam_records()? {
+            v.push(RawRecord::from_alignment_record(header, &r?)?.into_vec());
+        }
+        all.push(v);
+        let mut v = Vec::new();
+        let mut it = reader.raw_records()?;
+        let mut dst = RawRecord::default();
+        while it.next_into(&mut dst)? {
+            v.push(dst.as_bytes().to_vec());
+        }
+        all.push(v);
+        let mut v = Vec::new();
+        let mut it = reader.bam_records()?;
+        let mut dst = Record::default();
+        while it.next_into(&mut dst)? {
+            v.push(RawRecord::from_alignment_record(header, &dst)?.into_vec());
+        }
+        all.push(v);
+        Ok(all)
+    }
+
+    // ----- C1 ------------------------------------------------------------------------------
+
+    #[test]
+    fn cycle7_pull_iterators_run_inside_pool_install_without_deadlock() -> io::Result<()> {
+        let header = make_coord_sorted_header();
+        let records = make_synthetic_records(true);
+        let fix = TempBamFixture::create(&header, &records, true)?;
+        let want = stock_payloads(&fix.bam_path)?;
+        assert_eq!(want.len(), records.len());
+
+        // (reader pool threads, consumer pool threads); `None` = reader without its own pool.
+        for (reader_threads, consumer_threads) in [
+            (1usize, 1usize),
+            (2, 2),
+            (4, 4),
+            (1, 2),
+            (2, 1),
+            (0, 1),
+            (0, 3),
+        ] {
+            let reader_pool = (reader_threads > 0).then(|| pool(reader_threads));
+            let consumer_pool = if reader_threads > 0 && reader_threads == consumer_threads {
+                reader_pool.clone().unwrap()
+            } else {
+                pool(consumer_threads)
+            };
+            let mut b = ParallelReader::builder(&fix.bam_path)
+                .plan_config(PlanConfig::default().with_target_chunk_bytes(1));
+            if let Some(p) = &reader_pool {
+                b = b.thread_pool(p.clone());
+            }
+            let reader = b.build()?;
+            let hdr = header.clone();
+            let label = format!("reader={reader_threads} consumer={consumer_threads}");
+            let got = watchdog(&label, move || {
+                consumer_pool.install(|| drain_all_flavours(&reader, &hdr))
+            })?;
+            for (i, g) in got.iter().enumerate() {
+                assert!(*g == want, "{label}: flavour {i} differs from stock");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cycle7_pull_iterators_dropped_midstream_do_not_block_and_leave_reader_usable()
+    -> io::Result<()> {
+        let header = make_coord_sorted_header();
+        let records = make_synthetic_records(false);
+        let fix = TempBamFixture::create(&header, &records, true)?;
+        let want = stock_payloads(&fix.bam_path)?;
+
+        for threads in [1usize, 2, 4] {
+            let reader = ParallelReader::builder(&fix.bam_path)
+                .thread_pool(pool(threads))
+                .plan_config(PlanConfig::default().with_target_chunk_bytes(1))
+                .build()?;
+            let hdr = header.clone();
+            let want = want.clone();
+            watchdog(&format!("threads={threads}"), move || -> io::Result<()> {
+                for stop_after in [0usize, 1, 5, 123, 500] {
+                    let mut it = reader.raw_records()?;
+                    for _ in 0..stop_after {
+                        it.next().expect("record")?;
+                    }
+                    drop(it);
+                    let mut it = reader.bam_records()?;
+                    for _ in 0..stop_after {
+                        it.next().expect("record")?;
+                    }
+                    drop(it);
+                }
+                // The reader (and its pool) is fully usable afterwards.
+                let all = drain_all_flavours(&reader, &hdr)?;
+                for g in &all {
+                    assert!(*g == want);
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cycle7_pull_iterators_match_stock_for_many_chunk_plans() -> io::Result<()> {
+        let header = make_coord_sorted_header();
+        let records = make_synthetic_records(true);
+        let fix = TempBamFixture::create(&header, &records, true)?;
+        let want = stock_payloads(&fix.bam_path)?;
+        for threads in [1usize, 3, 7] {
+            for target in [1u64, 4096, 1 << 20] {
+                let reader = ParallelReader::builder(&fix.bam_path)
+                    .thread_pool(pool(threads))
+                    .plan_config(PlanConfig::default().with_target_chunk_bytes(target))
+                    .build()?;
+                for (i, g) in drain_all_flavours(&reader, &header)?.iter().enumerate() {
+                    assert!(*g == want, "threads={threads} target={target} flavour {i}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // ----- C2 ------------------------------------------------------------------------------
+
+    /// The pre-C2 implementation, kept as the behavioural reference.
+    fn legacy_raw_bytes_into_bam_record(raw: &[u8], dst: &mut Record) -> io::Result<()> {
+        use std::io::Read as _;
+        let len_u32 = u32::try_from(raw.len()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "BAM record exceeds u32::MAX")
+        })?;
+        let chain = Cursor::new(len_u32.to_le_bytes()).chain(Cursor::new(raw));
+        let mut reader = noodles_bam::io::Reader::from(chain);
+        let n = reader.read_record(dst)?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "empty BAM raw record",
+            ));
+        }
+        Ok(())
+    }
+
+    fn same_result(a: &io::Result<()>, b: &io::Result<()>) -> bool {
+        match (a, b) {
+            (Ok(()), Ok(())) => true,
+            (Err(x), Err(y)) => x.kind() == y.kind() && x.to_string() == y.to_string(),
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn cycle7_bam_record_decoder_matches_stock_and_validates_identically() -> io::Result<()> {
+        let header = make_coord_sorted_header();
+        let records = make_synthetic_records(true);
+        let fix = TempBamFixture::create(&header, &records, false)?;
+        let payloads = stock_payloads(&fix.bam_path)?;
+
+        let mut dec = BamRecordDecoder::default();
+        let mut dst = Record::default();
+        for (i, raw) in payloads.iter().enumerate() {
+            dec.decode_into(raw, &mut dst)?;
+            let mut want = Record::default();
+            legacy_raw_bytes_into_bam_record(raw, &mut want)?;
+            assert!(dst == want, "decode_into differs at record {i}");
+            let owned = dec.decode_owned(raw)?;
+            assert!(owned == want, "decode_owned differs at record {i}");
+            let via_raw = RawRecord::from_raw_bytes(raw)?.to_bam_record()?;
+            assert!(via_raw == want, "RawRecord::to_bam_record differs at {i}");
+        }
+
+        // Malformed payloads: identical results and errors, and the decoder stays usable.
+        let good = payloads[3].clone();
+        let mut bad: Vec<Vec<u8>> = vec![
+            Vec::new(),
+            vec![0u8; 1],
+            vec![0u8; 31],
+            vec![0u8; 32],
+            good[..32].to_vec(),
+            good[..good.len() - 1].to_vec(),
+        ];
+        let mut huge_lseq = good.clone();
+        huge_lseq[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        bad.push(huge_lseq);
+        let mut long_name = good.clone();
+        long_name[8] = 255;
+        bad.push(long_name);
+        let mut many_cigar = good.clone();
+        many_cigar[12..14].copy_from_slice(&u16::MAX.to_le_bytes());
+        bad.push(many_cigar);
+        for (i, raw) in bad.iter().enumerate() {
+            let mut a = Record::default();
+            let mut b = Record::default();
+            let got = dec.decode_into(raw, &mut a);
+            let want = legacy_raw_bytes_into_bam_record(raw, &mut b);
+            assert!(
+                same_result(&got, &want),
+                "bad payload {i}: {got:?} vs {want:?}"
+            );
+            if got.is_ok() {
+                assert!(a == b, "bad payload {i}: accepted records differ");
+            }
+            assert!(dec.decode_owned(raw).is_ok() == want.is_ok());
+            // Still fine afterwards.
+            dec.decode_into(&good, &mut a)?;
+            assert!(a == RawRecord::from_raw_bytes(&good)?.to_bam_record()?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cycle7_bam_record_decoder_is_allocation_free_after_warm_up() -> io::Result<()> {
+        let header = make_coord_sorted_header();
+        let records = make_synthetic_records(true);
+        let fix = TempBamFixture::create(&header, &records, false)?;
+        let mut payloads = stock_payloads(&fix.bam_path)?;
+        if payloads.len() % 2 == 0 {
+            payloads.pop();
+        }
+        assert!(payloads.iter().any(|p| p.len() > 4000), "needs a long read");
+
+        let mut dec = BamRecordDecoder::default();
+        let mut dst = Record::default();
+        for _ in 0..3 {
+            for raw in &payloads {
+                dec.decode_into(raw, &mut dst)?;
+            }
+        }
+        let (res, n) = allocs_during(|| -> io::Result<()> {
+            for raw in &payloads {
+                dec.decode_into(raw, &mut dst)?;
+            }
+            Ok(())
+        });
+        res?;
+        assert_eq!(n, 0, "decode_into must not allocate after warm-up");
+
+        // The owning form costs exactly one (exact-size) allocation per record.
+        for _ in 0..3 {
+            for raw in &payloads {
+                drop(dec.decode_owned(raw)?);
+            }
+        }
+        let mut owned = Vec::with_capacity(payloads.len());
+        let (res, n) = allocs_during(|| -> io::Result<()> {
+            for raw in &payloads {
+                owned.push(dec.decode_owned(raw)?);
+            }
+            Ok(())
+        });
+        res?;
+        assert_eq!(n, payloads.len(), "decode_owned: one allocation per record");
+        for (o, raw) in owned.iter().zip(&payloads) {
+            assert!(*o == RawRecord::from_raw_bytes(raw)?.to_bam_record()?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cycle7_stream_reader_records_match_stock() -> io::Result<()> {
+        let header = make_coord_sorted_header();
+        let records = make_synthetic_records(true);
+        let fix = TempBamFixture::create(&header, &records, false)?;
+        let want = stock_payloads(&fix.bam_path)?;
+        let mut sr = StreamReader::new(File::open(&fix.bam_path)?)?;
+        let mut got = Vec::new();
+        for r in sr.records() {
+            got.push(RawRecord::from_alignment_record(&header, &r?)?.into_vec());
+        }
+        assert!(got == want);
+        let mut sr = StreamReader::new(File::open(&fix.bam_path)?)?;
+        let mut dst = Record::default();
+        let mut got = Vec::new();
+        while sr.next_bam_record(&mut dst)? {
+            got.push(RawRecord::from_alignment_record(&header, &dst)?.into_vec());
+        }
+        assert!(got == want);
+        Ok(())
+    }
+
+    // ----- C3: unindexed planning on long-read BAMs ----------------------------------------
+
+    struct XorShift(u64);
+    impl XorShift {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Kind {
+        ShortAligned,
+        ShortUnaligned,
+        LongUnaligned,
+        LongAligned,
+    }
+
+    /// Builds one raw BAM record (`refID..aux`, no `block_size`) with random `SEQ`/`QUAL` and
+    /// ONT-like `MM`/`ML`/`RG`/`qs` aux tags.
+    fn synth_record(rng: &mut XorShift, idx: usize, kind: Kind, long_len: usize) -> Vec<u8> {
+        let (aligned, l_seq) = match kind {
+            Kind::ShortAligned => (true, 100 + (rng.next() % 100) as usize),
+            Kind::ShortUnaligned => (false, 100 + (rng.next() % 100) as usize),
+            Kind::LongUnaligned => (false, long_len - (rng.next() % 2000) as usize),
+            Kind::LongAligned => (true, long_len - (rng.next() % 2000) as usize),
+        };
+        let name = format!("read_{idx:08}_{}", rng.next() % 1_000_000);
+        let l_read_name = name.len() + 1;
+        let mut r = Vec::with_capacity(l_seq * 2 + 1024);
+        let (ref_id, pos): (i32, i32) = if aligned {
+            (0, (rng.next() % 1_000_000) as i32)
+        } else {
+            (-1, -1)
+        };
+        r.extend_from_slice(&ref_id.to_le_bytes());
+        r.extend_from_slice(&pos.to_le_bytes());
+        r.push(l_read_name as u8);
+        r.push(if aligned { 60 } else { 0 });
+        r.extend_from_slice(&4680u16.to_le_bytes());
+        r.extend_from_slice(&u16::from(aligned).to_le_bytes()); // n_cigar_op
+        r.extend_from_slice(&(if aligned { 0u16 } else { 4u16 }).to_le_bytes()); // flag
+        r.extend_from_slice(&(l_seq as u32).to_le_bytes());
+        r.extend_from_slice(&(-1i32).to_le_bytes());
+        r.extend_from_slice(&(-1i32).to_le_bytes());
+        r.extend_from_slice(&0i32.to_le_bytes());
+        r.extend_from_slice(name.as_bytes());
+        r.push(0);
+        if aligned {
+            r.extend_from_slice(&((l_seq as u32) << 4).to_le_bytes()); // l_seq M
+        }
+        const NIBBLES: [u8; 4] = [1, 2, 4, 8];
+        let mut i = 0;
+        while i < l_seq.div_ceil(2) {
+            let w = rng.next();
+            for k in 0..8 {
+                if i < l_seq.div_ceil(2) {
+                    let b = (w >> (k * 8)) as u8;
+                    r.push((NIBBLES[usize::from(b & 3)] << 4) | NIBBLES[usize::from((b >> 2) & 3)]);
+                    i += 1;
+                }
+            }
+        }
+        for _ in 0..l_seq {
+            r.push(5 + (rng.next() % 36) as u8);
+        }
+        // Aux: RG, MM (long string), ML (B:C array), qs.
+        r.extend_from_slice(b"RGZgroup_1\0");
+        let mm_len = l_seq / 40;
+        r.extend_from_slice(b"MMZC+m?");
+        for _ in 0..mm_len {
+            r.push(b',');
+            r.extend_from_slice((rng.next() % 40).to_string().as_bytes());
+        }
+        r.push(0);
+        r.extend_from_slice(b"MLBC");
+        r.extend_from_slice(&(mm_len as u32).to_le_bytes());
+        for _ in 0..mm_len {
+            r.push((rng.next() & 0xff) as u8);
+        }
+        r.extend_from_slice(b"qsf");
+        r.extend_from_slice(&12.5f32.to_le_bytes());
+        r
+    }
+
+    fn synth_header() -> sam::Header {
+        sam::Header::builder()
+            .add_reference_sequence(
+                "chr1",
+                Map::<ReferenceSequence>::new(NonZero::new(10_000_000).unwrap()),
+            )
+            .build()
+    }
+
+    /// Writes `kinds.len()` synthetic records to a fresh BAM (no index); returns the path guard.
+    fn write_synth_bam(kinds: &[Kind], long_len: usize, seed: u64) -> io::Result<TempBamFixture> {
+        let header = synth_header();
+        let fix = TempBamFixture::create(&header, &[], false)?;
+        let mut pw = ParallelWriter::builder()
+            .compression_level(1)
+            .threads(4)
+            .build_from_path(&fix.bam_path)?;
+        pw.write_header(&header)?;
+        let mut rng = XorShift(seed);
+        for (i, &k) in kinds.iter().enumerate() {
+            pw.write_raw_record(&synth_record(&mut rng, i, k, long_len))?;
+        }
+        pw.finish()?;
+        Ok(fix)
+    }
+
+    fn fnv(bytes: &[u8]) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &b in bytes {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+
+    /// Per-record hashes in file order, as read by stock noodles (`MultithreadedReader`).
+    fn stock_hashes(path: &Path) -> io::Result<Vec<u64>> {
+        let f = File::open(path)?;
+        let mut r = noodles_bam::io::Reader::from(
+            bgzf::io::MultithreadedReader::with_worker_count(NonZero::new(4).unwrap(), f),
+        );
+        r.read_header()?;
+        let mut rec = Record::default();
+        let mut out = Vec::new();
+        // Raw framing straight off the BGZF stream (byte-exact record payloads).
+        let inner = r.get_mut();
+        loop {
+            let mut len = [0u8; 4];
+            match io::Read::read_exact(inner, &mut len) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                Err(e) => return Err(e),
+            }
+            let mut buf = vec![0u8; u32::from_le_bytes(len) as usize];
+            io::Read::read_exact(inner, &mut buf)?;
+            out.push(fnv(&buf));
+        }
+        // Cross-check the record count with the stock record decoder.
+        let mut r2 = File::open(path).map(noodles_bam::io::Reader::new)?;
+        r2.read_header()?;
+        let mut n = 0usize;
+        while r2.read_record(&mut rec)? != 0 {
+            n += 1;
+        }
+        assert_eq!(n, out.len());
+        Ok(out)
+    }
+
+    /// Plans `path` unindexed and scans it with `par_map_chunks`, returning the chunk count and
+    /// the per-record hashes in file order.
+    fn parallel_hashes(
+        path: &Path,
+        threads: usize,
+        cfg: Option<PlanConfig>,
+    ) -> io::Result<(usize, Vec<u64>)> {
+        let mut b = ParallelReader::builder(path)
+            .allow_unindexed(true)
+            .thread_pool(pool(threads));
+        if let Some(cfg) = cfg {
+            b = b.plan_config(cfg);
+        }
+        let reader = b.build()?;
+        let n_chunks = reader.plan_whole_file_chunks(&CancelToken::new())?.len();
+        let parts = reader.par_map_chunks(|_, stream| {
+            let mut v = Vec::new();
+            stream.for_each_raw_record(|raw, _| {
+                v.push(fnv(raw));
+                Ok(())
+            })?;
+            Ok(v)
+        })?;
+        Ok((n_chunks, parts.into_iter().flatten().collect()))
+    }
+
+    #[test]
+    fn cycle7_unindexed_long_read_bam_plans_many_chunks_and_matches_stock() -> io::Result<()> {
+        // ~300 KB unaligned ONT-like records, ~50 MB compressed.
+        let kinds = vec![Kind::LongUnaligned; 300];
+        let fix = write_synth_bam(&kinds, 300_000, 0x1234_5678_9abc_def1)?;
+        let size = fs::metadata(&fix.bam_path)?.len();
+        assert!(size >= 40 << 20, "fixture too small: {size}");
+
+        let want = stock_hashes(&fix.bam_path)?;
+        assert_eq!(want.len(), kinds.len());
+
+        let threads = 8;
+        let (n_chunks, got) = parallel_hashes(&fix.bam_path, threads, None)?;
+        assert!(
+            n_chunks >= 8 && n_chunks >= threads,
+            "long-read BAM of {size} bytes planned only {n_chunks} chunks"
+        );
+        assert_eq!(got.len(), want.len());
+        assert!(
+            got == want,
+            "parallel scan differs from the stock record sequence"
+        );
+
+        // The public planner entry point splits it too.
+        let file = Arc::new(File::open(&fix.bam_path)?);
+        let hdr = synth_header();
+        let mut rd = File::open(&fix.bam_path).map(noodles_bam::io::Reader::new)?;
+        rd.read_header()?;
+        let header_end = rd.get_ref().virtual_position();
+        let chunks = crate::sync::plan_unindexed_file(
+            &hdr,
+            header_end,
+            file,
+            size,
+            crate::IoMode::Mmap,
+            true,
+            PlanConfig::default(),
+        )?;
+        assert!(
+            chunks.len() >= threads,
+            "plan_unindexed_file: {} chunks",
+            chunks.len()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cycle7_unindexed_short_and_mixed_bams_match_stock() -> io::Result<()> {
+        for (label, kinds, long_len) in [
+            ("short", vec![Kind::ShortAligned; 40_000], 0usize),
+            (
+                "short-unaligned",
+                (0..30_000)
+                    .map(|i| {
+                        if i % 3 == 0 {
+                            Kind::ShortAligned
+                        } else {
+                            Kind::ShortUnaligned
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+                0,
+            ),
+            (
+                "mixed",
+                (0..6_000)
+                    .map(|i| match i % 400 {
+                        0 => Kind::LongUnaligned,
+                        1 => Kind::LongAligned,
+                        k if k % 2 == 0 => Kind::ShortAligned,
+                        _ => Kind::ShortUnaligned,
+                    })
+                    .collect::<Vec<_>>(),
+                300_000,
+            ),
+            ("mid-length-1MiB", vec![Kind::LongUnaligned; 40], 1_000_000),
+        ] {
+            let fix = write_synth_bam(&kinds, long_len, 0xdead_beef_1234_5678)?;
+            let want = stock_hashes(&fix.bam_path)?;
+            let cfg = PlanConfig::default().with_target_chunk_bytes(256 * 1024);
+            for threads in [1usize, 4] {
+                let (n_chunks, got) = parallel_hashes(&fix.bam_path, threads, Some(cfg))?;
+                assert_eq!(got.len(), want.len(), "{label} t={threads}: record count");
+                assert!(got == want, "{label} t={threads}: sequence differs");
+                if threads == 4 {
+                    assert!(
+                        n_chunks > 1,
+                        "{label}: expected a split plan, got {n_chunks}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cycle7_unindexed_pull_iterators_on_long_reads_match_stock() -> io::Result<()> {
+        let kinds: Vec<Kind> = (0..80)
+            .map(|i| {
+                if i % 5 == 0 {
+                    Kind::ShortAligned
+                } else {
+                    Kind::LongUnaligned
+                }
+            })
+            .collect();
+        let fix = write_synth_bam(&kinds, 300_000, 77)?;
+        let want = stock_hashes(&fix.bam_path)?;
+        let reader = ParallelReader::builder(&fix.bam_path)
+            .allow_unindexed(true)
+            .thread_pool(pool(4))
+            .build()?;
+        let got: Vec<u64> = reader
+            .raw_records()?
+            .map(|r| r.map(|r| fnv(r.as_bytes())))
+            .collect::<io::Result<_>>()?;
+        assert!(got == want);
+        Ok(())
+    }
+
+    // ----- C4: bounded thread-local stream pool ----------------------------------------------
+
+    #[test]
+    fn cycle7_thread_local_stream_pool_is_bounded_and_shrinks_spill_buffers() -> io::Result<()> {
+        use crate::block_stream::{
+            clear_local_stream_buffers, local_stream_buffer_count, local_stream_spill_capacity_max,
+            max_thread_local_streams,
+        };
+        let cap = max_thread_local_streams();
+        assert_eq!(cap, 4);
+
+        // ~1.5 MB records straddle many BGZF blocks, so the spill buffer grows past 1 MiB.
+        let kinds = vec![Kind::LongUnaligned; 12];
+        let fix = write_synth_bam(&kinds, 1_500_000, 4242)?;
+        let reader = ParallelReader::builder(&fix.bam_path)
+            .allow_unindexed(true)
+            .thread_pool(pool(1))
+            .build()?;
+        clear_local_stream_buffers();
+
+        // Many simultaneously live streams: only `cap` buffer sets are kept afterwards.
+        let mut streams = Vec::new();
+        for _ in 0..cap * 3 {
+            streams.push(reader.checkout_stream(None)?);
+        }
+        let chunks = reader.plan_whole_file_chunks(&CancelToken::new())?;
+        let mut n = 0usize;
+        let mut max_spill = 0usize;
+        for s in &mut streams {
+            for c in &chunks {
+                s.stream_raw_while(c.start, c.end, |_, _| {
+                    n += 1;
+                    Ok(true)
+                })?;
+            }
+            max_spill = max_spill.max(s.spill_capacity());
+        }
+        assert_eq!(n, kinds.len() * streams.len());
+        assert!(
+            max_spill > 1 << 20,
+            "fixture must grow the spill buffer past 1 MiB (got {max_spill})"
+        );
+        drop(streams);
+        assert_eq!(local_stream_buffer_count(), cap);
+        assert!(
+            local_stream_spill_capacity_max() <= 1 << 20,
+            "pooled spill buffers must be shrunk, found {}",
+            local_stream_spill_capacity_max()
+        );
+
+        // The pool still hands buffers back out (TLS reuse keeps working).
+        let s = reader.checkout_stream(None)?;
+        assert_eq!(local_stream_buffer_count(), cap - 1);
+        drop(s);
+        assert_eq!(local_stream_buffer_count(), cap);
+        clear_local_stream_buffers();
+        Ok(())
+    }
+}

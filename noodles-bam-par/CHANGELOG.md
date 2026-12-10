@@ -2,6 +2,27 @@
 
 ## 0.1.0 - Unreleased
 
+### Changed
+
+  * bam-par/reader: `raw_records()` / `bam_records()` are now a pipeline. One owned
+    chunk job per pool thread stays in flight (instead of a per-batch barrier), records
+    are served straight from each chunk's own buffer (no second copy) and buffers are
+    recycled. Memory is bounded by about `max(threads, 2)` chunk buffers. Error, cancel
+    and prefix semantics are unchanged; dropping the iterator never blocks.
+
+  * bam-par: `bam::Record` decoding (`bam_records()`, `StreamReader::records()`,
+    `next_bam_record`, `RawRecord::to_bam_record`) reuses one persistent decoder and
+    allocates nothing per record once the destination has grown; the owning iterators
+    do one exact-size allocation per record.
+
+  * bam-par/sync: unindexed planning finds record boundaries in long-read BAMs (records
+    of hundreds of KiB): record starts are searched in following blocks (up to 4 MiB of
+    compressed data per guess) and a chain of >= 2 fully validated records covering
+    >= 256 KiB is accepted (the 4-record chain still applies to short reads).
+
+  * bam-par/block_stream: the per-thread buffer pool keeps at most 4 idle streams
+    (was 32) and releases spill buffers larger than 1 MiB.
+
 ### Fixed
 
   * bam-par/reader: `raw_records()` / `bam_records()` (and `next_into`) now deliver

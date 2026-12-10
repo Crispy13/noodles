@@ -23,7 +23,7 @@ use crate::{
     },
     filter::RecordFilter,
     progress::{CancelToken, Progress},
-    raw_record::raw_bytes_into_bam_record,
+    raw_record::BamRecordDecoder,
 };
 
 const BGZF_HEADER_MIN_LEN: usize = 18;
@@ -384,6 +384,42 @@ fn complete_partial(partial: &mut Vec<u8>, buf: &[u8], off: &mut usize) -> io::R
     Ok(true)
 }
 
+/// Waits for the result of a job spawned on `pool` (or on the current/global Rayon pool when
+/// `None`). Returns `None` if the job was lost (its sender dropped without sending).
+///
+/// When this thread is a worker of the pool that runs the job, it keeps executing pool work
+/// instead of blocking (a blocking `recv` could wait on a job that needs this very thread).
+pub(crate) fn wait_pool_job<T>(
+    pool: Option<&rayon::ThreadPool>,
+    rx: &mpsc::Receiver<T>,
+) -> Option<T> {
+    let on_worker = match pool {
+        Some(pool) => pool.current_thread_index().is_some(),
+        None => rayon::current_thread_index().is_some(),
+    };
+    if !on_worker {
+        return rx.recv().ok();
+    }
+    let mut idle_spins = 0u32;
+    loop {
+        match rx.try_recv() {
+            Ok(done) => return Some(done),
+            Err(mpsc::TryRecvError::Disconnected) => return None,
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        if matches!(rayon::yield_now(), Some(rayon::Yield::Executed)) {
+            idle_spins = 0;
+        } else {
+            idle_spins = idle_spins.saturating_add(1);
+            if idle_spins < 64 {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(Duration::from_micros(20));
+            }
+        }
+    }
+}
+
 /// Builder for configuring a [`StreamReader`].
 #[derive(Clone, Debug)]
 pub struct StreamReaderBuilder {
@@ -536,6 +572,7 @@ impl StreamReaderBuilder {
             read_done: false,
             pending_err: None,
             finished: false,
+            decoder: BamRecordDecoder::default(),
         })
     }
 }
@@ -589,6 +626,8 @@ pub struct StreamReader<R: Read> {
     pending_err: Option<io::Error>,
     /// Set after an error: the reader yields no further records.
     finished: bool,
+    /// Allocation-free decoder behind [`Self::next_bam_record`] and [`Self::records`].
+    decoder: BamRecordDecoder,
 }
 
 impl<R: Read> fmt::Debug for StreamReader<R> {
@@ -710,36 +749,10 @@ impl<R: Read> StreamReader<R> {
         }
     }
 
-    /// Waits for the batch behind `rx`. When this thread is a worker of the pool that runs the
-    /// jobs, it keeps executing pool work instead of blocking (a blocking `recv` could wait on a
-    /// job that needs this very thread).
+    /// Waits for the batch behind `rx` (see [`wait_pool_job`]).
     fn wait_done(&self, rx: &mpsc::Receiver<Done>) -> io::Result<Done> {
-        let on_worker = match self.pool.as_deref() {
-            Some(pool) => pool.current_thread_index().is_some(),
-            None => rayon::current_thread_index().is_some(),
-        };
-        let lost = || io::Error::other("BGZF inflate worker terminated unexpectedly");
-        if !on_worker {
-            return rx.recv().map_err(|_| lost());
-        }
-        let mut idle_spins = 0u32;
-        loop {
-            match rx.try_recv() {
-                Ok(done) => return Ok(done),
-                Err(mpsc::TryRecvError::Disconnected) => return Err(lost()),
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
-            if matches!(rayon::yield_now(), Some(rayon::Yield::Executed)) {
-                idle_spins = 0;
-            } else {
-                idle_spins = idle_spins.saturating_add(1);
-                if idle_spins < 64 {
-                    std::thread::yield_now();
-                } else {
-                    std::thread::sleep(Duration::from_micros(20));
-                }
-            }
-        }
+        wait_pool_job(self.pool.as_deref(), rx)
+            .ok_or_else(|| io::Error::other("BGZF inflate worker terminated unexpectedly"))
     }
 
     #[inline]
@@ -916,6 +929,25 @@ impl<R: Read> StreamReader<R> {
         self.for_each_raw_record(|_, rec| f(rec))
     }
 
+    /// Takes the next staged record (caller checked `has_record`). Disjoint field borrows let the
+    /// slice coexist with a mutable borrow of `self.decoder`.
+    #[inline]
+    fn take_validated<'b>(
+        stitch_ready: &mut bool,
+        stitch: &'b [u8],
+        record_cursor: &mut usize,
+        record_ranges: &[(usize, usize)],
+        out: &'b [u8],
+    ) -> &'b [u8] {
+        if *stitch_ready {
+            *stitch_ready = false;
+            return &stitch[4..];
+        }
+        let (s, e) = record_ranges[*record_cursor];
+        *record_cursor += 1;
+        &out[s..e]
+    }
+
     #[inline]
     fn next_validated_slice(&mut self) -> io::Result<Option<&[u8]>> {
         if self.is_cancelled() || (!self.has_record() && !self.advance()?) {
@@ -943,11 +975,33 @@ impl<R: Read> StreamReader<R> {
     /// Pulls the next matching record into `dst` (reusing `dst`'s buffer).
     /// Returns `Ok(false)` at EOF or cancellation.
     pub fn next_bam_record(&mut self, dst: &mut Record) -> io::Result<bool> {
-        let Some(slice) = self.next_validated_slice()? else {
+        if self.is_cancelled() || (!self.has_record() && !self.advance()?) {
             return Ok(false);
-        };
-        raw_bytes_into_bam_record(slice, dst)?;
+        }
+        let slice = Self::take_validated(
+            &mut self.stitch_ready,
+            &self.stitch,
+            &mut self.record_cursor,
+            &self.record_ranges,
+            &self.cur.out,
+        );
+        self.decoder.decode_into(slice, dst)?;
         Ok(true)
+    }
+
+    /// Pulls the next matching record as a freshly owned, exactly sized [`Record`].
+    fn next_owned_bam_record(&mut self) -> io::Result<Option<Record>> {
+        if self.is_cancelled() || (!self.has_record() && !self.advance()?) {
+            return Ok(None);
+        }
+        let slice = Self::take_validated(
+            &mut self.stitch_ready,
+            &self.stitch,
+            &mut self.record_cursor,
+            &self.record_ranges,
+            &self.cur.out,
+        );
+        self.decoder.decode_owned(slice).map(Some)
     }
 
     /// Returns a pull-based iterator over owned [`RawRecord`]s.
@@ -987,10 +1041,9 @@ impl<R: Read> Iterator for StreamBamRecords<'_, R> {
     type Item = io::Result<Record>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let mut rec = Record::default();
-        match self.reader.next_bam_record(&mut rec) {
-            Ok(true) => Some(Ok(rec)),
-            Ok(false) => None,
+        match self.reader.next_owned_bam_record() {
+            Ok(Some(rec)) => Some(Ok(rec)),
+            Ok(None) => None,
             Err(e) => Some(Err(e)),
         }
     }

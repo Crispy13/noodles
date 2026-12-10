@@ -14,9 +14,21 @@ use crate::{
     progress::CancelToken,
 };
 
+/// Initial capacity of the per-thread lookahead buffer, in BGZF blocks.
 const LOOKAHEAD_BLOCKS: usize = 4;
-const MAX_LOOKAHEAD_BLOCKS: usize = 12;
+/// A chain of this many consecutive plausible records proves a record boundary (short reads).
 const SYNC_CHAIN_RECORDS: usize = 4;
+/// Fewer records suffice (but at least [`SYNC_LONG_CHAIN_MIN_RECORDS`]) once the fully validated
+/// chain covers this many uncompressed bytes: long-read records are validated over their whole
+/// `SEQ`/`QUAL`/aux payload, so two of them are stronger evidence than four short records.
+const SYNC_LONG_CHAIN_MIN_BYTES: usize = 256 * 1024;
+const SYNC_LONG_CHAIN_MIN_RECORDS: usize = 2;
+/// Upper bound on the uncompressed bytes kept after a candidate's block to verify its chain.
+const MAX_SYNC_LOOKAHEAD_BYTES: usize = 4 * 1024 * 1024;
+/// How far past the guess (in compressed bytes) record starts are searched before giving up.
+const MAX_SYNC_SCAN_COMP_BYTES: u64 = 4 * 1024 * 1024;
+/// Candidate blocks are dropped from the front of the lookahead buffer once this much is stale.
+const SYNC_COMPACT_BYTES: usize = 1024 * 1024;
 const MAX_SYNC_RECORD_SIZE: usize = 16 * 1024 * 1024;
 const QUERY_CONSUMING_MASK: u32 = (1 << 0) | (1 << 1) | (1 << 4) | (1 << 7) | (1 << 8); // M, I, S, =, X
 pub(crate) const MAX_UNINDEXED_CHUNKS: usize = 512;
@@ -264,6 +276,89 @@ pub(crate) fn find_next_bgzf_block(
     Ok(None)
 }
 
+/// One BGZF block inside the sync lookahead buffer.
+#[derive(Clone, Copy)]
+struct SyncBlock {
+    coffset: u64,
+    /// Start of this block's bytes inside the lookahead buffer.
+    ustart: usize,
+    /// Number of bytes of this block that are in the lookahead buffer.
+    ulen: usize,
+}
+
+/// Mutable state of one record-boundary search (reused buffers plus the block cursor).
+struct SyncCursor<'a> {
+    source: &'a BlockSource,
+    file_len: u64,
+    end_vpos: VirtualPosition,
+    verify_crc: bool,
+    cancel: Option<&'a CancelToken>,
+    decomp: &'a mut Decompressor,
+    comp_scratch: &'a mut [u8],
+    uncomp_scratch: &'a mut [u8],
+    lookahead: &'a mut Vec<u8>,
+    blocks: Vec<SyncBlock>,
+    cur_c: u64,
+    reached_end: bool,
+    comp_win_start: u64,
+    comp_win_valid: usize,
+}
+
+impl SyncCursor<'_> {
+    /// Inflates and appends the next block. Returns `Ok(false)` on cancellation or when the next
+    /// block cannot be inflated (the search then gives up).
+    fn extend(&mut self) -> io::Result<bool> {
+        let ustart = self.lookahead.len();
+        let c = self.cur_c;
+        if !extend_sync_lookahead(
+            self.source,
+            self.file_len,
+            self.end_vpos,
+            self.verify_crc,
+            self.cancel,
+            self.decomp,
+            self.comp_scratch,
+            self.uncomp_scratch,
+            self.lookahead,
+            &mut self.cur_c,
+            &mut self.reached_end,
+            &mut self.comp_win_start,
+            &mut self.comp_win_valid,
+        )? {
+            return Ok(false);
+        }
+        self.blocks.push(SyncBlock {
+            coffset: c,
+            ustart,
+            ulen: self.lookahead.len() - ustart,
+        });
+        Ok(true)
+    }
+
+    /// Drops fully scanned leading blocks once enough stale bytes accumulated. Returns the new
+    /// index of the block that was at `first_live`.
+    fn compact(&mut self, first_live: usize) -> usize {
+        let stale = self.blocks[first_live].ustart;
+        if stale < SYNC_COMPACT_BYTES {
+            return first_live;
+        }
+        self.lookahead.drain(..stale);
+        self.blocks.drain(..first_live);
+        for b in &mut self.blocks {
+            b.ustart -= stale;
+        }
+        0
+    }
+}
+
+/// Finds the first BAM record boundary at or after the BGZF block `blk0_*` (whose inflated
+/// bytes are in `uncomp_scratch`).
+///
+/// Record starts are searched in `blk0` first and then in the following blocks, up to
+/// [`MAX_SYNC_SCAN_COMP_BYTES`] of compressed data past `blk0`: with long reads (records of
+/// hundreds of KiB) most blocks contain no record start at all. A start is accepted when it
+/// begins a chain of [`SYNC_CHAIN_RECORDS`] plausible records, or of at least
+/// [`SYNC_LONG_CHAIN_MIN_RECORDS`] records covering [`SYNC_LONG_CHAIN_MIN_BYTES`].
 #[allow(clippy::too_many_arguments)]
 fn sync_bam_record_at(
     source: &BlockSource,
@@ -288,78 +383,104 @@ fn sync_bam_record_at(
     };
     lookahead.extend_from_slice(&uncomp_scratch[..blk0_scan_len]);
 
-    let mut cur_c = blk0_coffset + blk0_total as u64;
-    let mut reached_end = cur_c >= file_len
+    let cur_c = blk0_coffset + blk0_total as u64;
+    let reached_end = cur_c >= file_len
         || (blk0_coffset == end_vpos.compressed() && end_vpos.uncompressed() > 0)
         || VirtualPosition::new(cur_c, 0).unwrap_or(VirtualPosition::MAX) >= end_vpos;
 
     if comp_scratch.len() < 2 * MAX_BGZF_BLOCK_SIZE {
         comp_scratch.resize(2 * MAX_BGZF_BLOCK_SIZE, 0);
     }
-    let mut comp_win_start = u64::MAX;
-    let mut comp_win_valid = 0usize;
 
-    let mut blocks_loaded = 1usize;
+    let mut cur = SyncCursor {
+        source,
+        file_len,
+        end_vpos,
+        verify_crc,
+        cancel,
+        decomp,
+        comp_scratch,
+        uncomp_scratch,
+        lookahead,
+        blocks: vec![SyncBlock {
+            coffset: blk0_coffset,
+            ustart: 0,
+            ulen: blk0_scan_len,
+        }],
+        cur_c,
+        reached_end,
+        comp_win_start: u64::MAX,
+        comp_win_valid: 0,
+    };
 
+    let scan_comp_limit = blk0_coffset.saturating_add(MAX_SYNC_SCAN_COMP_BYTES);
+    let mut pending: Vec<usize> = Vec::new();
+    let mut j = 0usize;
     loop {
-        while blocks_loaded < LOOKAHEAD_BLOCKS && !reached_end {
-            if !extend_sync_lookahead(
-                source,
-                file_len,
-                end_vpos,
-                verify_crc,
-                cancel,
-                decomp,
-                comp_scratch,
-                uncomp_scratch,
-                lookahead,
-                &mut cur_c,
-                &mut reached_end,
-                &mut comp_win_start,
-                &mut comp_win_valid,
-            )? {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Ok(None);
+        }
+        // Keep one block of context ahead of the block being scanned (cheap prefetch that
+        // resolves nearly every short-read candidate without a second pass).
+        while cur.blocks.len() <= j + 1 && !cur.reached_end {
+            if !cur.extend()? {
                 return Ok(None);
             }
-            blocks_loaded += 1;
+        }
+        let blk = cur.blocks[j];
+
+        pending.clear();
+        let block_end = blk.ustart + blk.ulen;
+        for u in blk.ustart..block_end {
+            if cur.lookahead.len() < u + 36 && cur.reached_end {
+                break;
+            }
+            match chain_status(cur.lookahead, u, contig_lens, cur.reached_end) {
+                ChainStatus::Valid => return Ok(sync_vpos(blk, u, end_vpos)),
+                ChainStatus::NeedMore => pending.push(u),
+                ChainStatus::Invalid => {}
+            }
         }
 
-        if blk0_scan_len > 0
-            && lookahead.len() >= 36
-            && let Some(vpos) = find_valid_sync_vpos(
-                lookahead,
-                blk0_scan_len,
-                blk0_coffset,
-                end_vpos,
-                contig_lens,
-                reached_end,
-            )
-        {
-            return Ok(Some(vpos));
+        // Resolve candidates whose chain extends past the loaded blocks.
+        while !pending.is_empty() {
+            let can_grow = |c: &SyncCursor<'_>| {
+                !c.reached_end && c.lookahead.len() - blk.ustart < MAX_SYNC_LOOKAHEAD_BYTES
+            };
+            if can_grow(&cur) && !cur.extend()? {
+                return Ok(None);
+            }
+            // At the end of the data (or at the lookahead cap) nothing more can arrive, so a
+            // chain that still needs data is invalid.
+            let more_possible = can_grow(&cur);
+            let mut still = Vec::new();
+            for &u in &pending {
+                match chain_status(cur.lookahead, u, contig_lens, cur.reached_end) {
+                    ChainStatus::Valid => return Ok(sync_vpos(blk, u, end_vpos)),
+                    ChainStatus::NeedMore if more_possible => still.push(u),
+                    ChainStatus::NeedMore | ChainStatus::Invalid => {}
+                }
+            }
+            pending = still;
         }
 
-        if reached_end || blocks_loaded >= MAX_LOOKAHEAD_BLOCKS {
+        // No usable record start in this block: try the next one.
+        j += 1;
+        if cur.blocks.len() <= j && (cur.reached_end || !cur.extend()?) {
             return Ok(None);
         }
-
-        if !extend_sync_lookahead(
-            source,
-            file_len,
-            end_vpos,
-            verify_crc,
-            cancel,
-            decomp,
-            comp_scratch,
-            uncomp_scratch,
-            lookahead,
-            &mut cur_c,
-            &mut reached_end,
-            &mut comp_win_start,
-            &mut comp_win_valid,
-        )? {
+        if cur.blocks[j].coffset >= scan_comp_limit {
             return Ok(None);
         }
-        blocks_loaded += 1;
+        j = cur.compact(j);
     }
+}
+
+#[inline]
+fn sync_vpos(blk: SyncBlock, u: usize, end_vpos: VirtualPosition) -> Option<VirtualPosition> {
+    let u16_off = u16::try_from(u - blk.ustart).ok()?;
+    let vpos = VirtualPosition::new(blk.coffset, u16_off)?;
+    (vpos < end_vpos).then_some(vpos)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -432,24 +553,6 @@ fn extend_sync_lookahead(
     Ok(true)
 }
 
-fn find_valid_sync_vpos(
-    lookahead: &[u8],
-    blk0_scan_len: usize,
-    blk0_coffset: u64,
-    end_vpos: VirtualPosition,
-    contig_lens: &[usize],
-    reached_end: bool,
-) -> Option<VirtualPosition> {
-    for u in 0..blk0_scan_len {
-        if validate_record_chain(lookahead, u, contig_lens, reached_end) {
-            let u16_off = u16::try_from(u).ok()?;
-            let vpos = VirtualPosition::new(blk0_coffset, u16_off)?;
-            return (vpos < end_vpos).then_some(vpos);
-        }
-    }
-    None
-}
-
 #[inline(always)]
 fn read_i32_le(buf: &[u8]) -> Option<i32> {
     let b: [u8; 4] = buf.try_into().ok()?;
@@ -462,41 +565,93 @@ fn read_u32_le(buf: &[u8]) -> Option<u32> {
     Some(u32::from_le_bytes(b))
 }
 
-fn validate_record_chain(
-    buf: &[u8],
-    start: usize,
-    contig_lens: &[usize],
-    reached_end: bool,
-) -> bool {
+/// Outcome of validating the record chain starting at one candidate offset.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ChainStatus {
+    /// The chain is long enough and every record in it is plausible.
+    Valid,
+    /// Everything seen so far is plausible but more inflated bytes are needed to decide.
+    NeedMore,
+    /// The candidate is not a record start.
+    Invalid,
+}
+
+/// Validates the chain of records starting at `buf[start..]`.
+///
+/// The chain is accepted after [`SYNC_CHAIN_RECORDS`] plausible records, or after at least
+/// [`SYNC_LONG_CHAIN_MIN_RECORDS`] records covering [`SYNC_LONG_CHAIN_MIN_BYTES`]; running into
+/// the end of the data (`reached_end`) after two records also accepts. Cheap fixed-field checks
+/// run as soon as a record's head is available, so a random offset with a plausible `block_size`
+/// is rejected without waiting for the (possibly huge) rest of the record.
+fn chain_status(buf: &[u8], start: usize, contig_lens: &[usize], reached_end: bool) -> ChainStatus {
+    let more = if reached_end {
+        ChainStatus::Invalid
+    } else {
+        ChainStatus::NeedMore
+    };
     let mut pos = start;
     let mut count = 0usize;
+    let mut covered = 0usize;
 
-    while count < SYNC_CHAIN_RECORDS {
+    loop {
+        if count >= SYNC_CHAIN_RECORDS
+            || (count >= SYNC_LONG_CHAIN_MIN_RECORDS && covered >= SYNC_LONG_CHAIN_MIN_BYTES)
+        {
+            return ChainStatus::Valid;
+        }
         if pos == buf.len() {
-            return reached_end && count >= 2;
+            return if reached_end {
+                if count >= 2 {
+                    ChainStatus::Valid
+                } else {
+                    ChainStatus::Invalid
+                }
+            } else {
+                ChainStatus::NeedMore
+            };
         }
         let Some(bs_raw) = buf.get(pos..pos + 4).and_then(read_u32_le) else {
-            return false;
+            return more;
         };
         let bs = bs_raw as usize;
         if !(32..=MAX_SYNC_RECORD_SIZE).contains(&bs) {
-            return false;
+            return ChainStatus::Invalid;
         }
-        let Some(rec) = buf.get(pos + 4..pos + 4 + bs) else {
-            return false;
+        let body = pos + 4;
+        let avail = buf.len() - body;
+
+        // Fixed fields and read name: `32 + l_read_name` (at most 287) bytes of the record.
+        let head_need = bs.min(32 + usize::from(u8::MAX));
+        if avail < head_need {
+            return more;
+        }
+        let name_end = 32 + usize::from(buf[body + 8]);
+        if name_end > bs {
+            return ChainStatus::Invalid;
+        }
+        if avail < name_end {
+            return more;
+        }
+        if !is_plausible_record_head(&buf[body..body + name_end], bs, contig_lens) {
+            return ChainStatus::Invalid;
+        }
+
+        let Some(rec) = buf.get(body..body + bs) else {
+            return more;
         };
         if !is_plausible_bam_record(rec, contig_lens) {
-            return false;
+            return ChainStatus::Invalid;
         }
-        pos += 4 + bs;
+        pos = body + bs;
         count += 1;
+        covered += 4 + bs;
     }
-
-    true
 }
 
-fn is_plausible_bam_record(rec: &[u8], contig_lens: &[usize]) -> bool {
-    if rec.len() < 32 {
+/// Checks the fixed header fields, the read name and the declared field layout of a record whose
+/// full length is `rec_len`. `rec` only needs to hold the first `32 + l_read_name` bytes.
+fn is_plausible_record_head(rec: &[u8], rec_len: usize, contig_lens: &[usize]) -> bool {
+    if rec.len() < 32 || rec_len < 32 {
         return false;
     }
 
@@ -560,6 +715,7 @@ fn is_plausible_bam_record(rec: &[u8], contig_lens: &[usize]) -> bool {
         return false;
     }
 
+    // The declared CIGAR / sequence / quality layout must fit inside the record.
     let cigar_off = 32 + l_read_name;
     let Some(cigar_bytes) = n_cigar_op.checked_mul(4) else {
         return false;
@@ -573,9 +729,22 @@ fn is_plausible_bam_record(rec: &[u8], contig_lens: &[usize]) -> bool {
     let Some(aux_off) = qual_off.checked_add(l_seq_u) else {
         return false;
     };
-    if aux_off > rec.len() {
+    aux_off <= rec_len
+}
+
+fn is_plausible_bam_record(rec: &[u8], contig_lens: &[usize]) -> bool {
+    if !is_plausible_record_head(rec, rec.len(), contig_lens) {
         return false;
     }
+
+    // The head check guarantees these offsets are in bounds and do not overflow.
+    let l_read_name = usize::from(rec[8]);
+    let n_cigar_op = usize::from(u16::from_le_bytes([rec[12], rec[13]]));
+    let l_seq_u = u32::from_le_bytes([rec[16], rec[17], rec[18], rec[19]]) as usize;
+    let cigar_off = 32 + l_read_name;
+    let seq_off = cigar_off + n_cigar_op * 4;
+    let qual_off = seq_off + l_seq_u.div_ceil(2);
+    let aux_off = qual_off + l_seq_u;
 
     if n_cigar_op > 0 {
         let mut query_len = 0usize;
@@ -678,4 +847,110 @@ fn validate_aux_tags(aux: &[u8]) -> bool {
         }
     }
     p == aux.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Framed (`block_size` + payload) unaligned record with `l_seq` bases of valid sequence and
+    /// quality and no aux data.
+    fn framed_record(name: &str, l_seq: usize) -> Vec<u8> {
+        let l_read_name = name.len() + 1;
+        let mut r = Vec::new();
+        r.extend_from_slice(&(-1i32).to_le_bytes());
+        r.extend_from_slice(&(-1i32).to_le_bytes());
+        r.push(l_read_name as u8);
+        r.push(0);
+        r.extend_from_slice(&4680u16.to_le_bytes());
+        r.extend_from_slice(&0u16.to_le_bytes());
+        r.extend_from_slice(&4u16.to_le_bytes());
+        r.extend_from_slice(&(l_seq as u32).to_le_bytes());
+        r.extend_from_slice(&(-1i32).to_le_bytes());
+        r.extend_from_slice(&(-1i32).to_le_bytes());
+        r.extend_from_slice(&0i32.to_le_bytes());
+        r.extend_from_slice(name.as_bytes());
+        r.push(0);
+        r.extend(std::iter::repeat_n(0x12u8, l_seq.div_ceil(2)));
+        r.extend(std::iter::repeat_n(30u8, l_seq));
+        let mut out = (r.len() as u32).to_le_bytes().to_vec();
+        out.extend(r);
+        out
+    }
+
+    fn chain(n: usize, l_seq: usize) -> Vec<u8> {
+        (0..n)
+            .flat_map(|i| framed_record(&format!("r{i}"), l_seq))
+            .collect()
+    }
+
+    #[test]
+    fn short_chains_need_four_records() {
+        let contigs = [1_000usize];
+        let three = chain(3, 100);
+        assert_eq!(
+            chain_status(&three, 0, &contigs, false),
+            ChainStatus::NeedMore
+        );
+        // At the end of the data two records are enough (existing behaviour).
+        assert_eq!(chain_status(&three, 0, &contigs, true), ChainStatus::Valid);
+        let one = chain(1, 100);
+        assert_eq!(chain_status(&one, 0, &contigs, true), ChainStatus::Invalid);
+        let four = chain(4, 100);
+        assert_eq!(chain_status(&four, 0, &contigs, false), ChainStatus::Valid);
+    }
+
+    #[test]
+    fn two_long_records_are_a_valid_chain() {
+        let contigs = [1_000usize];
+        let mut two = chain(2, 100_000); // ~300 KB of record data
+        two.extend_from_slice(&[0xAB; 7]); // trailing bytes are never inspected
+        assert_eq!(chain_status(&two, 0, &contigs, false), ChainStatus::Valid);
+        // One record alone (not at the end) needs more data, and is invalid at the end.
+        let one = chain(1, 100_000);
+        assert_eq!(
+            chain_status(&one, 0, &contigs, false),
+            ChainStatus::NeedMore
+        );
+        assert_eq!(chain_status(&one, 0, &contigs, true), ChainStatus::Invalid);
+        // A truncated second record is undecided until more data arrives.
+        let cut = chain(2, 100_000);
+        let cut = &cut[..cut.len() - 10];
+        assert_eq!(chain_status(cut, 0, &contigs, false), ChainStatus::NeedMore);
+        // Two records below the 256 KiB threshold are not enough while more data may follow.
+        let small = chain(2, 30_000);
+        assert_eq!(
+            chain_status(&small, 0, &contigs, false),
+            ChainStatus::NeedMore
+        );
+    }
+
+    #[test]
+    fn long_chain_validation_is_not_weakened() {
+        let contigs = [1_000usize];
+        // A corrupt second record (bad quality byte) invalidates an otherwise long chain.
+        let mut bad = chain(2, 100_000);
+        let second = framed_record("r0", 100_000).len();
+        let qual_at = second + 4 + 32 + 3 + 50_000 + 77;
+        bad[qual_at] = 200;
+        assert_eq!(chain_status(&bad, 0, &contigs, false), ChainStatus::Invalid);
+        // Garbage with a plausible `block_size` is rejected from its head, without waiting for
+        // the rest of the (huge) record.
+        let mut garbage = vec![0u8; 400];
+        garbage[..4].copy_from_slice(&5_000_000u32.to_le_bytes());
+        garbage[4..8].copy_from_slice(&7i32.to_le_bytes()); // ref id outside the contigs
+        assert_eq!(
+            chain_status(&garbage, 0, &contigs, false),
+            ChainStatus::Invalid
+        );
+        // Mid-record offsets of a valid chain are not record starts.
+        let good = chain(4, 100_000);
+        for off in [1usize, 4, 5, 40, 1_000, 12_345] {
+            assert_ne!(
+                chain_status(&good, off, &contigs, true),
+                ChainStatus::Valid,
+                "off {off}"
+            );
+        }
+    }
 }

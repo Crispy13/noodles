@@ -30,7 +30,16 @@ pub(crate) const MIN_BAM_RECORD_SIZE: usize = 32;
 pub(crate) const MAX_SANE_BAM_RECORD_SIZE: usize = 512 * 1024 * 1024;
 const BLOCK_CACHE_SLOTS: usize = 4;
 const PROGRESS_FLUSH_BLOCKS: u64 = 16;
-const MAX_THREAD_LOCAL_STREAMS: usize = 32;
+/// Maximum number of idle [`BlockStream`] buffer sets cached per thread.
+///
+/// A set is about 512 KiB (256 KiB read-ahead + four 64 KiB cached blocks) plus the spill buffer,
+/// so at most roughly `MAX_THREAD_LOCAL_STREAMS * 0.5 MiB` stays resident per worker thread no
+/// matter how many BAMs it has touched. Four sets cover every nesting depth used by the crate
+/// (a worker holds one stream per task, or a few when it joins several sources).
+const MAX_THREAD_LOCAL_STREAMS: usize = 4;
+/// Spill buffers (cross-block records) larger than this are released when a stream returns to the
+/// thread-local pool, so one giant record does not pin memory for the thread's lifetime.
+const MAX_POOLED_SPILL_CAPACITY: usize = 1024 * 1024;
 
 static NEXT_SOURCE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -668,11 +677,14 @@ fn checkout_local_stream_buffers(source_id: u64) -> Option<StreamBuffers> {
         .flatten()
 }
 
-fn return_local_stream_buffers(bufs: StreamBuffers) {
+fn return_local_stream_buffers(mut bufs: StreamBuffers) {
     let _ = LOCAL_STREAM_BUFFERS.try_with(|cell| {
         if let Ok(mut v) = cell.try_borrow_mut()
             && v.len() < MAX_THREAD_LOCAL_STREAMS
         {
+            if bufs.spill_buf.capacity() > MAX_POOLED_SPILL_CAPACITY {
+                bufs.spill_buf = Vec::with_capacity(4096);
+            }
             v.push(bufs);
         }
     });
@@ -692,6 +704,29 @@ pub(crate) fn local_stream_buffer_count() -> usize {
     LOCAL_STREAM_BUFFERS
         .try_with(|cell| cell.try_borrow().map_or(0, |v| v.len()))
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+pub(crate) fn local_stream_spill_capacity_max() -> usize {
+    LOCAL_STREAM_BUFFERS
+        .try_with(|cell| {
+            cell.try_borrow().map_or(0, |v| {
+                v.iter().map(|b| b.spill_buf.capacity()).max().unwrap_or(0)
+            })
+        })
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+impl BlockStream {
+    pub(crate) fn spill_capacity(&self) -> usize {
+        self.spill_buf.capacity()
+    }
+}
+
+#[cfg(test)]
+pub(crate) const fn max_thread_local_streams() -> usize {
+    MAX_THREAD_LOCAL_STREAMS
 }
 
 impl Drop for BlockStream {

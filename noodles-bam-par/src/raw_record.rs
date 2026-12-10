@@ -1,6 +1,6 @@
 //! Single-copy owned BAM record ([`RawRecord`]) with zero-decode [`RecordRef`] and [`bam::Record`] conversions.
 
-use std::io::{self, Cursor, Read};
+use std::io::{self, Read};
 
 use bstr::BStr;
 use noodles_bam::{self as bam, Record, RecordRef};
@@ -203,9 +203,7 @@ impl RawRecord {
 
     /// Converts into an owned [`noodles_bam::Record`] via single binary framing read (no field decode/re-encode).
     pub fn to_bam_record(&self) -> io::Result<Record> {
-        let mut rec = Record::default();
-        self.read_into_bam_record(&mut rec)?;
-        Ok(rec)
+        raw_bytes_to_bam_record_owned(&self.0)
     }
 
     /// Consumes this wrapper and returns the inner binary vector.
@@ -352,12 +350,69 @@ impl RecordRefExt for RawRecord {
     }
 }
 
+/// Reusable `Read` over one framed BAM record (4-byte `block_size` followed by the payload).
+///
+/// The backing `Vec` is kept between records, so reloading it never allocates once it has grown
+/// to the largest record seen.
+#[derive(Default)]
+pub(crate) struct Feeder {
+    framed: Vec<u8>,
+    pos: usize,
+}
+
+impl Feeder {
+    #[inline]
+    fn load(&mut self, raw: &[u8], len: u32) {
+        self.framed.clear();
+        self.framed.extend_from_slice(&len.to_le_bytes());
+        self.framed.extend_from_slice(raw);
+        self.pos = 0;
+    }
+}
+
+impl Read for Feeder {
+    #[inline]
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let rest = &self.framed[self.pos..];
+        let n = rest.len().min(buf.len());
+        buf[..n].copy_from_slice(&rest[..n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+/// Allocation-free decoder from validated raw BAM payload bytes into [`noodles_bam::Record`].
+///
+/// It owns one persistent [`bam::io::Reader`] over a reusable [`Feeder`]. Each decode runs the
+/// stock `read_record` (so validation and errors are exactly those of noodles), which fills the
+/// reader's own buffer and then swaps it with the destination record's buffer. The two buffers
+/// therefore ping-pong between the reader and the caller's record: once both have grown to the
+/// largest record, no allocation or zero-fill happens per record.
+pub(crate) struct BamRecordDecoder {
+    reader: bam::io::Reader<Feeder>,
+    /// Scratch record used by [`Self::decode_owned`].
+    scratch: Record,
+}
+
+impl Default for BamRecordDecoder {
+    fn default() -> Self {
+        Self {
+            reader: bam::io::Reader::from(Feeder::default()),
+            scratch: Record::default(),
+        }
+    }
+}
+
+/// Frames `raw` into `feeder` and runs the stock `read_record`, which validates the record.
 #[inline]
-pub(crate) fn raw_bytes_into_bam_record(raw: &[u8], dst: &mut Record) -> io::Result<()> {
+fn read_framed(
+    reader: &mut bam::io::Reader<Feeder>,
+    raw: &[u8],
+    dst: &mut Record,
+) -> io::Result<()> {
     let len_u32 = u32::try_from(raw.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "BAM record exceeds u32::MAX"))?;
-    let chain = Cursor::new(len_u32.to_le_bytes()).chain(Cursor::new(raw));
-    let mut reader = bam::io::Reader::from(chain);
+    reader.get_mut().load(raw, len_u32);
     let n = reader.read_record(dst)?;
     if n == 0 {
         return Err(io::Error::new(
@@ -366,4 +421,48 @@ pub(crate) fn raw_bytes_into_bam_record(raw: &[u8], dst: &mut Record) -> io::Res
         ));
     }
     Ok(())
+}
+
+impl BamRecordDecoder {
+    /// Decodes `raw` (`refID..aux`, no `block_size`) into `dst`, reusing `dst`'s buffer.
+    #[inline]
+    pub(crate) fn decode_into(&mut self, raw: &[u8], dst: &mut Record) -> io::Result<()> {
+        read_framed(&mut self.reader, raw, dst)
+    }
+
+    /// Decodes `raw` into a freshly owned [`Record`].
+    ///
+    /// The record is first decoded into a recycled scratch record and then cloned out: one
+    /// exact-size allocation plus one copy per record, with no zero-fill and no temporary
+    /// `Record::default()`.
+    #[inline]
+    pub(crate) fn decode_owned(&mut self, raw: &[u8]) -> io::Result<Record> {
+        read_framed(&mut self.reader, raw, &mut self.scratch)?;
+        Ok(self.scratch.clone())
+    }
+}
+
+thread_local! {
+    static TLS_DECODER: std::cell::RefCell<BamRecordDecoder> =
+        std::cell::RefCell::new(BamRecordDecoder::default());
+}
+
+/// Decodes `raw` into `dst` through a thread-local [`BamRecordDecoder`] (no per-call allocation
+/// after warm-up).
+#[inline]
+pub(crate) fn raw_bytes_into_bam_record(raw: &[u8], dst: &mut Record) -> io::Result<()> {
+    TLS_DECODER.with(|d| match d.try_borrow_mut() {
+        Ok(mut d) => d.decode_into(raw, dst),
+        // Re-entrancy is impossible today; fall back to a throwaway decoder rather than panic.
+        Err(_) => BamRecordDecoder::default().decode_into(raw, dst),
+    })
+}
+
+/// Decodes `raw` into a freshly owned, exactly sized [`Record`] through the thread-local decoder.
+#[inline]
+pub(crate) fn raw_bytes_to_bam_record_owned(raw: &[u8]) -> io::Result<Record> {
+    TLS_DECODER.with(|d| match d.try_borrow_mut() {
+        Ok(mut d) => d.decode_owned(raw),
+        Err(_) => BamRecordDecoder::default().decode_owned(raw),
+    })
 }
