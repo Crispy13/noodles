@@ -2,10 +2,12 @@
 //! streams (such as `stdin`, Unix pipes, sockets, and compressed byte buffers).
 
 use std::{
+    any::Any,
     cell::RefCell,
     collections::VecDeque,
     fmt,
     io::{self, Read},
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     sync::{Arc, mpsc},
     time::Duration,
 };
@@ -250,15 +252,50 @@ struct Done {
 
 /// Bookkeeping for a submitted batch.
 struct InFlight {
-    rx: mpsc::Receiver<Done>,
+    rx: mpsc::Receiver<JobResult<Done>>,
     comp_bytes: u64,
     uncomp_bytes: u64,
     n_frames: u64,
 }
 
+/// Fault injection for the panic-propagation tests.
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::{
+        cell::RefCell,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    thread_local! {
+        /// `(calls, k)`: the `k`-th (0-based) `inflate_batch` call on a thread carrying this hook
+        /// panics. Installed on the worker threads of a private pool through its `start_handler`.
+        static INFLATE_PANIC: RefCell<Option<(Arc<AtomicUsize>, usize)>> =
+            const { RefCell::new(None) };
+    }
+
+    /// Arms the calling thread: the pool-wide `calls` counter hits `k` on the panicking call.
+    pub(crate) fn arm_inflate_panic(calls: Arc<AtomicUsize>, k: usize) {
+        INFLATE_PANIC.with(|c| *c.borrow_mut() = Some((calls, k)));
+    }
+
+    pub(super) fn maybe_panic_in_inflate() {
+        let hook = INFLATE_PANIC.with(|c| c.borrow().clone());
+        if let Some((calls, k)) = hook
+            && calls.fetch_add(1, Ordering::SeqCst) == k
+        {
+            panic!("injected inflate_batch panic");
+        }
+    }
+}
+
 /// Inflates every frame of `bufs` in parallel, each straight into its own disjoint sub-slice of
 /// `bufs.out`, verifying CRC32 (if requested) and the trailer `ISIZE`.
 fn inflate_batch(bufs: &mut Bufs, verify_crc: bool) -> io::Result<()> {
+    #[cfg(test)]
+    test_hooks::maybe_panic_in_inflate();
     let total = bufs.frames.last().map_or(0, |f| f.out_start + f.out_len);
     ensure_len(&mut bufs.out, total);
 
@@ -382,6 +419,37 @@ fn complete_partial(partial: &mut Vec<u8>, buf: &[u8], off: &mut usize) -> io::R
         ));
     }
     Ok(true)
+}
+
+/// Payload of a panic caught inside an owned pool job (see [`spawn_catching`]).
+pub(crate) type PanicPayload = Box<dyn Any + Send + 'static>;
+
+/// Result delivered by a job spawned with [`spawn_catching`].
+pub(crate) type JobResult<T> = Result<T, PanicPayload>;
+
+/// Spawns `job` as an owned (`'static`) job on `pool` (or the global Rayon pool when `None`) and
+/// sends its result through `tx`.
+///
+/// A panic inside `job` is caught and delivered as `Err(payload)` instead of reaching Rayon's
+/// `panic_handler` (which aborts the whole process unless the pool installed one). The receiving
+/// side must re-raise it with [`resume_unwind`], so the caller observes the original panic just
+/// as it would from a scoped `par_iter`. A closed channel (receiver dropped) is ignored.
+pub(crate) fn spawn_catching<T, F>(
+    pool: Option<&rayon::ThreadPool>,
+    tx: mpsc::Sender<JobResult<T>>,
+    job: F,
+) where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let run = move || {
+        let result = catch_unwind(AssertUnwindSafe(job));
+        let _ = tx.send(result);
+    };
+    match pool {
+        Some(pool) => pool.spawn(run),
+        None => rayon::spawn(run),
+    }
 }
 
 /// Waits for the result of a job spawned on `pool` (or on the current/global Rayon pool when
@@ -675,7 +743,17 @@ impl<R: Read> StreamReader<R> {
     }
 
     /// Reads frames and submits batches until `read_ahead` batches are in flight.
+    ///
+    /// A panic raised by the source's `read` is propagated to the caller after poisoning the
+    /// reader (the half-read frame stream cannot be resumed).
     fn fill_inflight(&mut self) {
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| self.fill_inflight_inner())) {
+            self.poison();
+            resume_unwind(payload);
+        }
+    }
+
+    fn fill_inflight_inner(&mut self) {
         while self.inflight.len() < self.read_ahead && !self.read_done && !self.is_cancelled() {
             let mut bufs = self.free.pop().unwrap_or_default();
             bufs.raw_len = 0;
@@ -730,16 +808,13 @@ impl<R: Read> StreamReader<R> {
             let n_frames = bufs.frames.len() as u64;
             let (tx, rx) = mpsc::channel();
             let verify_crc = self.verify_crc;
-            let job = move || {
+            // A panic in the job is carried back through the channel and re-raised by
+            // `advance` (a bare `spawn` would abort the process through Rayon's panic handler).
+            spawn_catching(self.pool.as_deref(), tx, move || {
                 let mut bufs = bufs;
                 let result = inflate_batch(&mut bufs, verify_crc);
-                // The reader may have been dropped; ignore a closed channel.
-                let _ = tx.send(Done { bufs, result });
-            };
-            match self.pool.as_deref() {
-                Some(pool) => pool.spawn(job),
-                None => rayon::spawn(job),
-            }
+                Done { bufs, result }
+            });
             self.inflight.push_back(InFlight {
                 rx,
                 comp_bytes,
@@ -750,9 +825,21 @@ impl<R: Read> StreamReader<R> {
     }
 
     /// Waits for the batch behind `rx` (see [`wait_pool_job`]).
-    fn wait_done(&self, rx: &mpsc::Receiver<Done>) -> io::Result<Done> {
-        wait_pool_job(self.pool.as_deref(), rx)
-            .ok_or_else(|| io::Error::other("BGZF inflate worker terminated unexpectedly"))
+    ///
+    /// A panic that happened inside the job is re-raised here, after the reader was poisoned
+    /// (finished, nothing in flight), so a later call returns "end of stream" instead of waiting
+    /// on a batch that will never arrive.
+    fn wait_done(&mut self, rx: &mpsc::Receiver<JobResult<Done>>) -> io::Result<Done> {
+        match wait_pool_job(self.pool.as_deref(), rx) {
+            Some(Ok(done)) => Ok(done),
+            Some(Err(payload)) => {
+                self.poison();
+                resume_unwind(payload)
+            }
+            None => Err(io::Error::other(
+                "BGZF inflate worker terminated unexpectedly",
+            )),
+        }
     }
 
     #[inline]
@@ -760,12 +847,19 @@ impl<R: Read> StreamReader<R> {
         self.stitch_ready || self.record_cursor < self.record_ranges.len()
     }
 
-    fn fail<T>(&mut self, e: io::Error) -> io::Result<T> {
+    /// Ends the stream for good: no further records are yielded and nothing stays in flight.
+    fn poison(&mut self) {
         self.finished = true;
+        self.read_done = true;
+        self.pending_err = None;
         self.inflight.clear();
         self.stitch_ready = false;
         self.record_ranges.clear();
         self.record_cursor = 0;
+    }
+
+    fn fail<T>(&mut self, e: io::Error) -> io::Result<T> {
+        self.poison();
         Err(e)
     }
 

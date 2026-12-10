@@ -39,7 +39,7 @@ use crate::{
     },
     progress::{CancelToken, Progress},
     raw_record::BamRecordDecoder,
-    stream_reader::wait_pool_job,
+    stream_reader::{JobResult, spawn_catching, wait_pool_job},
     sync::plan_unindexed_range,
     writer::{
         MAX_BGZF_UNCOMPRESSED_SIZE, ParallelWriter, compress_bgzf_block, compress_bgzf_slices,
@@ -2945,7 +2945,7 @@ pub struct ParallelRawRecords<'a> {
     /// Maximum number of chunk jobs in flight (the `read_ahead`).
     read_ahead: usize,
     /// Dispatched chunks, oldest (next in file order) first.
-    inflight: VecDeque<mpsc::Receiver<ChunkBatch>>,
+    inflight: VecDeque<mpsc::Receiver<JobResult<ChunkBatch>>>,
     /// Recycled `(slab, ranges)` buffer pairs.
     free: Vec<(Vec<u8>, RangeVec)>,
     /// Slab and record ranges of the chunk currently being served.
@@ -3021,9 +3021,9 @@ impl<'a> ParallelRawRecords<'a> {
         self.reader.cancel_token.is_cancelled()
     }
 
-    /// Ends the iteration with `err` (reported once by the caller) and tells in-flight jobs to
-    /// stop early.
-    fn fail<T>(&mut self, err: io::Error) -> io::Result<T> {
+    /// Ends the iteration for good: nothing more is delivered, nothing stays in flight, and the
+    /// in-flight jobs are told to stop early.
+    fn poison(&mut self) {
         self.finished = true;
         self.pending_err = None;
         self.call_cancel.cancel();
@@ -3031,6 +3031,12 @@ impl<'a> ParallelRawRecords<'a> {
         self.slab.clear();
         self.ranges.clear();
         self.range_idx = 0;
+    }
+
+    /// Ends the iteration with `err` (reported once by the caller) and tells in-flight jobs to
+    /// stop early.
+    fn fail<T>(&mut self, err: io::Error) -> io::Result<T> {
+        self.poison();
         Err(err)
     }
 
@@ -3045,7 +3051,10 @@ impl<'a> ParallelRawRecords<'a> {
             let (slab, ranges) = self.free.pop().unwrap_or_default();
             let factory = Arc::clone(&self.factory);
             let (tx, rx) = mpsc::channel();
-            let job = move || {
+            // A panic in the job (a crate bug or a panicking `ReadAt` source) is carried back
+            // through the channel and re-raised by `stage_next_chunk`; a bare `spawn` would
+            // abort the process through Rayon's panic handler.
+            spawn_catching(self.reader.pool.as_deref(), tx, move || {
                 let mut out = ChunkBatch {
                     slab,
                     ranges,
@@ -3054,13 +3063,8 @@ impl<'a> ParallelRawRecords<'a> {
                 out.slab.clear();
                 out.ranges.clear();
                 factory.run_chunk(chunk, &mut out);
-                // The iterator may have been dropped; ignore a closed channel.
-                let _ = tx.send(out);
-            };
-            match self.reader.pool.as_deref() {
-                Some(pool) => pool.spawn(job),
-                None => rayon::spawn(job),
-            }
+                out
+            });
             self.inflight.push_back(rx);
         }
     }
@@ -3083,9 +3087,19 @@ impl<'a> ParallelRawRecords<'a> {
     /// A failed chunk stages its valid prefix and defers the error until those records were
     /// delivered (later chunks are never delivered). A cancelled chunk is discarded together
     /// with everything after it (`Interrupted`), so no partial or gappy output is ever served.
-    fn stage_next_chunk(&mut self, rx: &mpsc::Receiver<ChunkBatch>) -> io::Result<()> {
-        let batch = wait_pool_job(self.reader.pool.as_deref(), rx)
-            .ok_or_else(|| io::Error::other("BAM chunk worker terminated unexpectedly"))?;
+    ///
+    /// A panic that happened inside the chunk job is re-raised here (as with a scoped
+    /// `par_iter`), after the iterator was poisoned: a later call yields `None` instead of
+    /// waiting on a chunk that will never arrive.
+    fn stage_next_chunk(&mut self, rx: &mpsc::Receiver<JobResult<ChunkBatch>>) -> io::Result<()> {
+        let batch = match wait_pool_job(self.reader.pool.as_deref(), rx) {
+            Some(Ok(batch)) => batch,
+            Some(Err(payload)) => {
+                self.poison();
+                std::panic::resume_unwind(payload)
+            }
+            None => return Err(io::Error::other("BAM chunk worker terminated unexpectedly")),
+        };
         match batch.end {
             ChunkEnd::Complete => {}
             ChunkEnd::Failed(e) => self.pending_err = Some(e),

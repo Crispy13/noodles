@@ -25,6 +25,16 @@
 
 ### Fixed
 
+  * bam-par/reader, bam-par/stream_reader: a panic inside an owned pool job (a crate
+    bug, or a panicking `ReadAt` source in the pull iterators) no longer aborts the
+    process through Rayon's default panic handler. The job catches it, sends the
+    payload back through its channel, and the consuming `next()` / `next_into` /
+    `next_bam_record` / `for_each_*` call re-raises it with `resume_unwind` (as the
+    scoped `par_iter` did before the pipelined iterators). The iterator is finished
+    first, so later calls return `None` / `Ok(false)` instead of hanging, and the pool
+    stays usable. A panic in the `Read` source of a `StreamReader` likewise leaves the
+    reader finished instead of half-resumed.
+
   * bam-par/reader: `raw_records()` / `bam_records()` (and `next_into`) now deliver
     every record before a failing chunk in file order, then the error exactly
     once, then `None`; previously records of earlier chunks were served after the

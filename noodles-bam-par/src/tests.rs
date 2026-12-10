@@ -182,6 +182,14 @@ fn make_coord_sorted_header() -> sam::Header {
 }
 
 fn make_synthetic_records(include_long_read: bool) -> Vec<RecordBuf> {
+    make_synthetic_records_with_long_len(include_long_read, 140_000)
+}
+
+/// Like [`make_synthetic_records`], with a configurable length of the long multi-block read.
+fn make_synthetic_records_with_long_len(
+    include_long_read: bool,
+    long_len: usize,
+) -> Vec<RecordBuf> {
     let bases = *b"ACGT";
     let mut recs = Vec::new();
 
@@ -261,7 +269,6 @@ fn make_synthetic_records(include_long_read: bool) -> Vec<RecordBuf> {
     }
 
     if include_long_read {
-        let long_len = 140_000usize;
         let seq_bytes: Vec<u8> = (0..long_len).map(|j| bases[(j * 3) & 3]).collect();
         let qual_bytes: Vec<u8> = (0..long_len).map(|j| 30 + (j % 10) as u8).collect();
         recs.push(
@@ -12629,6 +12636,34 @@ mod cycle7_perf {
         Ok(out)
     }
 
+    /// Number of non-empty BGZF blocks of the BAM at `path` that contain no record start, i.e.
+    /// blocks lying entirely inside one (long) record. Planning such a file must sync across them.
+    fn blocks_without_record_start(path: &Path) -> io::Result<usize> {
+        let mut reader = File::open(path).map(noodles_bam::io::Reader::new)?;
+        reader.read_header()?;
+        let mut starts = std::collections::BTreeSet::new();
+        let mut rec = Record::default();
+        loop {
+            let start = reader.get_ref().virtual_position();
+            if reader.read_record(&mut rec)? == 0 {
+                break;
+            }
+            // A record starting exactly at the end of a block belongs to the next block.
+            starts.insert(start.compressed());
+        }
+        let bytes = fs::read(path)?;
+        let (mut off, mut n) = (0usize, 0usize);
+        while off + 18 <= bytes.len() {
+            let bsize = usize::from(u16::from_le_bytes([bytes[off + 16], bytes[off + 17]])) + 1;
+            let isize = u32::from_le_bytes(bytes[off + bsize - 4..off + bsize].try_into().unwrap());
+            if isize > 0 && !starts.contains(&(off as u64)) {
+                n += 1;
+            }
+            off += bsize;
+        }
+        Ok(n)
+    }
+
     /// Every record through the four pull flavours, as raw payloads.
     fn drain_all_flavours(
         reader: &ParallelReader,
@@ -12667,7 +12702,16 @@ mod cycle7_perf {
     #[test]
     fn cycle7_pull_iterators_run_inside_pool_install_without_deadlock() -> io::Result<()> {
         let header = make_coord_sorted_header();
-        let records = make_synthetic_records(true);
+        // Debug builds use a shorter long read: with `target = 1` the planner's record-boundary
+        // sync across a multi-block record costs seconds per plan there (see
+        // `cycle7_pull_iterators_match_stock_for_many_chunk_plans`, which covers that case).
+        // This test is about pool re-entrancy, which does not depend on the record length.
+        let long_len = if cfg!(debug_assertions) {
+            16_000
+        } else {
+            140_000
+        };
+        let records = make_synthetic_records_with_long_len(true, long_len);
         let fix = TempBamFixture::create(&header, &records, true)?;
         let want = stock_payloads(&fix.bam_path)?;
         assert_eq!(want.len(), records.len());
@@ -12748,8 +12792,25 @@ mod cycle7_perf {
     #[test]
     fn cycle7_pull_iterators_match_stock_for_many_chunk_plans() -> io::Result<()> {
         let header = make_coord_sorted_header();
-        let records = make_synthetic_records(true);
+        // Planning cost around a record that spans several BGZF blocks is huge in debug builds
+        // (the record-boundary sync probes every byte), so debug builds use a shorter read for
+        // the full thread x target matrix and run the multi-block read only for the heaviest
+        // splitting plan (`target = 1`) on a wide pool. Release builds run the full matrix with
+        // the 140 kB read.
+        let (matrix_long_len, heavy_cases): (usize, &[(usize, u64)]) = if cfg!(debug_assertions) {
+            (16_000, &[(7, 1)])
+        } else {
+            (140_000, &[])
+        };
+
+        let records = make_synthetic_records_with_long_len(true, matrix_long_len);
         let fix = TempBamFixture::create(&header, &records, true)?;
+        if !cfg!(debug_assertions) {
+            assert!(
+                blocks_without_record_start(&fix.bam_path)? >= 1,
+                "fixture must contain a record spanning a whole BGZF block"
+            );
+        }
         let want = stock_payloads(&fix.bam_path)?;
         for threads in [1usize, 3, 7] {
             for target in [1u64, 4096, 1 << 20] {
@@ -12759,6 +12820,28 @@ mod cycle7_perf {
                     .build()?;
                 for (i, g) in drain_all_flavours(&reader, &header)?.iter().enumerate() {
                     assert!(*g == want, "threads={threads} target={target} flavour {i}");
+                }
+            }
+        }
+
+        if !heavy_cases.is_empty() {
+            let records = make_synthetic_records_with_long_len(true, 70_000);
+            let fix = TempBamFixture::create(&header, &records, true)?;
+            assert!(
+                blocks_without_record_start(&fix.bam_path)? >= 1,
+                "fixture must contain a record spanning a whole BGZF block"
+            );
+            let want = stock_payloads(&fix.bam_path)?;
+            for &(threads, target) in heavy_cases {
+                let reader = ParallelReader::builder(&fix.bam_path)
+                    .thread_pool(pool(threads))
+                    .plan_config(PlanConfig::default().with_target_chunk_bytes(target))
+                    .build()?;
+                for (i, g) in drain_all_flavours(&reader, &header)?.iter().enumerate() {
+                    assert!(
+                        *g == want,
+                        "heavy threads={threads} target={target} flavour {i}"
+                    );
                 }
             }
         }
@@ -13152,11 +13235,27 @@ mod cycle7_perf {
 
     #[test]
     fn cycle7_unindexed_short_and_mixed_bams_match_stock() -> io::Result<()> {
+        // Debug builds run ~10-100x slower on record synthesis, record-boundary sync and
+        // inflation, so they use scaled-down fixtures (still several 256 KiB chunks each, with
+        // the same record mixes); release builds run the full sizes.
+        let (n_short, n_short_unaligned, n_mixed, mixed_long, n_mid, mid_len) =
+            if cfg!(debug_assertions) {
+                (
+                    6_000usize,
+                    5_000usize,
+                    800usize,
+                    100_000usize,
+                    8usize,
+                    300_000usize,
+                )
+            } else {
+                (40_000, 30_000, 6_000, 300_000, 40, 1_000_000)
+            };
         for (label, kinds, long_len) in [
-            ("short", vec![Kind::ShortAligned; 40_000], 0usize),
+            ("short", vec![Kind::ShortAligned; n_short], 0usize),
             (
                 "short-unaligned",
-                (0..30_000)
+                (0..n_short_unaligned)
                     .map(|i| {
                         if i % 3 == 0 {
                             Kind::ShortAligned
@@ -13169,7 +13268,7 @@ mod cycle7_perf {
             ),
             (
                 "mixed",
-                (0..6_000)
+                (0..n_mixed)
                     .map(|i| match i % 400 {
                         0 => Kind::LongUnaligned,
                         1 => Kind::LongAligned,
@@ -13177,9 +13276,9 @@ mod cycle7_perf {
                         _ => Kind::ShortUnaligned,
                     })
                     .collect::<Vec<_>>(),
-                300_000,
+                mixed_long,
             ),
-            ("mid-length-1MiB", vec![Kind::LongUnaligned; 40], 1_000_000),
+            ("mid-length", vec![Kind::LongUnaligned; n_mid], mid_len),
         ] {
             let fix = write_synth_bam(&kinds, long_len, 0xdead_beef_1234_5678)?;
             let want = stock_hashes(&fix.bam_path)?;
@@ -13280,6 +13379,320 @@ mod cycle7_perf {
         drop(s);
         assert_eq!(local_stream_buffer_count(), cap);
         clear_local_stream_buffers();
+        Ok(())
+    }
+}
+
+// ---- Cycle 8: panics inside owned pool jobs reach the caller instead of aborting the process --
+
+mod cycle8_job_panics {
+    use super::*;
+    use std::{
+        any::Any,
+        io::Read,
+        panic::{AssertUnwindSafe, catch_unwind},
+        sync::atomic::AtomicBool,
+        time::Duration,
+    };
+
+    /// Runs `f` on its own thread and fails (instead of hanging the suite) if it does not finish.
+    fn watchdog(label: &str, f: impl FnOnce() + Send + 'static) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(catch_unwind(AssertUnwindSafe(f)));
+        });
+        match rx.recv_timeout(Duration::from_secs(60)) {
+            Ok(Ok(())) => {}
+            Ok(Err(p)) => std::panic::resume_unwind(p),
+            Err(_) => panic!("{label}: no completion within 60s (hang)"),
+        }
+    }
+
+    fn panic_message(p: &(dyn Any + Send)) -> String {
+        p.downcast_ref::<&str>()
+            .map(|s| (*s).to_string())
+            .or_else(|| p.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "<non-string payload>".into())
+    }
+
+    /// A private pool WITHOUT a `panic_handler`: a panic escaping a spawned job would abort the
+    /// whole process (Rayon's default), so merely surviving these tests proves the fix.
+    fn plain_pool(n: usize) -> rayon::ThreadPoolBuilder {
+        rayon::ThreadPoolBuilder::new().num_threads(n)
+    }
+
+    fn bam_bytes() -> io::Result<(Vec<u8>, Vec<Vec<u8>>)> {
+        let header = make_coord_sorted_header();
+        let records = make_synthetic_records(false);
+        let fix = TempBamFixture::create(&header, &records, false)?;
+        let bytes = fs::read(&fix.bam_path)?;
+        let mut reader = noodles_bam::io::Reader::new(Cursor::new(&bytes));
+        let hdr = reader.read_header()?;
+        let mut want = Vec::new();
+        let mut rec = Record::default();
+        while reader.read_record(&mut rec)? != 0 {
+            want.push(RawRecord::from_alignment_record(&hdr, &rec)?.into_vec());
+        }
+        Ok((bytes, want))
+    }
+
+    // ----- ParallelReader pull iterators: panic inside a `ReadAt` called by a chunk job -----------
+
+    /// `ReadAt` that panics on its `k`-th call after being armed.
+    struct PanickingReadAt {
+        data: Vec<u8>,
+        armed: AtomicBool,
+        calls: AtomicUsize,
+        k: usize,
+    }
+
+    impl ReadAt for PanickingReadAt {
+        fn len(&self) -> u64 {
+            self.data.len() as u64
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+            if self.armed.load(Ordering::SeqCst)
+                && self.calls.fetch_add(1, Ordering::SeqCst) == self.k
+            {
+                panic!("injected ReadAt panic");
+            }
+            // Short reads (allowed by the contract) make the number of calls independent of the
+            // read-ahead window, so the k-th call is reached deterministically.
+            let n = buf.len().min(Self::MAX_READ);
+            self.data.read_at(offset, &mut buf[..n])
+        }
+    }
+
+    impl PanickingReadAt {
+        const MAX_READ: usize = 64;
+    }
+
+    #[test]
+    fn cycle8_parallel_reader_pull_job_panic_reaches_caller_without_abort_or_hang() -> io::Result<()>
+    {
+        let (bytes, want) = bam_bytes()?;
+        let want = Arc::new(want);
+        assert!(
+            bytes.len() / PanickingReadAt::MAX_READ > 200,
+            "fixture too small for the k-th call to be reached"
+        );
+        // (pool threads, k-th ReadAt call that panics, consume inside `pool.install`, bam flavour)
+        for (threads, k, on_pool, bam) in [
+            (1usize, 0usize, false, false),
+            (2, 7, false, false),
+            (2, 60, false, true),
+            (3, 20, true, false),
+            (1, 90, true, true),
+        ] {
+            let src = Arc::new(PanickingReadAt {
+                data: bytes.clone(),
+                armed: AtomicBool::new(false),
+                calls: AtomicUsize::new(0),
+                k,
+            });
+            let pool = Arc::new(plain_pool(threads).build().unwrap());
+            let reader =
+                crate::reader::ParallelReaderBuilder::from_source(src.clone() as Arc<dyn ReadAt>)
+                    .allow_unindexed(true)
+                    .thread_pool(pool.clone())
+                    .plan_config(PlanConfig::default().with_target_chunk_bytes(4096))
+                    .build()?;
+            let want = want.clone();
+            let label = format!("threads={threads} k={k} on_pool={on_pool} bam={bam}");
+            let l2 = label.clone();
+            watchdog(&label, move || {
+                let drive = |reader: &ParallelReader| {
+                    // Planning (done while creating the iterator) must not hit the panic.
+                    let (mut raw, mut bamit) = if bam {
+                        (None, Some(reader.bam_records().unwrap()))
+                    } else {
+                        (Some(reader.raw_records().unwrap()), None)
+                    };
+                    src.armed.store(true, Ordering::SeqCst);
+                    let res = catch_unwind(AssertUnwindSafe(|| {
+                        let mut n = 0usize;
+                        loop {
+                            let item = match (&mut raw, &mut bamit) {
+                                (Some(it), _) => it.next().map(|r| r.map(|_| ())),
+                                (_, Some(it)) => it.next().map(|r| r.map(|_| ())),
+                                _ => unreachable!(),
+                            };
+                            match item {
+                                Some(r) => r.unwrap(),
+                                None => break n,
+                            }
+                            n += 1;
+                        }
+                    }));
+                    let payload = res.expect_err("the job panic must reach the caller");
+                    assert!(
+                        panic_message(&*payload).contains("injected ReadAt panic"),
+                        "{l2}: unexpected payload {:?}",
+                        panic_message(&*payload)
+                    );
+                    // The iterator is finished: no hang, nothing more is delivered.
+                    for _ in 0..3 {
+                        let again = match (&mut raw, &mut bamit) {
+                            (Some(it), _) => it.next().is_none(),
+                            (_, Some(it)) => it.next().is_none(),
+                            _ => unreachable!(),
+                        };
+                        assert!(again, "{l2}: poisoned iterator yielded again");
+                    }
+                    drop((raw, bamit));
+                    // The reader and its pool survive: a fresh, disarmed run is complete.
+                    src.armed.store(false, Ordering::SeqCst);
+                    let got: Vec<Vec<u8>> = reader
+                        .raw_records()
+                        .unwrap()
+                        .map(|r| r.unwrap().into_vec())
+                        .collect();
+                    assert!(got == *want, "{l2}: reader unusable after the panic");
+                };
+                if on_pool {
+                    pool.install(|| drive(&reader));
+                } else {
+                    drive(&reader);
+                }
+            });
+        }
+        Ok(())
+    }
+
+    // ----- StreamReader: panic inside an inflate job on the pool --------------------------------
+
+    #[test]
+    fn cycle8_stream_reader_inflate_job_panic_reaches_caller_without_abort_or_hang()
+    -> io::Result<()> {
+        use crate::stream_reader::test_hooks::arm_inflate_panic;
+
+        let (bytes, want) = bam_bytes()?;
+        let want = Arc::new(want);
+        // (pool threads, k-th inflate_batch call that panics, consumption style)
+        for (threads, k, style) in [
+            (1usize, 0usize, 0u8),
+            (2, 0, 1),
+            (2, 2, 0),
+            (3, 3, 2),
+            (1, 1, 1),
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let c2 = calls.clone();
+            let pool = Arc::new(
+                plain_pool(threads)
+                    .start_handler(move |_| arm_inflate_panic(c2.clone(), k))
+                    .build()
+                    .unwrap(),
+            );
+            let bytes = bytes.clone();
+            let want = want.clone();
+            let label = format!("threads={threads} k={k} style={style}");
+            let l2 = label.clone();
+            watchdog(&label, move || {
+                let build = |bytes: Vec<u8>| {
+                    StreamReader::builder()
+                        .thread_pool(pool.clone())
+                        .batch_blocks(1)
+                        .read_ahead_batches(3)
+                        .build(Cursor::new(bytes))
+                        .unwrap()
+                };
+                let mut sr = build(bytes.clone());
+                let mut dst = Record::default();
+                let mut raw = RawRecord::default();
+                let res = catch_unwind(AssertUnwindSafe(|| match style {
+                    0 => while sr.next_bam_record(&mut dst).unwrap() {},
+                    1 => while sr.next_raw_record_into(&mut raw).unwrap() {},
+                    _ => sr.for_each_raw_record(|_, _| Ok(())).unwrap(),
+                }));
+                let payload = res.expect_err("the job panic must reach the caller");
+                assert!(
+                    panic_message(&*payload).contains("injected inflate_batch panic"),
+                    "{l2}: unexpected payload {:?}",
+                    panic_message(&*payload)
+                );
+                // The reader is finished: no hang, no further records.
+                for _ in 0..3 {
+                    assert!(
+                        !sr.next_bam_record(&mut dst).unwrap(),
+                        "{l2}: yielded again"
+                    );
+                }
+                sr.for_each_raw_record(|_, _| panic!("{l2}: record after poison"))
+                    .unwrap();
+                drop(sr);
+
+                // The pool survives: later readers on it work (the hook fired exactly once).
+                let mut sr = build(bytes);
+                let mut got = Vec::new();
+                while sr.next_raw_record_into(&mut raw).unwrap() {
+                    got.push(raw.as_bytes().to_vec());
+                }
+                assert!(got == *want, "{l2}: pool unusable after the panic");
+            });
+        }
+        Ok(())
+    }
+
+    // ----- StreamReader: panic inside the caller-side `Read` ------------------------------------
+
+    /// `Read` that panics on the `k`-th `read` call after construction was finished.
+    struct PanickingRead {
+        inner: Cursor<Vec<u8>>,
+        calls: Arc<AtomicUsize>,
+        trigger: Arc<AtomicUsize>,
+    }
+
+    impl Read for PanickingRead {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == self.trigger.load(Ordering::SeqCst) {
+                panic!("injected Read panic");
+            }
+            self.inner.read(buf)
+        }
+    }
+
+    #[test]
+    fn cycle8_stream_reader_read_panic_reaches_caller_and_poisons_reader() -> io::Result<()> {
+        let (bytes, _) = bam_bytes()?;
+        for (threads, k) in [(1usize, 0usize), (2, 3), (3, 6)] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let trigger = Arc::new(AtomicUsize::new(usize::MAX));
+            let src = PanickingRead {
+                inner: Cursor::new(bytes.clone()),
+                calls: calls.clone(),
+                trigger: trigger.clone(),
+            };
+            let pool = Arc::new(plain_pool(threads).build().unwrap());
+            let label = format!("threads={threads} k={k}");
+            let l2 = label.clone();
+            watchdog(&label, move || {
+                let mut sr = StreamReader::builder()
+                    .thread_pool(pool)
+                    .batch_blocks(1)
+                    .read_ahead_batches(3)
+                    .build(src)
+                    .unwrap();
+                trigger.store(calls.load(Ordering::SeqCst) + k, Ordering::SeqCst);
+                let mut dst = Record::default();
+                let res = catch_unwind(AssertUnwindSafe(|| {
+                    while sr.next_bam_record(&mut dst).unwrap() {}
+                }));
+                let payload = res.expect_err("the Read panic must reach the caller");
+                assert!(
+                    panic_message(&*payload).contains("injected Read panic"),
+                    "{l2}: unexpected payload {:?}",
+                    panic_message(&*payload)
+                );
+                // Poisoned: the half-read frame stream is never resumed (no garbage, no hang).
+                for _ in 0..3 {
+                    assert!(
+                        !sr.next_bam_record(&mut dst).unwrap(),
+                        "{l2}: yielded again"
+                    );
+                }
+            });
+        }
         Ok(())
     }
 }
