@@ -4,6 +4,44 @@
 
 ### Changed
 
+  * bam-par/writer: `ParallelWriter` is a pipeline. Full batches of staged blocks are now
+    owned pool jobs (at most four in flight, buffers recycled) instead of a synchronous
+    `par_iter` followed by the sink writes: the caller keeps encoding and staging while
+    earlier batches deflate, and writes finished batches to the sink in order (only the
+    caller touches the sink, so `W` needs no new bounds and the writer stays `Send`/`Sync`
+    exactly when `W` is). The bytes written are identical to before for the same input and
+    configuration. A sink error, a compression error or a panic in a batch job latches the
+    writer as before (no EOF marker, later calls fail, nothing is written after the
+    failure; a job panic is re-raised on the caller), but may now surface on a later call or
+    on `flush` / `try_finish` / `finish`, and `bytes_written()` / `get_ref()` only reflect
+    batches already handed to the sink. `flush`, `try_finish`, `finish` and
+    `write_compressed_bytes` wait for every batch in flight first; `Drop` drains them and
+    seals the output as before. Compression errors now latch the writer too. One
+    `libdeflate` compressor is cached per worker thread and level (instead of one per Rayon
+    split), and block frames are compressed into reused full-length buffers without a
+    per-block zero fill. 12 threads vs 12 threads (6.3 M records, preloaded):
+    `write_raw_record` ~2990 -> ~2050 ms at level 6 and ~1990 -> ~1290 ms at level 1.
+    `write_record` / `write_alignment_record` reuse one encoder buffer instead of growing a
+    new one per record: 300 k records ~240 -> ~120 ms at level 6, ~200 -> ~100 ms at level 1.
+
+  * bam-par/subset: `par_filter_to_writer` and `par_query_to_writer` copy input BGZF blocks
+    verbatim when the whole payload of a block is output contiguously and in order (every
+    record with bytes in the block kept and belonging to the task; records may straddle
+    block edges, and a run of kept records covering several blocks copies the fully covered
+    ones). Every block is still inflated and CRC-checked; only the deflate is skipped, and
+    only for input blocks of 16 KiB..=65,280 bytes read with CRC verification on. Copied
+    blocks keep the input's compression level and block size; each end of a copied run adds
+    one short block, so the block count can rise slightly. Blocks of an input that was
+    written with other levels or tiny blocks behave as before (recompressed). Empty blocks
+    and EOF markers are never copied; the output still ends in exactly one EOF marker.
+    New `ParallelWriterBuilder::recompress(bool)` (default `false`: pass-through on) restores
+    the old behaviour, which recompresses everything at the writer's level; new
+    `ParallelWriter::copied_blocks()` reports the number of copied blocks. Kept counts,
+    `Interrupted` on cancel, writer failure on error or panic, and record order are
+    unchanged. Whole-contig / keep-all subsetting of the 298 MiB test BAM at level 6:
+    ~1780 / ~1860 ms -> ~640 ms each (about 1000 ms/1060 ms at level 1 -> ~625 ms), output
+    size unchanged to +0.1 %.
+
   * bam-par/pileup: `PileupConfig::max_depth` now reproduces htslib's `bam_plp`
     `maxcnt` read admission **exactly** in every pileup: single-BAM window mode
     (`pileup()`, `pileup_regions()`, `par_pileup*`, `par_pileup_windows`,

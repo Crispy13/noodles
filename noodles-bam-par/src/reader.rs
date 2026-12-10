@@ -23,12 +23,13 @@ use rayon::prelude::*;
 use crate::{
     RawRecord,
     block_stream::{
-        BlockSource, BlockStream, COMP_READAHEAD_BYTES, IoMode, ReadAt, ReadAtCursor,
+        BlockSource, BlockStream, COMP_READAHEAD_BYTES, IoMode, ReadAt, ReadAtCursor, RecExt,
         SMALL_SEEK_READAHEAD_BYTES,
     },
     ext::alignment_span_fast_raw,
     filter::RecordFilter,
     ordered::{run_ordered_bounded, run_ordered_bounded_checked},
+    passthrough::{BamBlockPacker, BufPool},
     pileup::{
         AdmitCtx, LocalPileupEngine, PileupColumn, PileupConfig, PileupEngine,
         checkout_local_pileup_engine,
@@ -43,10 +44,7 @@ use crate::{
     raw_record::BamRecordDecoder,
     stream_reader::{JobResult, spawn_catching, wait_pool_job},
     sync::{PieceSplitter, plan_unindexed_range},
-    writer::{
-        MAX_BGZF_UNCOMPRESSED_SIZE, ParallelWriter, compress_bgzf_block, compress_bgzf_slices,
-        parse_compression_level,
-    },
+    writer::{ParallelWriter, parse_compression_level},
 };
 
 enum ReaderInput {
@@ -1669,6 +1667,20 @@ impl ParallelReader {
     /// Call `writer.write_header(reader.header())` before invoking this method, and call
     /// `writer.finish()` or `writer.try_finish()` when finished writing to `writer`.
     ///
+    /// # Block pass-through
+    ///
+    /// An input BGZF block whose whole payload is written (every record with bytes in it is
+    /// kept, so the output holds it contiguously and in order; records may straddle block
+    /// edges) is copied verbatim instead of being deflated again. Every block is still
+    /// inflated and CRC-checked, and only blocks of 16 KiB to 65,280 bytes are copied (never
+    /// empty blocks or the EOF marker; nothing is copied if this reader was built with
+    /// `verify_crc(false)`). Trade-offs: copied blocks keep the **input's** compression level
+    /// and block size instead of the writer's, and each end of a copied run adds a short block
+    /// (the pending bytes are flushed before a copy), as does each chunk end as before. Use
+    /// [`ParallelWriterBuilder::recompress`](crate::ParallelWriterBuilder::recompress)`(true)` to
+    /// recompress everything at the writer's level; the decoded records are identical either
+    /// way. [`ParallelWriter::copied_blocks`] reports how many blocks were copied.
+    ///
     /// # Errors and cancellation
     ///
     /// The output is only complete when this returns `Ok`. If the reader's [`CancelToken`] is
@@ -1688,31 +1700,49 @@ impl ParallelReader {
         writer.flush()?;
         let comp_lvl = parse_compression_level(writer.compression_level())?;
         let max_in_flight = (self.pool_num_threads() * 2).max(8);
+        let pass = writer.passthrough_enabled() && self.verify_crc;
+        let level = writer.compression_level();
+        let bufs = Arc::new(BufPool::new(max_in_flight + self.pool_num_threads() + 2));
         let mut total_kept = 0u64;
+        let mut total_copied = 0u64;
 
         let completed = fail_writer_on_panic(writer, |writer| {
             self.par_chunks_ordered_checked(
                 max_in_flight,
-                || BamBlockPacker::new(comp_lvl),
+                || BamBlockPacker::new(level, comp_lvl, pass, Arc::clone(&bufs)),
                 |packer, stream| {
                     let mut kept = 0u64;
-                    let mut comp_out = Vec::new();
-                    stream.for_each_raw_record(|raw, rec| {
-                        if predicate(rec)? {
-                            kept += 1;
-                            packer.push_raw(raw, &mut comp_out)?;
-                        }
-                        Ok(())
-                    })?;
-                    packer.finish_chunk(&mut comp_out)?;
-                    Ok((kept, comp_out))
+                    let mut comp_out = packer.begin_chunk();
+                    if pass {
+                        stream.for_each_raw_record_ext(|raw, rec, ext| {
+                            if predicate(rec)? {
+                                kept += 1;
+                                packer.keep(raw, ext, &mut comp_out)?;
+                            }
+                            Ok(())
+                        })?;
+                    } else {
+                        stream.for_each_raw_record(|raw, rec| {
+                            if predicate(rec)? {
+                                kept += 1;
+                                packer.push_raw(raw, &mut comp_out)?;
+                            }
+                            Ok(())
+                        })?;
+                    }
+                    let copied = packer.finish_chunk(&mut comp_out)?;
+                    Ok((kept, comp_out, copied))
                 },
-                |_, (kept, comp_out)| {
+                |_, (kept, comp_out, copied)| {
                     total_kept = total_kept.saturating_add(kept);
-                    writer.write_compressed_bytes(&comp_out)
+                    total_copied = total_copied.saturating_add(copied);
+                    let res = writer.write_compressed_bytes(&comp_out);
+                    bufs.give(comp_out);
+                    res
                 },
             )
         });
+        writer.add_copied_blocks(total_copied);
         finish_writer_call(writer, completed, total_kept)
     }
 
@@ -1724,6 +1754,14 @@ impl ParallelReader {
     /// cleanly so every matching record is written **at most once**. Call
     /// `writer.write_header(reader.header())` before and `writer.finish()` / `writer.try_finish()`
     /// after writing.
+    ///
+    /// Input BGZF blocks whose whole payload is output contiguously (a run of consecutive kept
+    /// records, e.g. the interior of a big region or a whole contig) are copied verbatim, not
+    /// re-deflated; a record skipped by the predicate, the filter or the de-duplication ends the
+    /// run. See [`Self::par_filter_to_writer`] (*Block pass-through*) for the details and
+    /// trade-offs, and
+    /// [`ParallelWriterBuilder::recompress`](crate::ParallelWriterBuilder::recompress) to turn it
+    /// off.
     ///
     /// # Errors and cancellation
     ///
@@ -1803,42 +1841,59 @@ impl ParallelReader {
         writer.flush()?;
         let comp_lvl = parse_compression_level(writer.compression_level())?;
         let max_in_flight = (self.pool_num_threads() * 2).max(8);
+        let pass = writer.passthrough_enabled() && self.verify_crc;
+        let level = writer.compression_level();
+        let bufs = Arc::new(BufPool::new(max_in_flight + self.pool_num_threads() + 2));
         let mut total_kept = 0u64;
+        let mut total_copied = 0u64;
 
         let completed = fail_writer_on_panic(writer, |writer| {
             self.par_fetch_regions_ordered_checked(
                 &merged_regions,
                 max_in_flight,
-                || BamBlockPacker::new(comp_lvl),
+                || BamBlockPacker::new(level, comp_lvl, pass, Arc::clone(&bufs)),
                 |packer, _task, stream| {
                     let mut kept = 0u64;
-                    let mut comp_out = Vec::new();
-                    stream.for_each_raw_record(|orig_idx, raw, _rec| {
+                    let mut comp_out = packer.begin_chunk();
+                    // Whether the record was already written for an earlier target is
+                    // decided from its start position (see `prev_end_for_target`).
+                    let skip_dup = |orig_idx: usize, raw: &[u8]| {
                         let prev_end = prev_end_for_target[orig_idx];
-                        if prev_end > 0 {
+                        prev_end > 0 && {
                             let raw_pos = i32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
-                            if raw_pos >= 0 && (raw_pos as usize + 1) <= prev_end {
-                                return Ok(());
+                            raw_pos >= 0 && (raw_pos as usize + 1) <= prev_end
+                        }
+                    };
+                    if pass {
+                        stream.for_each_raw_record_ext(|orig_idx, raw, _rec, ext| {
+                            if !skip_dup(orig_idx, raw) && predicate(raw_ref(raw)?)? {
+                                kept += 1;
+                                packer.keep(raw, ext, &mut comp_out)?;
                             }
-                        }
-                        let rec = RecordRef::new(raw).ok_or_else(|| {
-                            io::Error::new(io::ErrorKind::InvalidData, "truncated BAM record")
+                            Ok(())
                         })?;
-                        if predicate(rec)? {
-                            kept += 1;
-                            packer.push_raw(raw, &mut comp_out)?;
-                        }
-                        Ok(())
-                    })?;
-                    packer.finish_chunk(&mut comp_out)?;
-                    Ok((kept, comp_out))
+                    } else {
+                        stream.for_each_raw_record(|orig_idx, raw, _rec| {
+                            if !skip_dup(orig_idx, raw) && predicate(raw_ref(raw)?)? {
+                                kept += 1;
+                                packer.push_raw(raw, &mut comp_out)?;
+                            }
+                            Ok(())
+                        })?;
+                    }
+                    let copied = packer.finish_chunk(&mut comp_out)?;
+                    Ok((kept, comp_out, copied))
                 },
-                |_, (kept, comp_out)| {
+                |_, (kept, comp_out, copied)| {
                     total_kept = total_kept.saturating_add(kept);
-                    writer.write_compressed_bytes(&comp_out)
+                    total_copied = total_copied.saturating_add(copied);
+                    let res = writer.write_compressed_bytes(&comp_out);
+                    bufs.give(comp_out);
+                    res
                 },
             )
         });
+        writer.add_copied_blocks(total_copied);
         finish_writer_call(writer, completed, total_kept)
     }
 
@@ -2212,6 +2267,31 @@ impl ChunkStream<'_> {
             })
             .map(|_| ())
     }
+
+    /// [`Self::for_each_raw_record`] that also passes each record's block-level extent.
+    pub(crate) fn for_each_raw_record_ext<F>(&mut self, mut f: F) -> io::Result<()>
+    where
+        F: FnMut(&[u8], RecordRef<'_>, &RecExt<'_>) -> io::Result<()>,
+    {
+        let chunk = self.chunk;
+        self.stream
+            .stream_raw_ext_while::<true, _>(
+                chunk.start,
+                chunk.end,
+                chunk.end.compressed(),
+                |raw, ext| {
+                    let rec = RecordRef::new(raw).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "BAM record shorter than 32 bytes",
+                        )
+                    })?;
+                    f(raw, rec, ext)?;
+                    Ok(true)
+                },
+            )
+            .map(|_| ())
+    }
 }
 
 /// Streaming handle for a coalesced [`RegionTask`].
@@ -2234,6 +2314,21 @@ impl RegionRecordStream<'_> {
     where
         F: FnMut(usize, &[u8], &RecordRef<'_>) -> io::Result<()>,
     {
+        self.for_each_raw_record_impl::<false, _>(|idx, raw, rec, _| f(idx, raw, rec))
+    }
+
+    /// [`Self::for_each_raw_record`] that also passes each hit's block-level extent.
+    pub(crate) fn for_each_raw_record_ext<F>(&mut self, f: F) -> io::Result<()>
+    where
+        F: FnMut(usize, &[u8], &RecordRef<'_>, &RecExt<'_>) -> io::Result<()>,
+    {
+        self.for_each_raw_record_impl::<true, _>(f)
+    }
+
+    fn for_each_raw_record_impl<const EXT: bool, F>(&mut self, mut f: F) -> io::Result<()>
+    where
+        F: FnMut(usize, &[u8], &RecordRef<'_>, &RecExt<'_>) -> io::Result<()>,
+    {
         let task = self.task;
         if task.targets.is_empty() {
             return Ok(());
@@ -2245,11 +2340,17 @@ impl RegionRecordStream<'_> {
 
         for (chunk_idx, bgzf_chunk) in task.bgzf_chunks.iter().enumerate() {
             let chunk_hint_c = chunk_readahead_hint(&task.bgzf_chunks, chunk_idx);
-            let keep_going = self.stream.stream_raw_while_with_hint(
+            let keep_going = self.stream.stream_raw_ext_while::<EXT, _>(
                 bgzf_chunk.start(),
                 bgzf_chunk.end(),
                 chunk_hint_c,
-                |raw, rec| {
+                |raw, ext| {
+                    let rec = RecordRef::new(raw).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "BAM record shorter than 32 bytes",
+                        )
+                    })?;
                     let (rec_ref, align_start_opt) = parse_raw_ref_and_pos(raw)?;
                     let Some(rec_ref) = rec_ref else {
                         return Ok(false);
@@ -2288,7 +2389,7 @@ impl RegionRecordStream<'_> {
                                     .dedup_start
                                     .is_none_or(|d| align_start_bp >= d.get())
                             {
-                                f(cur_target.original_index, raw, &rec)?;
+                                f(cur_target.original_index, raw, &rec, ext)?;
                             }
                             return Ok(true);
                         }
@@ -2313,7 +2414,7 @@ impl RegionRecordStream<'_> {
                                 && align_start_bp <= t.end.get()
                                 && t.dedup_start.is_none_or(|d| align_start_bp >= d.get())
                             {
-                                f(t.original_index, raw, &rec)?;
+                                f(t.original_index, raw, &rec, ext)?;
                             }
                         }
 
@@ -2348,7 +2449,7 @@ impl RegionRecordStream<'_> {
                             break;
                         }
                         if t.dedup_start.is_none_or(|d| align_start_bp >= d.get()) {
-                            f(t.original_index, raw, &rec)?;
+                            f(t.original_index, raw, &rec, ext)?;
                         }
                     }
 
@@ -2833,6 +2934,12 @@ fn push_merged_region(
     Ok(())
 }
 
+#[inline]
+fn raw_ref(raw: &[u8]) -> io::Result<RecordRef<'_>> {
+    RecordRef::new(raw)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "truncated BAM record"))
+}
+
 fn interrupted_err() -> io::Error {
     io::Error::new(
         io::ErrorKind::Interrupted,
@@ -2874,61 +2981,6 @@ fn fail_writer_on_panic<W: io::Write, R>(
             writer.mark_failed();
             std::panic::resume_unwind(payload)
         }
-    }
-}
-
-struct BamBlockPacker {
-    compressor: libdeflater::Compressor,
-    uncomp: Vec<u8>,
-    block_scratch: Vec<u8>,
-}
-
-impl BamBlockPacker {
-    fn new(level: libdeflater::CompressionLvl) -> Self {
-        Self {
-            compressor: libdeflater::Compressor::new(level),
-            uncomp: Vec::with_capacity(MAX_BGZF_UNCOMPRESSED_SIZE + 4096),
-            block_scratch: Vec::with_capacity(crate::block_stream::MAX_BGZF_BLOCK_SIZE),
-        }
-    }
-
-    fn push_raw(&mut self, raw: &[u8], comp_out: &mut Vec<u8>) -> io::Result<()> {
-        let len_u32 = u32::try_from(raw.len()).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidData, "BAM record exceeds u32::MAX")
-        })?;
-        self.uncomp.extend_from_slice(&len_u32.to_le_bytes());
-        self.uncomp.extend_from_slice(raw);
-
-        let mut offset = 0usize;
-        while self.uncomp.len() - offset >= MAX_BGZF_UNCOMPRESSED_SIZE {
-            let end = offset + MAX_BGZF_UNCOMPRESSED_SIZE;
-            compress_bgzf_block(
-                &mut self.compressor,
-                &self.uncomp[offset..end],
-                &mut self.block_scratch,
-            )?;
-            comp_out.extend_from_slice(&self.block_scratch);
-            offset = end;
-        }
-        if offset > 0 {
-            let rem = self.uncomp.len() - offset;
-            self.uncomp.copy_within(offset.., 0);
-            self.uncomp.truncate(rem);
-        }
-        Ok(())
-    }
-
-    fn finish_chunk(&mut self, comp_out: &mut Vec<u8>) -> io::Result<()> {
-        if !self.uncomp.is_empty() {
-            compress_bgzf_slices(
-                &mut self.compressor,
-                &self.uncomp,
-                &mut self.block_scratch,
-                comp_out,
-            )?;
-            self.uncomp.clear();
-        }
-        Ok(())
     }
 }
 

@@ -8374,7 +8374,8 @@ fn test_parallel_writer_roundtrip_edge_cases_and_compress_fallback() -> io::Resu
     }
     let mut comp = libdeflater::Compressor::new(parse_compression_level(12)?);
     let mut blk = Vec::new();
-    compress_bgzf_block(&mut comp, &incomp, &mut blk)?;
+    let n = compress_bgzf_block(&mut comp, &incomp, &mut blk)?;
+    blk.truncate(n);
     assert!(blk.len() <= crate::block_stream::MAX_BGZF_BLOCK_SIZE);
 
     let mut out = vec![0u8; crate::block_stream::MAX_BGZF_BLOCK_SIZE];
@@ -8834,8 +8835,8 @@ mod stream_pipeline {
         let mut out = Vec::new();
         let mut blk = Vec::new();
         for c in data.chunks(chunk) {
-            compress_bgzf_block(&mut comp, c, &mut blk).unwrap();
-            out.extend_from_slice(&blk);
+            let n = compress_bgzf_block(&mut comp, c, &mut blk).unwrap();
+            out.extend_from_slice(&blk[..n]);
         }
         out.extend_from_slice(&BGZF_EOF);
         out
@@ -9145,8 +9146,8 @@ mod stream_pipeline {
                 if i % 4 == 0 {
                     bytes.extend_from_slice(&BGZF_EOF);
                 }
-                compress_bgzf_block(&mut comp, c, &mut blk).unwrap();
-                bytes.extend_from_slice(&blk);
+                let n = compress_bgzf_block(&mut comp, c, &mut blk).unwrap();
+                bytes.extend_from_slice(&blk[..n]);
             }
             bytes.extend_from_slice(&BGZF_EOF);
             bytes.extend_from_slice(&BGZF_EOF);
@@ -9861,8 +9862,8 @@ mod stream_pipeline {
             let mut blk = Vec::new();
             let mut bytes = Vec::new();
             for part in [[header, first.as_slice()].concat(), second] {
-                compress_bgzf_block(&mut comp, &part, &mut blk).unwrap();
-                bytes.extend_from_slice(&blk);
+                let n = compress_bgzf_block(&mut comp, &part, &mut blk).unwrap();
+                bytes.extend_from_slice(&blk[..n]);
             }
             bytes.extend_from_slice(&BGZF_EOF);
             for bb in [1usize, 2] {
@@ -10672,8 +10673,8 @@ mod parallel_writer_suite {
 
         // Empty input is the canonical EOF block, even into a dirty buffer.
         dst.extend_from_slice(&[0xAA; 100]);
-        compress_bgzf_block(&mut comp, &[], &mut dst)?;
-        assert_eq!(dst.as_slice(), BGZF_EOF.as_slice());
+        let n = compress_bgzf_block(&mut comp, &[], &mut dst)?;
+        assert_eq!(&dst[..n], BGZF_EOF.as_slice());
 
         // One byte beyond the cap is rejected; the cap itself is accepted.
         let too_big = vec![7u8; MAX_BGZF_UNCOMPRESSED_SIZE + 1];
@@ -10693,11 +10694,11 @@ mod parallel_writer_suite {
         for lvl in [0u32, 1, 12] {
             let mut comp = libdeflater::Compressor::new(parse_compression_level(lvl)?);
             for src in &inputs {
-                compress_bgzf_block(&mut comp, src, &mut dst)?;
+                let n = compress_bgzf_block(&mut comp, src, &mut dst)?;
                 let mut fresh = Vec::new();
-                compress_bgzf_block(&mut comp, src, &mut fresh)?;
-                assert!(dst == fresh, "lvl={lvl} len={}", src.len());
-                let (data, blocks) = parse_bgzf_strict(&dst);
+                let n_fresh = compress_bgzf_block(&mut comp, src, &mut fresh)?;
+                assert!(dst[..n] == fresh[..n_fresh], "lvl={lvl} len={}", src.len());
+                let (data, blocks) = parse_bgzf_strict(&dst[..n]);
                 assert!(data == *src);
                 assert_eq!(blocks.len(), 1);
                 assert!(blocks[0].0 <= MAX_BGZF_BLOCK_SIZE);
@@ -10861,7 +10862,10 @@ mod parallel_writer_suite {
             .compression_level(1)
             .batch_blocks(4)
             .build(failing)?;
-        let err = write_all_records(&mut pw, &header, &raws).unwrap_err();
+        // The batch is written in the background: the error may surface on a later call or flush.
+        let err = write_all_records(&mut pw, &header, &raws)
+            .and_then(|()| pw.flush())
+            .unwrap_err();
         assert_eq!(err.to_string(), "transient sink failure");
         let at_error = sink.bytes();
         assert!(!at_error.is_empty());
@@ -20959,8 +20963,8 @@ mod cycle7_batch_a {
         let mut out = Vec::new();
         let mut blk = Vec::new();
         for c in data.chunks(chunk) {
-            compress_bgzf_block(&mut comp, c, &mut blk).unwrap();
-            out.extend_from_slice(&blk);
+            let n = compress_bgzf_block(&mut comp, c, &mut blk).unwrap();
+            out.extend_from_slice(&blk[..n]);
         }
         out.extend_from_slice(&BGZF_EOF);
         out
@@ -21422,3 +21426,5 @@ mod cycle7_batch_a {
         Ok(())
     }
 }
+
+mod cycle7_batch_c;

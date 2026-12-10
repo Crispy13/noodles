@@ -14,7 +14,7 @@
 //! | Workload | Recommended API | Why |
 //! |---|---|---|
 //! | Whole-BAM parallel scan / stats / export | [`ParallelReader::par_fold_records`] / [`ParallelReader::par_chunks_ordered`] | End-to-end per-core inflate + filter (`~7–9 MB` RSS) |
-//! | Parallel BAM filtering / region subsetting to BAM | [`ParallelReader::par_filter_to_writer`] / [`ParallelReader::par_query_to_writer`] + [`ParallelWriter`] | Parallel inflate + filter + `libdeflate` deflate with zero-decode raw passthrough |
+//! | Parallel BAM filtering / region subsetting to BAM | [`ParallelReader::par_filter_to_writer`] / [`ParallelReader::par_query_to_writer`] + [`ParallelWriter`] | Parallel inflate + filter + `libdeflate` deflate (fully kept input blocks are copied, not re-deflated) with zero-decode raw passthrough |
 //! | Writing BAM from scratch or decoded records | [`ParallelWriter`] / [`ParallelWriterBuilder`] | Parallel BGZF compression (`libdeflate`) + `sam::alignment::io::Write` + `write_raw_record` |
 //! | Streaming from `stdin` / Unix pipes / sockets | [`StreamReader`] / [`StreamReaderBuilder`] | Sequential frame read + parallel batch `libdeflate` inflate + CRC32 + filtering |
 //! | Reading from memory or custom storage (implement [`ReadAt`] for S3/GCS/HTTP ranges) | [`ParallelReader::from_source`] / [`ParallelReader::from_source_unindexed`] / [`ReadAt`] | Pluggable range reads sharing sliding read-ahead & 4-block TLS cache |
@@ -277,6 +277,7 @@ pub mod ext;
 pub mod filter;
 pub mod multi;
 pub mod ordered;
+mod passthrough;
 pub mod pileup;
 pub mod planner;
 pub mod progress;

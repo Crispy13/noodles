@@ -608,11 +608,103 @@ enum ScanStop {
     StoppedByCallback,
 }
 
+/// One BGZF block as seen by a scan: where it lives and what its trailer says.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct BlockInfo {
+    pub(crate) coffset: u64,
+    /// Total compressed frame length (header + payload + trailer).
+    pub(crate) comp_len: u32,
+    /// Uncompressed length (`ISIZE`).
+    pub(crate) isize: usize,
+    /// CRC32 stored in the trailer.
+    pub(crate) crc: u32,
+}
+
+/// Read access to the compressed bytes of blocks the scan has passed (for pass-through copies).
+///
+/// Uses the stream's read-ahead window when it still holds the block and re-reads the block from
+/// the source otherwise, so it never depends on what the window currently contains.
+#[derive(Clone, Copy)]
+pub(crate) struct CompView<'a> {
+    source: Option<&'a BlockSource>,
+    win: &'a [u8],
+    win_pos: u64,
+}
+
+impl CompView<'_> {
+    /// Replaces `out` with the compressed frame of `b`.
+    pub(crate) fn read_block(&self, b: &BlockInfo, out: &mut Vec<u8>) -> io::Result<()> {
+        let total = b.comp_len as usize;
+        out.clear();
+        let unavailable = || io::Error::other("compressed BGZF block unavailable for pass-through");
+        let source = self.source.ok_or_else(unavailable)?;
+        #[cfg(unix)]
+        if let BlockSource::Mmap { mapped, .. } = source {
+            let start = usize::try_from(b.coffset).map_err(|_| unavailable())?;
+            let bytes = mapped
+                .as_slice()
+                .get(start..start + total)
+                .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+            out.extend_from_slice(bytes);
+            return Ok(());
+        }
+        if b.coffset >= self.win_pos {
+            let off = (b.coffset - self.win_pos) as usize;
+            if let Some(bytes) = self.win.get(off..off + total) {
+                out.extend_from_slice(bytes);
+                return Ok(());
+            }
+        }
+        out.resize(total, 0);
+        if source.read_window(b.coffset, out)? != total {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+        }
+        Ok(())
+    }
+}
+
+/// Where a scanned record sits in the uncompressed stream, for the pass-through producers.
+///
+/// The record occupies `first.isize`-relative bytes `[start_u..)` of block `first` and ends at
+/// `end_u` in its last block: `first` itself (`tail` empty) or the last of `tail`, the blocks
+/// entered while reading the rest of a record that straddles block edges (in file order, empty
+/// blocks included; every one but the last is wholly inside the record). `end_u` may equal the
+/// block's length (the record ends exactly at a block edge).
+pub(crate) struct RecExt<'a> {
+    pub(crate) first: BlockInfo,
+    pub(crate) start_u: usize,
+    pub(crate) tail: &'a [BlockInfo],
+    pub(crate) end_u: usize,
+    pub(crate) comp: CompView<'a>,
+}
+
+impl RecExt<'static> {
+    /// Placeholder handed to scan callbacks that do not use the extent (nothing is computed).
+    pub(crate) const NONE: RecExt<'static> = RecExt {
+        first: BlockInfo {
+            coffset: 0,
+            comp_len: 0,
+            isize: 0,
+            crc: 0,
+        },
+        start_u: 0,
+        tail: &[],
+        end_u: 0,
+        comp: CompView {
+            source: None,
+            win: &[],
+            win_pos: 0,
+        },
+    };
+}
+
 #[derive(Default)]
 struct CachedBlock {
     coffset: u64,
     next_coffset: u64,
     uncomp_len: usize,
+    /// CRC32 stored in the block trailer.
+    crc: u32,
     last_used: u64,
     valid: bool,
     data: Vec<u8>,
@@ -643,6 +735,10 @@ pub struct BlockStream {
     uoffset: usize,
     block_loaded: bool,
     spill_buf: Vec<u8>,
+    /// Blocks entered while reading the current straddling record (only filled while
+    /// `track_straddle`, i.e. during an extent-reporting scan).
+    straddle: Vec<BlockInfo>,
+    track_straddle: bool,
     decompressor: Option<Decompressor>,
     return_to_tls: bool,
 }
@@ -824,6 +920,8 @@ impl BlockStream {
             uoffset: 0,
             block_loaded: false,
             spill_buf: Vec::with_capacity(4096),
+            straddle: Vec::new(),
+            track_straddle: false,
             decompressor: Some(Decompressor::new()),
             return_to_tls: false,
         })
@@ -899,6 +997,8 @@ impl BlockStream {
             uoffset: 0,
             block_loaded: bufs.block_loaded,
             spill_buf: bufs.spill_buf,
+            straddle: Vec::new(),
+            track_straddle: false,
             decompressor: bufs.decompressor,
             return_to_tls: true,
         })
@@ -917,6 +1017,27 @@ impl BlockStream {
     #[inline(always)]
     fn active_uncomp_len(&self) -> usize {
         self.cache[self.active_slot].uncomp_len
+    }
+
+    #[inline(always)]
+    fn active_info(&self) -> BlockInfo {
+        let b = &self.cache[self.active_slot];
+        BlockInfo {
+            coffset: b.coffset,
+            comp_len: (b.next_coffset - b.coffset) as u32,
+            isize: b.uncomp_len,
+            crc: b.crc,
+        }
+    }
+
+    /// Read access to compressed bytes (see [`CompView`]).
+    #[inline(always)]
+    fn comp_view(&self) -> CompView<'_> {
+        CompView {
+            source: Some(&self.source),
+            win: &self.comp_buf[..self.comp_valid.min(self.comp_buf.len())],
+            win_pos: self.comp_file_pos,
+        }
     }
 
     /// Updates the pushed-down 32-byte header [`RecordFilter`].
@@ -1024,9 +1145,24 @@ impl BlockStream {
     where
         F: FnMut(&[u8]) -> io::Result<bool>,
     {
+        self.stream_raw_ext_while::<false, _>(start, end, end_hint_c, |raw, _| f(raw))
+    }
+
+    /// Like [`Self::stream_raw_bytes_while_with_hint`], also passing each record's [`RecExt`].
+    /// With `EXT == false` the extent is a placeholder and no extent bookkeeping is done.
+    pub(crate) fn stream_raw_ext_while<const EXT: bool, F>(
+        &mut self,
+        start: VirtualPosition,
+        end: VirtualPosition,
+        end_hint_c: u64,
+        mut f: F,
+    ) -> io::Result<bool>
+    where
+        F: FnMut(&[u8], &RecExt<'_>) -> io::Result<bool>,
+    {
         let mut started = false;
-        match self.scan_range_core(start, end, end_hint_c, &mut started, |raw| {
-            Ok(if f(raw)? {
+        match self.scan_range_core::<EXT, _>(start, end, end_hint_c, &mut started, |raw, ext| {
+            Ok(if f(raw, ext)? {
                 ControlFlow::Continue(())
             } else {
                 ControlFlow::Break(())
@@ -1052,12 +1188,14 @@ impl BlockStream {
         end: VirtualPosition,
         end_hint_c: u64,
         started: &mut bool,
-        on_record: F,
+        mut on_record: F,
     ) -> io::Result<bool>
     where
         F: FnMut(&[u8]) -> io::Result<ControlFlow<()>>,
     {
-        match self.scan_range_core(start, end, end_hint_c, started, on_record)? {
+        match self
+            .scan_range_core::<false, _>(start, end, end_hint_c, started, |raw, _| on_record(raw))?
+        {
             ScanStop::StoppedByCallback => Ok(true),
             ScanStop::ReachedEnd | ScanStop::Cancelled => Ok(false),
         }
@@ -1084,8 +1222,11 @@ impl BlockStream {
         Ok(got)
     }
 
+    /// Core record scan. With `EXT` the callback also receives each record's [`RecExt`]
+    /// (block-level extent and compressed-byte access); without it the extent is a constant
+    /// placeholder, nothing extra is tracked, and the generated code is the plain scan.
     #[inline]
-    fn scan_range_core<F>(
+    fn scan_range_core<const EXT: bool, F>(
         &mut self,
         start: VirtualPosition,
         end: VirtualPosition,
@@ -1094,8 +1235,9 @@ impl BlockStream {
         mut on_record: F,
     ) -> io::Result<ScanStop>
     where
-        F: FnMut(&[u8]) -> io::Result<ControlFlow<()>>,
+        F: FnMut(&[u8], &RecExt<'_>) -> io::Result<ControlFlow<()>>,
     {
+        self.track_straddle = EXT;
         let end_hint_c = end_hint_c.max(end.compressed()).min(self.file_len);
         if !*started {
             *started = true;
@@ -1265,7 +1407,21 @@ impl BlockStream {
                     return Err(e);
                 }
                 blk_passed += 1;
-                match on_record(rec_slice) {
+                let cb = if EXT {
+                    on_record(
+                        rec_slice,
+                        &RecExt {
+                            first: self.active_info(),
+                            start_u: rec_start - 4,
+                            tail: &[],
+                            end_u: u,
+                            comp: self.comp_view(),
+                        },
+                    )
+                } else {
+                    on_record(rec_slice, &RecExt::NONE)
+                };
+                match cb {
                     Ok(ControlFlow::Continue(())) => {}
                     Ok(ControlFlow::Break(())) => {
                         self.uoffset = u;
@@ -1290,6 +1446,13 @@ impl BlockStream {
                 continue;
             }
 
+            let straddle_first = if EXT {
+                self.straddle.clear();
+                self.active_info()
+            } else {
+                RecExt::NONE.first
+            };
+            let straddle_start_u = self.uoffset;
             let mut bs_buf = [0u8; 4];
             match self.read_exact_across_blocks(&mut bs_buf, end_hint_c) {
                 Ok(true) => {}
@@ -1335,7 +1498,20 @@ impl BlockStream {
                 return Err(e);
             }
             self.pending_passed += 1;
-            let rec_res = on_record(&spill);
+            let rec_res = if EXT {
+                on_record(
+                    &spill,
+                    &RecExt {
+                        first: straddle_first,
+                        start_u: straddle_start_u,
+                        tail: &self.straddle,
+                        end_u: self.uoffset,
+                        comp: self.comp_view(),
+                    },
+                )
+            } else {
+                on_record(&spill, &RecExt::NONE)
+            };
             self.spill_buf = spill;
             match rec_res {
                 Ok(ControlFlow::Continue(())) => {}
@@ -1388,7 +1564,12 @@ impl BlockStream {
             while self.uoffset == self.active_uncomp_len() {
                 let next_c = self.active_next_coffset();
                 match self.load_block_at(next_c, end_hint_c, true)? {
-                    LoadStatus::Loaded => {}
+                    LoadStatus::Loaded => {
+                        if self.track_straddle {
+                            let info = self.active_info();
+                            self.straddle.push(info);
+                        }
+                    }
                     LoadStatus::Cancelled => return Ok(false),
                     LoadStatus::Eof => {
                         return Err(io::Error::new(
@@ -1425,7 +1606,12 @@ impl BlockStream {
             while self.uoffset == self.active_uncomp_len() {
                 let next_c = self.active_next_coffset();
                 match self.load_block_at(next_c, end_hint_c, true)? {
-                    LoadStatus::Loaded => {}
+                    LoadStatus::Loaded => {
+                        if self.track_straddle {
+                            let info = self.active_info();
+                            self.straddle.push(info);
+                        }
+                    }
                     LoadStatus::Cancelled => return Ok(false),
                     LoadStatus::Eof => {
                         return Err(io::Error::new(
@@ -1516,28 +1702,30 @@ impl BlockStream {
             self.ensure_comp_window(coffset, end_hint_c)?;
         }
         let decomp = self.decompressor.get_or_insert_with(Decompressor::new);
-        let (block_total, isize) = match &self.source {
+        let (block_total, isize, crc) = match &self.source {
             #[cfg(unix)]
             BlockSource::Mmap { mapped, .. } => {
                 let slice = &mapped.as_slice()[coffset as usize..];
-                inflate_bgzf_slice(
+                let (bt, isz) = inflate_bgzf_slice(
                     slice,
                     coffset,
                     decomp,
                     &mut self.cache[victim].data,
                     self.verify_crc,
-                )?
+                )?;
+                (bt, isz, trailer_crc(slice, bt))
             }
             BlockSource::File { .. } | BlockSource::Custom { .. } => {
                 let buf_off = (coffset - self.comp_file_pos) as usize;
                 let slice = &self.comp_buf[buf_off..self.comp_valid];
-                inflate_bgzf_slice(
+                let (bt, isz) = inflate_bgzf_slice(
                     slice,
                     coffset,
                     decomp,
                     &mut self.cache[victim].data,
                     self.verify_crc,
-                )?
+                )?;
+                (bt, isz, trailer_crc(slice, bt))
             }
         };
 
@@ -1552,6 +1740,7 @@ impl BlockStream {
         self.cache[victim].coffset = coffset;
         self.cache[victim].next_coffset = coffset + block_total as u64;
         self.cache[victim].uncomp_len = isize;
+        self.cache[victim].crc = crc;
         self.cache[victim].last_used = self.cache_clock;
         self.cache[victim].valid = true;
         self.active_slot = victim;
@@ -1629,6 +1818,13 @@ impl BlockStream {
         self.comp_valid = filled;
         Ok(())
     }
+}
+
+/// The CRC32 field of a (parsed) BGZF frame trailer.
+#[inline(always)]
+fn trailer_crc(frame: &[u8], block_total: usize) -> u32 {
+    let o = block_total - 8;
+    u32::from_le_bytes([frame[o], frame[o + 1], frame[o + 2], frame[o + 3]])
 }
 
 #[inline]

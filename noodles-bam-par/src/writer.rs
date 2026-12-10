@@ -1,11 +1,13 @@
 //! Parallel BGZF block compression and BAM writer with zero-decode raw record passthrough.
 
 use std::{
+    cell::RefCell,
+    collections::VecDeque,
     fmt,
     fs::File,
     io::{self, BufWriter, Write},
     path::Path,
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError, mpsc},
 };
 
 use libdeflater::{CompressionLvl, Compressor, Crc};
@@ -14,6 +16,7 @@ use noodles_sam::{self as sam, alignment::io::Write as _};
 use rayon::prelude::*;
 
 use crate::block_stream::MAX_BGZF_BLOCK_SIZE;
+use crate::stream_reader::{JobResult, PanicPayload, spawn_catching, wait_pool_job};
 
 /// Maximum uncompressed bytes staged into a single BGZF block (`65,280` bytes),
 /// ensuring header (`18B`) + worst-case level-0 DEFLATE payload + trailer (`8B`) fits in `64 KiB`.
@@ -54,6 +57,7 @@ pub(crate) fn parse_compression_level(level: u32) -> io::Result<CompressionLvl> 
     })
 }
 
+/// Compresses `src` into `dst[BGZF_HEADER_SIZE..]` (`dst.len() >= HEADER + bound + TRAILER`).
 #[inline]
 fn compress_payload_with_lvl0_fallback(
     compressor: &mut Compressor,
@@ -95,16 +99,22 @@ fn compress_payload_with_lvl0_fallback(
     Ok(fallback_len)
 }
 
-/// Compresses `src` (`src.len() <= MAX_BGZF_UNCOMPRESSED_SIZE`) into one complete BGZF frame in `dst`.
+/// Compresses `src` (`src.len() <= MAX_BGZF_UNCOMPRESSED_SIZE`) into one complete BGZF frame at
+/// the start of `dst` and returns the frame length.
+///
+/// `dst` is only ever grown, never shrunk or zero-filled per call: keep reusing one buffer and
+/// slice it with the returned length.
 pub(crate) fn compress_bgzf_block(
     compressor: &mut Compressor,
     src: &[u8],
     dst: &mut Vec<u8>,
-) -> io::Result<()> {
+) -> io::Result<usize> {
     if src.is_empty() {
-        dst.clear();
-        dst.extend_from_slice(&BGZF_EOF);
-        return Ok(());
+        if dst.len() < BGZF_EOF.len() {
+            dst.resize(BGZF_EOF.len(), 0);
+        }
+        dst[..BGZF_EOF.len()].copy_from_slice(&BGZF_EOF);
+        return Ok(BGZF_EOF.len());
     }
     if src.len() > MAX_BGZF_UNCOMPRESSED_SIZE {
         return Err(io::Error::new(
@@ -139,12 +149,12 @@ pub(crate) fn compress_bgzf_block(
     let trailer_off = BGZF_HEADER_SIZE + c_len;
     dst[trailer_off..trailer_off + 4].copy_from_slice(&crc.sum().to_le_bytes());
     dst[trailer_off + 4..total].copy_from_slice(&(src.len() as u32).to_le_bytes());
-    dst.truncate(total);
-    Ok(())
+    Ok(total)
 }
 
 /// Compresses an arbitrarily sized `src` slice into `MAX_BGZF_UNCOMPRESSED_SIZE` BGZF blocks
 /// and appends them sequentially into `out`.
+#[cfg(test)]
 pub(crate) fn compress_bgzf_slices(
     compressor: &mut Compressor,
     src: &[u8],
@@ -152,11 +162,124 @@ pub(crate) fn compress_bgzf_slices(
     out: &mut Vec<u8>,
 ) -> io::Result<()> {
     for chunk in src.chunks(MAX_BGZF_UNCOMPRESSED_SIZE) {
-        compress_bgzf_block(compressor, chunk, block_scratch)?;
-        out.extend_from_slice(block_scratch);
+        let n = compress_bgzf_block(compressor, chunk, block_scratch)?;
+        out.extend_from_slice(&block_scratch[..n]);
     }
     Ok(())
 }
+
+thread_local! {
+    /// Idle `libdeflate` compressors of this thread, keyed by compression level.
+    static COMPRESSORS: RefCell<Vec<(u32, Compressor)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Idle compressors cached per thread (one per distinct level in use).
+const MAX_CACHED_COMPRESSORS: usize = 4;
+
+/// Runs `f` with this thread's cached `libdeflate` compressor for `level` (creating it on first
+/// use) instead of building one per Rayon split. The compressor is taken out of the cache while
+/// `f` runs, so a re-entrant call just creates a second one.
+pub(crate) fn with_compressor<R>(
+    level: u32,
+    lvl: CompressionLvl,
+    f: impl FnOnce(&mut Compressor) -> R,
+) -> R {
+    let cached = COMPRESSORS
+        .try_with(|cell| {
+            let mut v = cell.borrow_mut();
+            let i = v.iter().position(|(l, _)| *l == level)?;
+            Some(v.swap_remove(i).1)
+        })
+        .ok()
+        .flatten();
+    let mut compressor = cached.unwrap_or_else(|| Compressor::new(lvl));
+    let out = f(&mut compressor);
+    let _ = COMPRESSORS.try_with(|cell| {
+        let mut v = cell.borrow_mut();
+        if v.len() < MAX_CACHED_COMPRESSORS {
+            v.push((level, compressor));
+        }
+    });
+    out
+}
+
+/// Staged blocks (uncompressed buffers) and their frame buffers while compressed by one pool job.
+struct BatchDone {
+    /// The uncompressed block buffers (returned for recycling).
+    src: Vec<Vec<u8>>,
+    /// One full-length frame buffer per block; `frames[i][..lens[i]]` is the BGZF frame.
+    frames: Vec<Vec<u8>>,
+    lens: Vec<usize>,
+    /// First compression error, if any.
+    err: Option<io::Error>,
+}
+
+/// Test hooks: a staged block containing one of these byte strings makes its batch job panic or
+/// fail (fault injection for the writer's failure latching).
+#[cfg(test)]
+pub(crate) const TEST_PANIC_MARK: &[u8] = b"~~bam-par-test-panic-in-batch~~";
+#[cfg(test)]
+pub(crate) const TEST_ERR_MARK: &[u8] = b"~~bam-par-test-error-in-batch~~";
+
+/// Compresses every block of one batch (an owned pool job; runs on a pool worker).
+fn compress_batch(
+    src: Vec<Vec<u8>>,
+    mut frames: Vec<Vec<u8>>,
+    level: u32,
+    lvl: CompressionLvl,
+) -> BatchDone {
+    #[cfg(test)]
+    let injected = {
+        let has = |m: &[u8]| src.iter().any(|b| b.windows(m.len()).any(|w| w == m));
+        assert!(!has(TEST_PANIC_MARK), "injected batch panic");
+        has(TEST_ERR_MARK)
+    };
+    let mut lens = vec![0usize; src.len()];
+    let res = src
+        .par_iter()
+        .zip(frames.par_iter_mut())
+        .zip(lens.par_iter_mut())
+        .try_for_each(|((s, d), l)| {
+            with_compressor(level, lvl, |c| compress_bgzf_block(c, s, d)).map(|n| *l = n)
+        });
+    #[cfg(test)]
+    let res = if injected {
+        Err(io::Error::other("injected compression error"))
+    } else {
+        res
+    };
+    BatchDone {
+        src,
+        frames,
+        lens,
+        err: res.err(),
+    }
+}
+
+/// Why a writer operation failed: an I/O or compression error, or a panic caught in a pool job
+/// (re-raised on the caller's thread by [`Failure::raise`], except from `Drop`).
+enum Failure {
+    Io(io::Error),
+    Panic(PanicPayload),
+}
+
+impl From<io::Error> for Failure {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl Failure {
+    fn raise(self) -> io::Error {
+        match self {
+            Self::Io(e) => e,
+            Self::Panic(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+}
+
+/// Maximum number of compressed batches in flight (queued or running on the pool) per writer.
+pub(crate) const MAX_INFLIGHT_BATCHES: usize = 4;
 
 /// Builder for configuring a [`ParallelWriter`].
 #[derive(Clone, Debug)]
@@ -165,6 +288,7 @@ pub struct ParallelWriterBuilder {
     threads: Option<usize>,
     thread_pool: Option<Arc<rayon::ThreadPool>>,
     batch_blocks: Option<usize>,
+    recompress: bool,
 }
 
 impl Default for ParallelWriterBuilder {
@@ -181,6 +305,7 @@ impl ParallelWriterBuilder {
             threads: None,
             thread_pool: None,
             batch_blocks: None,
+            recompress: false,
         }
     }
 
@@ -205,10 +330,31 @@ impl ParallelWriterBuilder {
         self
     }
 
-    /// Sets how many `65,280`-byte uncompressed blocks are staged before parallel compression
-    /// (defaults to `max(pool_threads * 2, 16)`).
+    /// Sets how many `65,280`-byte uncompressed blocks are staged per compression batch
+    /// (defaults to `max(pool_threads * 2, 16)`). Up to four batches are compressed in the
+    /// background while the caller keeps encoding.
     pub fn batch_blocks(mut self, batch_blocks: usize) -> Self {
         self.batch_blocks = Some(batch_blocks.max(1));
+        self
+    }
+
+    /// Controls how [`ParallelReader::par_filter_to_writer`](crate::ParallelReader::par_filter_to_writer)
+    /// and [`ParallelReader::par_query_to_writer`](crate::ParallelReader::par_query_to_writer)
+    /// emit input BGZF blocks (default `false`).
+    ///
+    /// With `false` (the default), an input block whose whole uncompressed payload is written,
+    /// contiguously and in order, is copied verbatim to the output instead of being
+    /// inflated-then-deflated again: it is still inflated and CRC-checked, only the deflate is
+    /// skipped. That makes "subset / keep almost everything" jobs much cheaper. Trade-offs: copied
+    /// blocks keep the **input's** compression level and block size rather than this writer's
+    /// [`compression_level`](Self::compression_level), and the output gets one short block at each
+    /// edge of a copied run. Input blocks smaller than 16 KiB and empty blocks are never copied,
+    /// and copying is off when the reader has CRC verification disabled.
+    ///
+    /// Set `true` to always recompress every record at this writer's level (the output then does
+    /// not depend on how the input was blocked).
+    pub fn recompress(mut self, recompress: bool) -> Self {
+        self.recompress = recompress;
         self
     }
 
@@ -242,12 +388,17 @@ impl ParallelWriterBuilder {
             compression_lvl,
             pool,
             batch_blocks,
+            recompress: self.recompress,
             staging: Vec::with_capacity(MAX_BGZF_UNCOMPRESSED_SIZE),
             pending: Vec::with_capacity(batch_blocks),
-            compressed: Vec::with_capacity(batch_blocks),
+            inflight: Mutex::new(VecDeque::with_capacity(MAX_INFLIGHT_BATCHES)),
             free_uncomp: Vec::with_capacity(batch_blocks),
-            record_scratch: Vec::with_capacity(1024),
+            free_frames: Vec::with_capacity(batch_blocks),
+            encoder: bam::io::Writer::from(Vec::with_capacity(1024)),
             bytes_written: 0,
+            copied_blocks: 0,
+            #[cfg(test)]
+            peak_inflight: 0,
             finished: false,
             failed: false,
         })
@@ -267,7 +418,16 @@ impl ParallelWriterBuilder {
 ///
 /// Supports both [`noodles_sam::alignment::io::Write`] / [`Self::write_record`] and zero-decode raw
 /// passthrough via [`Self::write_raw_record`], staging uncompressed BAM records into `65,280`-byte
-/// blocks and compressing batches in parallel while writing blocks strictly in submission order.
+/// blocks. Full batches of blocks are compressed on the Rayon pool in the background (a few
+/// batches in flight, memory bounded) while the caller keeps encoding; finished batches are
+/// written to the sink strictly in submission order, on the caller's thread only, so the sink
+/// needs no `Send` bound.
+///
+/// Because compression and sink I/O are pipelined, a write error (or a compression failure or
+/// panic in a background batch) can surface on a later call instead of the call that staged the
+/// data, or on [`Self::flush`] / [`Self::try_finish`] / [`Self::finish`]; the first error latches
+/// and nothing is written to the sink after it. [`Self::bytes_written`] and [`Self::get_ref`] only
+/// reflect batches already handed to the sink; [`Self::flush`] waits for all of them.
 ///
 /// Call [`Self::finish`] to write the EOF marker and observe errors. Dropping an unfinished writer
 /// still writes the EOF marker on a best-effort basis (errors are ignored), unless the sink already
@@ -298,15 +458,24 @@ pub struct ParallelWriter<W: Write> {
     compression_lvl: CompressionLvl,
     pool: Option<Arc<rayon::ThreadPool>>,
     batch_blocks: usize,
+    recompress: bool,
     staging: Vec<u8>,
+    /// Full uncompressed blocks not yet submitted as a batch.
     pending: Vec<Vec<u8>>,
-    compressed: Vec<Vec<u8>>,
+    /// Receivers of the batches being compressed, oldest first. A `Mutex` (only ever accessed
+    /// through `get_mut`) keeps the writer `Sync` whenever `W` is.
+    inflight: Mutex<VecDeque<mpsc::Receiver<JobResult<BatchDone>>>>,
     free_uncomp: Vec<Vec<u8>>,
-    record_scratch: Vec<u8>,
+    free_frames: Vec<Vec<u8>>,
+    /// Reused for every encoded record, so its internal buffer is allocated once.
+    encoder: bam::io::Writer<Vec<u8>>,
     bytes_written: u64,
+    copied_blocks: u64,
+    #[cfg(test)]
+    peak_inflight: usize,
     finished: bool,
-    /// Set once the sink returned an I/O error: its position is then unknown, so nothing further
-    /// (including the `Drop` finalizer) may be written to it.
+    /// Set once the sink returned an I/O error (its position is then unknown), or a background
+    /// batch failed or panicked: nothing further (including the `Drop` finalizer) may be written.
     failed: bool,
 }
 
@@ -349,10 +518,39 @@ impl<W: Write> ParallelWriter<W> {
         self.compression_level
     }
 
-    /// Returns the total number of compressed bytes written to the underlying sink so far.
+    /// Returns the number of compressed bytes handed to the underlying sink so far (batches still
+    /// being compressed are not counted until [`Self::flush`] or a later write collects them).
     #[inline]
     pub fn bytes_written(&self) -> u64 {
         self.bytes_written
+    }
+
+    /// Returns how many input BGZF blocks [`ParallelReader::par_filter_to_writer`] and
+    /// [`ParallelReader::par_query_to_writer`] copied verbatim into this writer so far
+    /// (see [`ParallelWriterBuilder::recompress`]).
+    ///
+    /// [`ParallelReader::par_filter_to_writer`]: crate::ParallelReader::par_filter_to_writer
+    /// [`ParallelReader::par_query_to_writer`]: crate::ParallelReader::par_query_to_writer
+    #[inline]
+    pub fn copied_blocks(&self) -> u64 {
+        self.copied_blocks
+    }
+
+    #[cfg(test)]
+    pub(crate) fn peak_inflight(&self) -> usize {
+        self.peak_inflight
+    }
+
+    /// Whether the producers may copy input blocks verbatim (see
+    /// [`ParallelWriterBuilder::recompress`]).
+    #[inline]
+    pub(crate) fn passthrough_enabled(&self) -> bool {
+        !self.recompress
+    }
+
+    #[inline]
+    pub(crate) fn add_copied_blocks(&mut self, n: u64) {
+        self.copied_blocks = self.copied_blocks.saturating_add(n);
     }
 
     /// Returns a shared reference to the underlying writer.
@@ -383,18 +581,36 @@ impl<W: Write> ParallelWriter<W> {
         Ok(())
     }
 
-    fn push_staging_block(&mut self) -> io::Result<()> {
-        if self.staging.is_empty() {
-            return Ok(());
-        }
+    #[inline]
+    fn inflight(&mut self) -> &mut VecDeque<mpsc::Receiver<JobResult<BatchDone>>> {
+        self.inflight
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Latches the failure and abandons the batches in flight (their jobs own their buffers and
+    /// just finish; nothing from them is ever written).
+    fn fail(&mut self) {
+        self.failed = true;
+        self.inflight().clear();
+    }
+
+    fn take_staging(&mut self) -> Vec<u8> {
         let next_buf = self
             .free_uncomp
             .pop()
             .unwrap_or_else(|| Vec::with_capacity(MAX_BGZF_UNCOMPRESSED_SIZE));
-        let full = std::mem::replace(&mut self.staging, next_buf);
+        std::mem::replace(&mut self.staging, next_buf)
+    }
+
+    fn push_staging_block(&mut self) -> io::Result<()> {
+        if self.staging.is_empty() {
+            return Ok(());
+        }
+        let full = self.take_staging();
         self.pending.push(full);
         if self.pending.len() >= self.batch_blocks {
-            self.flush_pending_batch()?;
+            self.submit_pending().map_err(Failure::raise)?;
         }
         Ok(())
     }
@@ -416,49 +632,128 @@ impl<W: Write> ParallelWriter<W> {
         Ok(())
     }
 
-    fn flush_pending_batch(&mut self) -> io::Result<()> {
+    /// Spawns the staged blocks as one owned compression job. First makes room (writing the
+    /// oldest finished batch, waiting for it if needed) when [`MAX_INFLIGHT_BATCHES`] are
+    /// already in flight, then writes whatever has already finished without blocking.
+    fn submit_pending(&mut self) -> Result<(), Failure> {
         if self.pending.is_empty() {
             return Ok(());
         }
-        let n = self.pending.len();
-        while self.compressed.len() < n {
-            self.compressed
-                .push(Vec::with_capacity(MAX_BGZF_BLOCK_SIZE));
+        while self.inflight().len() >= MAX_INFLIGHT_BATCHES {
+            self.write_oldest()?;
         }
-        let lvl = self.compression_lvl;
-        let pending = &self.pending;
-        let compressed = &mut self.compressed[..n];
-        let mut work = || {
-            pending
-                .par_iter()
-                .zip(compressed.par_iter_mut())
-                .try_for_each_init(
-                    || Compressor::new(lvl),
-                    |comp, (src, dst)| compress_bgzf_block(comp, src, dst),
-                )
+        let src = std::mem::replace(&mut self.pending, Vec::with_capacity(self.batch_blocks));
+        let frames: Vec<Vec<u8>> = (0..src.len())
+            .map(|_| self.free_frames.pop().unwrap_or_default())
+            .collect();
+        let (level, lvl) = (self.compression_level, self.compression_lvl);
+        let (tx, rx) = mpsc::channel();
+        spawn_catching(self.pool.as_deref(), tx, move || {
+            compress_batch(src, frames, level, lvl)
+        });
+        self.inflight().push_back(rx);
+        #[cfg(test)]
+        {
+            let n = self.inflight().len();
+            self.peak_inflight = self.peak_inflight.max(n);
+        }
+        self.write_ready()
+    }
+
+    /// Writes every already-finished batch at the head of the queue (never blocks).
+    fn write_ready(&mut self) -> Result<(), Failure> {
+        loop {
+            let polled = match self.inflight().front() {
+                None => return Ok(()),
+                Some(rx) => rx.try_recv(),
+            };
+            let result = match polled {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Empty) => return Ok(()),
+                Err(mpsc::TryRecvError::Disconnected) => None,
+            };
+            self.inflight().pop_front();
+            self.accept(result)?;
+        }
+    }
+
+    /// Waits for the oldest batch and writes it.
+    fn write_oldest(&mut self) -> Result<(), Failure> {
+        let Some(rx) = self.inflight().pop_front() else {
+            return Ok(());
         };
-        match self.pool.as_deref() {
-            Some(pool) => pool.install(work)?,
-            None => work()?,
-        }
+        let result = wait_pool_job(self.pool.as_deref(), &rx);
+        self.accept(result)
+    }
 
-        let writer = self
-            .inner
-            .as_mut()
-            .ok_or_else(|| io::Error::other("ParallelWriter missing underlying sink"))?;
-        for blk in &self.compressed[..n] {
-            if let Err(e) = writer.write_all(blk) {
-                self.failed = true;
-                return Err(e);
+    /// Waits for and writes every batch in flight, in order.
+    fn drain_all(&mut self) -> Result<(), Failure> {
+        while !self.inflight().is_empty() {
+            self.write_oldest()?;
+        }
+        Ok(())
+    }
+
+    /// Handles the outcome of the oldest batch: write its frames, or latch the failure.
+    fn accept(&mut self, result: Option<JobResult<BatchDone>>) -> Result<(), Failure> {
+        let done = match result {
+            Some(Ok(done)) => done,
+            Some(Err(payload)) => {
+                self.fail();
+                return Err(Failure::Panic(payload));
             }
-            self.bytes_written = self.bytes_written.saturating_add(blk.len() as u64);
+            None => {
+                self.fail();
+                return Err(
+                    io::Error::other("BGZF compression worker terminated unexpectedly").into(),
+                );
+            }
+        };
+        if let Some(e) = done.err {
+            self.fail();
+            return Err(e.into());
         }
-
-        for mut buf in self.pending.drain(..) {
+        let Some(writer) = self.inner.as_mut() else {
+            self.fail();
+            return Err(io::Error::other("ParallelWriter missing underlying sink").into());
+        };
+        let BatchDone {
+            src, frames, lens, ..
+        } = done;
+        for (frame, &len) in frames.iter().zip(&lens) {
+            if let Err(e) = writer.write_all(&frame[..len]) {
+                self.fail();
+                return Err(e.into());
+            }
+            self.bytes_written = self.bytes_written.saturating_add(len as u64);
+        }
+        for mut buf in src {
             buf.clear();
             if self.free_uncomp.len() < self.batch_blocks {
                 self.free_uncomp.push(buf);
             }
+        }
+        for buf in frames {
+            if self.free_frames.len() < self.batch_blocks {
+                self.free_frames.push(buf);
+            }
+        }
+        Ok(())
+    }
+
+    /// Submits everything staged, waits for all batches in flight and flushes the sink.
+    fn flush_inner(&mut self) -> Result<(), Failure> {
+        if !self.staging.is_empty() {
+            let partial = self.take_staging();
+            self.pending.push(partial);
+        }
+        self.submit_pending()?;
+        self.drain_all()?;
+        if let Some(writer) = self.inner.as_mut()
+            && let Err(e) = writer.flush()
+        {
+            self.fail();
+            return Err(e.into());
         }
         Ok(())
     }
@@ -467,14 +762,7 @@ impl<W: Write> ParallelWriter<W> {
     /// dictionary) and flushes it cleanly to a BGZF block boundary.
     pub fn write_header(&mut self, header: &sam::Header) -> io::Result<()> {
         self.ensure_not_finished()?;
-        self.record_scratch.clear();
-        let mut inner = bam::io::Writer::from(&mut self.record_scratch);
-        inner.write_header(header)?;
-        let header_bytes = std::mem::take(&mut self.record_scratch);
-        let res = self.stage_uncompressed(&header_bytes);
-        self.record_scratch = header_bytes;
-        self.record_scratch.clear();
-        res?;
+        self.encode_and_stage(|enc| enc.write_header(header))?;
         self.flush()
     }
 
@@ -512,21 +800,26 @@ impl<W: Write> ParallelWriter<W> {
         record: &dyn sam::alignment::Record,
     ) -> io::Result<()> {
         self.ensure_not_finished()?;
-        self.record_scratch.clear();
-        let mut inner = bam::io::Writer::from(&mut self.record_scratch);
-        inner.write_alignment_record(header, record)?;
-        let rec_bytes = std::mem::take(&mut self.record_scratch);
-        let res = self.stage_uncompressed(&rec_bytes);
-        self.record_scratch = rec_bytes;
-        self.record_scratch.clear();
+        self.encode_and_stage(|enc| enc.write_alignment_record(header, record))
+    }
+
+    /// Encodes into the reused buffer, then stages the result (nothing is staged if `f` fails).
+    fn encode_and_stage(
+        &mut self,
+        f: impl FnOnce(&mut bam::io::Writer<Vec<u8>>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut enc = std::mem::replace(&mut self.encoder, bam::io::Writer::from(Vec::new()));
+        enc.get_mut().clear();
+        let res = f(&mut enc).and_then(|()| self.stage_uncompressed(enc.get_ref()));
+        self.encoder = enc;
         res
     }
 
-    /// Flushes any staged uncompressed records, then writes pre-compressed BGZF block bytes
-    /// directly to the underlying sink.
+    /// Flushes any staged uncompressed records (waiting for every batch in flight, in order), then
+    /// writes pre-compressed BGZF block bytes directly to the underlying sink.
     pub fn write_compressed_bytes(&mut self, bgzf_bytes: &[u8]) -> io::Result<()> {
         self.ensure_not_finished()?;
-        if !self.staging.is_empty() || !self.pending.is_empty() {
+        if !self.staging.is_empty() || !self.pending.is_empty() || !self.inflight().is_empty() {
             self.flush()?;
         }
         if !bgzf_bytes.is_empty() {
@@ -547,47 +840,38 @@ impl<W: Write> ParallelWriter<W> {
     /// parallel producers): further writes return an error, `finish` fails, and `Drop` does not
     /// append the BGZF EOF marker. Uses the same latch as a sink I/O error.
     pub(crate) fn mark_failed(&mut self) {
-        self.failed = true;
+        self.fail();
     }
 
-    /// Compresses all staged records in parallel and flushes them to the underlying writer.
+    /// Compresses all staged records, waits for every batch in flight and flushes them (in order)
+    /// to the underlying writer.
     pub fn flush(&mut self) -> io::Result<()> {
         self.ensure_not_finished()?;
-        if !self.staging.is_empty() {
-            let next_buf = self
-                .free_uncomp
-                .pop()
-                .unwrap_or_else(|| Vec::with_capacity(MAX_BGZF_UNCOMPRESSED_SIZE));
-            let partial = std::mem::replace(&mut self.staging, next_buf);
-            self.pending.push(partial);
-        }
-        self.flush_pending_batch()?;
-        if let Some(writer) = self.inner.as_mut()
-            && let Err(e) = writer.flush()
-        {
-            self.failed = true;
-            return Err(e);
-        }
-        Ok(())
+        self.flush_inner().map_err(Failure::raise)
     }
 
-    /// Flushes all staged records and appends the 28-byte BGZF EOF marker (idempotent).
-    pub fn try_finish(&mut self) -> io::Result<()> {
+    fn try_finish_inner(&mut self) -> Result<(), Failure> {
         if self.finished {
             return Ok(());
         }
-        self.flush()?;
+        self.ensure_not_finished()?;
+        self.flush_inner()?;
         let writer = self
             .inner
             .as_mut()
             .ok_or_else(|| io::Error::other("ParallelWriter missing underlying sink"))?;
         if let Err(e) = writer.write_all(&BGZF_EOF).and_then(|()| writer.flush()) {
-            self.failed = true;
-            return Err(e);
+            self.fail();
+            return Err(e.into());
         }
         self.bytes_written = self.bytes_written.saturating_add(BGZF_EOF.len() as u64);
         self.finished = true;
         Ok(())
+    }
+
+    /// Flushes all staged records and appends the 28-byte BGZF EOF marker (idempotent).
+    pub fn try_finish(&mut self) -> io::Result<()> {
+        self.try_finish_inner().map_err(Failure::raise)
     }
 
     /// Finishes the BAM stream (writing the BGZF EOF marker) and returns the underlying writer.
@@ -619,9 +903,10 @@ impl<W: Write> sam::alignment::io::Write for ParallelWriter<W> {
 
 impl<W: Write> Drop for ParallelWriter<W> {
     fn drop(&mut self) {
-        // While unwinding the output is incomplete: never seal it with an EOF marker.
+        // While unwinding the output is incomplete: never seal it with an EOF marker. A panic
+        // payload from a background batch is dropped here rather than re-raised.
         if !self.finished && !self.failed && self.inner.is_some() && !std::thread::panicking() {
-            let _ = self.try_finish();
+            let _ = self.try_finish_inner();
         }
     }
 }
