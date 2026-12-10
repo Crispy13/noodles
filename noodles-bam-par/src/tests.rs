@@ -3038,8 +3038,8 @@ fn oracle_pileup_window(
     oracle_pileup_window_impl(records, win_start, win_end, config, Some(&kept))
 }
 
-/// Column oracle for the legacy per-column cap (`active.len() < max_depth`), which the site-mode
-/// and multi-BAM pileups still apply (stages 3b / 4 move them to htslib semantics).
+/// Column oracle for the legacy per-column cap (`active.len() < max_depth`), which the multi-BAM
+/// pileups still apply (stage 4 moves them to htslib semantics).
 fn oracle_pileup_window_legacy_cap(
     records: &[RecordBuf],
     win_start: usize,
@@ -4084,27 +4084,6 @@ fn test_oracle_par_pileup_sites_parity() -> io::Result<()> {
             .plan_config(pcfg)
             .build()?;
 
-        let parts = par.par_pileup_sites(&site_regions, cfg, Vec::new, |acc, col| {
-            assert!(
-                target_mask[col.pos()],
-                "par_pileup_sites emitted non-target pos {}",
-                col.pos()
-            );
-            acc.push(OracleWindowCol {
-                pos: col.pos(),
-                segments: collect_col_segments(&col),
-            });
-            Ok(())
-        })?;
-        let got: Vec<OracleWindowCol> = parts.into_iter().flatten().collect();
-        for w in got.windows(2) {
-            assert!(
-                w[0].pos < w[1].pos,
-                "duplicate or unsorted site {}",
-                w[0].pos
-            );
-        }
-
         let filtered_records: Vec<RecordBuf> = records
             .iter()
             .filter(|r| {
@@ -4118,34 +4097,56 @@ fn test_oracle_par_pileup_sites_parity() -> io::Result<()> {
             })
             .cloned()
             .collect();
-        let exp_all = oracle_pileup_window_legacy_cap(&filtered_records, 1, contig_len, cfg);
-        let expected: Vec<OracleWindowCol> = (1..=contig_len)
-            .filter(|&p| target_mask[p])
-            .filter_map(|p| {
-                let segs = exp_all.get(&p).cloned().unwrap_or_default();
-                if !segs.is_empty() || !skip_empty {
-                    Some(OracleWindowCol {
-                        pos: p,
-                        segments: segs,
-                    })
-                } else {
-                    None
-                }
-            })
-            .collect();
-        assert_eq!(got, expected, "par_pileup_sites trial {trial} mismatch");
 
-        // Also exercise tight `max_depth` caps cleanly.
-        let capped_cfg = cfg.with_max_depth([1, 2, 3][trial % 3]);
-        let _ = par.par_pileup_sites(
-            &site_regions,
-            capped_cfg,
-            || (),
-            |_, col| {
-                assert!(col.depth() <= capped_cfg.max_depth);
+        // Default-ish depth and tight `max_depth` caps: the htslib `bam_plp` oracle over the
+        // whole contig, restricted to the target positions.
+        for cfg in [
+            cfg,
+            cfg.with_max_depth([1, 2, 3][trial % 3]),
+            cfg.with_max_depth(0),
+        ] {
+            let parts = par.par_pileup_sites(&site_regions, cfg, Vec::new, |acc, col| {
+                assert!(
+                    target_mask[col.pos()],
+                    "par_pileup_sites emitted non-target pos {}",
+                    col.pos()
+                );
+                acc.push(OracleWindowCol {
+                    pos: col.pos(),
+                    segments: collect_col_segments(&col),
+                });
                 Ok(())
-            },
-        )?;
+            })?;
+            let got: Vec<OracleWindowCol> = parts.into_iter().flatten().collect();
+            for w in got.windows(2) {
+                assert!(
+                    w[0].pos < w[1].pos,
+                    "duplicate or unsorted site {}",
+                    w[0].pos
+                );
+            }
+
+            let exp_all = oracle_pileup_window(&filtered_records, 1, contig_len, cfg);
+            let expected: Vec<OracleWindowCol> = (1..=contig_len)
+                .filter(|&p| target_mask[p])
+                .filter_map(|p| {
+                    let segs = exp_all.get(&p).cloned().unwrap_or_default();
+                    if !segs.is_empty() || !skip_empty {
+                        Some(OracleWindowCol {
+                            pos: p,
+                            segments: segs,
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            assert_eq!(
+                got, expected,
+                "par_pileup_sites trial {trial} max_depth {} mismatch",
+                cfg.max_depth
+            );
+        }
     }
 
     Ok(())
@@ -17116,12 +17117,12 @@ mod pileup_admission_windows {
     use noodles_bam::Index as BamIndex;
     use std::{collections::HashMap, sync::Mutex};
 
-    const LENS: [usize; 4] = [150_000, 90_000, 60_000, 30_000];
-    const FNV: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV_P: u64 = 0x0000_0100_0000_01b3;
-    const DEPTHS: [usize; 6] = [0, 1, 5, 50, 8000, usize::MAX];
+    pub(super) const LENS: [usize; 4] = [150_000, 90_000, 60_000, 30_000];
+    pub(super) const FNV: u64 = 0xcbf2_9ce4_8422_2325;
+    pub(super) const FNV_P: u64 = 0x0000_0100_0000_01b3;
+    pub(super) const DEPTHS: [usize; 6] = [0, 1, 5, 50, 8000, usize::MAX];
 
-    fn scaled<T>(release: T, debug: T) -> T {
+    pub(super) fn scaled<T>(release: T, debug: T) -> T {
         if cfg!(debug_assertions) {
             debug
         } else {
@@ -17129,11 +17130,11 @@ mod pileup_admission_windows {
         }
     }
 
-    fn full_matrix() -> bool {
+    pub(super) fn full_matrix() -> bool {
         std::env::var("NOODLES_BAM_PAR_FULL_MATRIX").is_ok_and(|v| v == "1")
     }
 
-    fn matrix_seed() -> u64 {
+    pub(super) fn matrix_seed() -> u64 {
         let seed = std::env::var("NOODLES_BAM_PAR_MATRIX_SEED")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -17150,21 +17151,21 @@ mod pileup_admission_windows {
     // Synthetic reads
     // ---------------------------------------------------------------------------------------
 
-    type Cigar = Vec<(Kind, usize)>;
+    pub(super) type Cigar = Vec<(Kind, usize)>;
 
     #[derive(Clone, Debug)]
-    struct Fx {
-        tid: Option<usize>,
-        pos0: usize,
-        flag: u16,
-        cigar: Cigar,
+    pub(super) struct Fx {
+        pub(super) tid: Option<usize>,
+        pub(super) pos0: usize,
+        pub(super) flag: u16,
+        pub(super) cigar: Cigar,
     }
 
-    fn m(n: usize) -> Cigar {
+    pub(super) fn m(n: usize) -> Cigar {
         vec![(Kind::Match, n)]
     }
 
-    fn zero_span(rng: &mut TestRng) -> Cigar {
+    pub(super) fn zero_span(rng: &mut TestRng) -> Cigar {
         match rng.gen_range(3) {
             0 => vec![],
             1 => vec![(Kind::SoftClip, 10)],
@@ -17173,7 +17174,7 @@ mod pileup_admission_windows {
     }
 
     /// Short-read CIGARs (reference span <= 150 when `short`, up to 250 otherwise).
-    fn varied(rng: &mut TestRng, short: bool) -> Cigar {
+    pub(super) fn varied(rng: &mut TestRng, short: bool) -> Cigar {
         match rng.gen_range(6) {
             0 => m(60),
             1 => vec![(Kind::SoftClip, 5), (Kind::Match, 50)],
@@ -17191,7 +17192,7 @@ mod pileup_admission_windows {
 
     /// Mostly plain flags, ~15% rejected by `RecordFilter::mapped_primary` (secondary, duplicate,
     /// QC-fail, supplementary).
-    fn flag_mix(rng: &mut TestRng) -> u16 {
+    pub(super) fn flag_mix(rng: &mut TestRng) -> u16 {
         match rng.gen_range(24) {
             0 => 1024,
             1 => 256,
@@ -17202,7 +17203,7 @@ mod pileup_admission_windows {
         }
     }
 
-    fn push(v: &mut Vec<Fx>, tid: usize, pos0: usize, flag: u16, cigar: Cigar) {
+    pub(super) fn push(v: &mut Vec<Fx>, tid: usize, pos0: usize, flag: u16, cigar: Cigar) {
         v.push(Fx {
             tid: Some(tid),
             pos0,
@@ -17214,7 +17215,7 @@ mod pileup_admission_windows {
     /// `n` reads at one start with the filter/zero-span/unmapped mix; the first read is
     /// `first_zero_span` (zero reference span) when asked, so the first *kept* read at the start
     /// has no span.
-    fn pile(
+    pub(super) fn pile(
         v: &mut Vec<Fx>,
         rng: &mut TestRng,
         tid: usize,
@@ -17243,7 +17244,7 @@ mod pileup_admission_windows {
 
     /// Deep piles, long reads, leaf-boundary reads, gaps, zero-span / unmapped / filtered reads on
     /// 3 contigs plus an empty fourth contig and trailing unplaced reads.
-    fn deep_reads(rng: &mut TestRng) -> Vec<Fx> {
+    pub(super) fn deep_reads(rng: &mut TestRng) -> Vec<Fx> {
         let mut v = Vec::new();
 
         // Contig 0: the `tid 0 / pos 0` iterator quirk. Mapped, placed-unmapped, zero-span at 0.
@@ -17372,7 +17373,7 @@ mod pileup_admission_windows {
 
     /// 30x of ~100 bp reads on three contigs (all reads <= 150 bp, ~5% filtered, a few zero-span
     /// and placed-unmapped reads).
-    fn short30x_reads(rng: &mut TestRng) -> Vec<Fx> {
+    pub(super) fn short30x_reads(rng: &mut TestRng) -> Vec<Fx> {
         let mut v = Vec::new();
         let lens = [
             scaled(60_000, 20_000),
@@ -17401,7 +17402,7 @@ mod pileup_admission_windows {
         v
     }
 
-    fn header() -> sam::Header {
+    pub(super) fn header() -> sam::Header {
         let mut hdr_map = Map::<SamHeaderRecord>::default();
         hdr_map
             .other_fields_mut()
@@ -17416,7 +17417,7 @@ mod pileup_admission_windows {
         b.build()
     }
 
-    fn ref_span(cigar: &Cigar) -> usize {
+    pub(super) fn ref_span(cigar: &Cigar) -> usize {
         cigar
             .iter()
             .filter(|(k, _)| {
@@ -17433,7 +17434,7 @@ mod pileup_admission_windows {
             .sum()
     }
 
-    fn to_record(i: usize, f: &Fx, rng: &mut TestRng) -> RecordBuf {
+    pub(super) fn to_record(i: usize, f: &Fx, rng: &mut TestRng) -> RecordBuf {
         let qlen = if f.cigar.is_empty() {
             6
         } else {
@@ -17473,7 +17474,7 @@ mod pileup_admission_windows {
     // Fixture: one BAM, BAI + CSI(14) + CSI(12) built from the true spans (htslib semantics)
     // ---------------------------------------------------------------------------------------
 
-    fn build_indexes(bam: &Path, fxs: &[Fx]) -> io::Result<[Arc<BamIndex>; 3]> {
+    pub(super) fn build_indexes(bam: &Path, fxs: &[Fx]) -> io::Result<[Arc<BamIndex>; 3]> {
         let mut reader = File::open(bam).map(noodles_bam::io::Reader::new)?;
         let hdr = reader.read_header()?;
         let n_ref = hdr.reference_sequences().len();
@@ -17569,7 +17570,7 @@ mod pileup_admission_windows {
         ])
     }
 
-    fn filter_of(id: u8) -> RecordFilter {
+    pub(super) fn filter_of(id: u8) -> RecordFilter {
         if id == 0 {
             RecordFilter::all()
         } else {
@@ -17578,15 +17579,15 @@ mod pileup_admission_windows {
     }
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    struct ColSig {
-        tid: u32,
-        pos: u32,
-        depth: u32,
-        hash: u64,
+    pub(super) struct ColSig {
+        pub(super) tid: u32,
+        pub(super) pos: u32,
+        pub(super) depth: u32,
+        pub(super) hash: u64,
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn seg_hash(
+    pub(super) fn seg_hash(
         name: &[u8],
         qpos: Option<usize>,
         base: Option<u8>,
@@ -17620,11 +17621,11 @@ mod pileup_admission_windows {
         h
     }
 
-    fn fold(h: u64, seg: u64) -> u64 {
+    pub(super) fn fold(h: u64, seg: u64) -> u64 {
         (h ^ seg).wrapping_mul(FNV_P).rotate_left(17)
     }
 
-    fn col_sig(col: &crate::PileupColumn<'_>) -> ColSig {
+    pub(super) fn col_sig(col: &crate::PileupColumn<'_>) -> ColSig {
         let mut h = FNV;
         let mut ins = Vec::new();
         for s in col.segments() {
@@ -17652,27 +17653,27 @@ mod pileup_admission_windows {
     }
 
     /// What one read adds to one column: its segment hash (and what `min_base_quality` needs).
-    struct Contrib {
-        pos: u32,
-        hash: u64,
-        qual: Option<u8>,
-        del_or_skip: bool,
+    pub(super) struct Contrib {
+        pub(super) pos: u32,
+        pub(super) hash: u64,
+        pub(super) qual: Option<u8>,
+        pub(super) del_or_skip: bool,
     }
 
     /// `(filter id, max_depth, min_base_quality)` -> expected columns.
-    type ExpectedCache = HashMap<(u8, usize, u8), Arc<Vec<ColSig>>>;
+    pub(super) type ExpectedCache = HashMap<(u8, usize, u8), Arc<Vec<ColSig>>>;
 
-    struct Scn {
-        recs: Vec<RecordBuf>,
-        fix: TempBamFixture,
-        idx: [Arc<BamIndex>; 3],
+    pub(super) struct Scn {
+        pub(super) recs: Vec<RecordBuf>,
+        pub(super) fix: TempBamFixture,
+        pub(super) idx: [Arc<BamIndex>; 3],
         /// `build_oracle_columns` of each read on its own, computed once.
-        contribs: std::sync::OnceLock<Vec<Vec<Contrib>>>,
-        exp: Mutex<ExpectedCache>,
+        pub(super) contribs: std::sync::OnceLock<Vec<Vec<Contrib>>>,
+        pub(super) exp: Mutex<ExpectedCache>,
     }
 
     impl Scn {
-        fn build(mut fxs: Vec<Fx>, seed: u64) -> Scn {
+        pub(super) fn build(mut fxs: Vec<Fx>, seed: u64) -> Scn {
             fxs.sort_by_key(|f| (f.tid.unwrap_or(usize::MAX), f.pos0));
             let mut rng = TestRng::new(seed);
             let recs: Vec<RecordBuf> = fxs
@@ -17692,7 +17693,12 @@ mod pileup_admission_windows {
         }
 
         /// Full-contig expected columns (non-empty only), sorted by `(tid, pos)`.
-        fn expected(&self, filter_id: u8, max_depth: usize, min_bq: u8) -> Arc<Vec<ColSig>> {
+        pub(super) fn expected(
+            &self,
+            filter_id: u8,
+            max_depth: usize,
+            min_bq: u8,
+        ) -> Arc<Vec<ColSig>> {
             let key = (filter_id, max_depth.min(i32::MAX as usize), min_bq);
             if let Some(v) = self.exp.lock().unwrap().get(&key) {
                 return v.clone();
@@ -17786,21 +17792,21 @@ mod pileup_admission_windows {
 
     /// 1-based inclusive region on contig `tid`.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    struct Spec {
-        tid: usize,
-        start: usize,
-        end: usize,
+    pub(super) struct Spec {
+        pub(super) tid: usize,
+        pub(super) start: usize,
+        pub(super) end: usize,
     }
 
     impl Spec {
-        fn new(tid: usize, start: usize, end: usize) -> Spec {
+        pub(super) fn new(tid: usize, start: usize, end: usize) -> Spec {
             Spec {
                 tid,
                 start: start.max(1),
                 end: end.min(LENS[tid]).max(start.max(1)),
             }
         }
-        fn region(&self) -> Region {
+        pub(super) fn region(&self) -> Region {
             Region::new(
                 format!("c{}", self.tid),
                 Position::try_from(self.start).unwrap()..=Position::try_from(self.end).unwrap(),
@@ -17808,14 +17814,14 @@ mod pileup_admission_windows {
         }
     }
 
-    fn whole_contigs() -> Vec<Spec> {
+    pub(super) fn whole_contigs() -> Vec<Spec> {
         (0..4).map(|t| Spec::new(t, 1, LENS[t])).collect()
     }
 
     /// Regions whose starts sit at `leaf start + {0, 1, 2, 1023, 1024, 1025}` for 2^14 and 2^12
     /// leaves (a read of <= 1023 bp that starts before the leaf can reach the first column only
     /// when the start is within a read length of the leaf start).
-    fn leaf_offset_regions(rng: &mut TestRng, tid: usize, n: usize) -> Vec<Spec> {
+    pub(super) fn leaf_offset_regions(rng: &mut TestRng, tid: usize, n: usize) -> Vec<Spec> {
         let mut v = Vec::new();
         // All six offsets on one fixed leaf, so every run covers each of them.
         for off in [0usize, 1, 2, 1023, 1024, 1025] {
@@ -17836,7 +17842,7 @@ mod pileup_admission_windows {
         v
     }
 
-    fn mixed_regions(rng: &mut TestRng, n: usize) -> Vec<Spec> {
+    pub(super) fn mixed_regions(rng: &mut TestRng, n: usize) -> Vec<Spec> {
         let mut v = Vec::new();
         for _ in 0..n {
             let tid = rng.gen_range(4);
@@ -17848,7 +17854,7 @@ mod pileup_admission_windows {
     }
 
     /// Merged per-contig 1-based inclusive intervals of `specs` (what the planner covers).
-    fn union(specs: &[Spec]) -> Vec<Vec<(usize, usize)>> {
+    pub(super) fn union(specs: &[Spec]) -> Vec<Vec<(usize, usize)>> {
         let mut per: Vec<Vec<(usize, usize)>> = vec![Vec::new(); LENS.len()];
         for s in specs {
             per[s.tid].push((s.start, s.end));
@@ -17868,7 +17874,7 @@ mod pileup_admission_windows {
     }
 
     /// Expected columns inside `specs`; with `skip_empty == false` empty columns are materialised.
-    fn restrict(full: &[ColSig], specs: &[Spec], skip_empty: bool) -> Vec<ColSig> {
+    pub(super) fn restrict(full: &[ColSig], specs: &[Spec], skip_empty: bool) -> Vec<ColSig> {
         let mut out = Vec::new();
         for (tid, ivs) in union(specs).into_iter().enumerate() {
             for (s, e) in ivs {
@@ -17901,7 +17907,7 @@ mod pileup_admission_windows {
     // ---------------------------------------------------------------------------------------
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    enum Api {
+    pub(super) enum Api {
         Windows,
         WindowsFold,
         ForEach,
@@ -17915,7 +17921,7 @@ mod pileup_admission_windows {
         ParPileupReduce,
     }
 
-    const APIS: [Api; 11] = [
+    pub(super) const APIS: [Api; 11] = [
         Api::Windows,
         Api::WindowsFold,
         Api::ForEach,
@@ -17931,7 +17937,7 @@ mod pileup_admission_windows {
 
     impl Api {
         /// `par_pileup*` take one region.
-        fn single(self) -> bool {
+        pub(super) fn single(self) -> bool {
             matches!(
                 self,
                 Api::ParPileup
@@ -17942,7 +17948,7 @@ mod pileup_admission_windows {
             )
         }
         /// Results arrive in genomic order (the others are per-worker / unordered).
-        fn ordered(self) -> bool {
+        pub(super) fn ordered(self) -> bool {
             !matches!(
                 self,
                 Api::WindowsFold | Api::ForEach | Api::ParPileup | Api::ParPileupWith
@@ -17951,23 +17957,23 @@ mod pileup_admission_windows {
     }
 
     #[derive(Clone, Debug)]
-    struct Cfg {
-        max_depth: usize,
-        threads: usize,
-        chunk: u64,
-        max_win: Option<usize>,
-        halo: usize,
-        io: IoMode,
-        idx: usize,
-        filter: u8,
-        api: Api,
-        rset: usize,
-        min_bq: u8,
-        skip_empty: bool,
+    pub(super) struct Cfg {
+        pub(super) max_depth: usize,
+        pub(super) threads: usize,
+        pub(super) chunk: u64,
+        pub(super) max_win: Option<usize>,
+        pub(super) halo: usize,
+        pub(super) io: IoMode,
+        pub(super) idx: usize,
+        pub(super) filter: u8,
+        pub(super) api: Api,
+        pub(super) rset: usize,
+        pub(super) min_bq: u8,
+        pub(super) skip_empty: bool,
     }
 
     impl Cfg {
-        fn base(max_depth: usize) -> Cfg {
+        pub(super) fn base(max_depth: usize) -> Cfg {
             Cfg {
                 max_depth,
                 threads: 2,
@@ -17985,15 +17991,15 @@ mod pileup_admission_windows {
         }
     }
 
-    struct Run {
-        sigs: Vec<ColSig>,
-        restarts: u64,
-        restart_bytes: u64,
+    pub(super) struct Run {
+        pub(super) sigs: Vec<ColSig>,
+        pub(super) restarts: u64,
+        pub(super) restart_bytes: u64,
         /// Number of windows (only for [`Api::Windows`]).
-        windows: usize,
+        pub(super) windows: usize,
     }
 
-    fn run_cfg(
+    pub(super) fn run_cfg(
         scn: &Scn,
         cfg: &Cfg,
         specs: &[Spec],
@@ -18117,7 +18123,12 @@ mod pileup_admission_windows {
     }
 
     /// Every column of `exp` exactly once; in order if `ordered`.
-    fn check(mut got: Vec<ColSig>, exp: &[ColSig], ordered: bool, what: &dyn Fn() -> String) {
+    pub(super) fn check(
+        mut got: Vec<ColSig>,
+        exp: &[ColSig],
+        ordered: bool,
+        what: &dyn Fn() -> String,
+    ) {
         if !ordered {
             got.sort_by_key(|c| (c.tid, c.pos));
         }
@@ -18138,7 +18149,7 @@ mod pileup_admission_windows {
     }
 
     /// Runs `cfg` and compares with the oracle; returns the run (for restart assertions).
-    fn run_and_check(
+    pub(super) fn run_and_check(
         scn: &Scn,
         rsets: &[Vec<Spec>],
         cfg: &Cfg,
@@ -18159,11 +18170,11 @@ mod pileup_admission_windows {
         run
     }
 
-    const CHUNKS: [u64; 4] = [256, 4 * 1024, 64 * 1024, 4 * 1024 * 1024];
-    const MAX_WINS: [Option<usize>; 3] = [None, Some(997), Some(20_000)];
-    const THREADS: [usize; 3] = [1, 2, 8];
+    pub(super) const CHUNKS: [u64; 4] = [256, 4 * 1024, 64 * 1024, 4 * 1024 * 1024];
+    pub(super) const MAX_WINS: [Option<usize>; 3] = [None, Some(997), Some(20_000)];
+    pub(super) const THREADS: [usize; 3] = [1, 2, 8];
 
-    fn random_cfg(rng: &mut TestRng, n_rsets: usize) -> Cfg {
+    pub(super) fn random_cfg(rng: &mut TestRng, n_rsets: usize) -> Cfg {
         Cfg {
             max_depth: DEPTHS[rng.gen_range(DEPTHS.len())],
             threads: THREADS[rng.gen_range(3)],
@@ -18183,7 +18194,7 @@ mod pileup_admission_windows {
     /// The matrix: anchors (every `max_depth` on the leaf-offset regions) plus a random sample, or
     /// the full cartesian product of depth x threads x chunk x max_window x halo (432) with the
     /// remaining dimensions (api, index, io, filter, region list) rotated pseudo-randomly.
-    fn matrix(n_rsets: usize, sample: usize) -> Vec<Cfg> {
+    pub(super) fn matrix(n_rsets: usize, sample: usize) -> Vec<Cfg> {
         let mut rng = TestRng::new(matrix_seed());
         let mut cfgs = Vec::new();
         for (i, d) in DEPTHS.iter().enumerate() {
@@ -18220,7 +18231,7 @@ mod pileup_admission_windows {
         cfgs
     }
 
-    fn deep_scn() -> (Scn, Vec<Vec<Spec>>) {
+    pub(super) fn deep_scn() -> (Scn, Vec<Vec<Spec>>) {
         let mut rng = TestRng::new(0x5EED_0003);
         let scn = Scn::build(deep_reads(&mut rng), 0xABCD_1234);
         let mut rng = TestRng::new(0x0B0E_0001);
@@ -18242,7 +18253,7 @@ mod pileup_admission_windows {
         (scn, rsets)
     }
 
-    fn short_scn() -> (Scn, Vec<Vec<Spec>>) {
+    pub(super) fn short_scn() -> (Scn, Vec<Vec<Spec>>) {
         let mut rng = TestRng::new(0x5407_0030);
         let scn = Scn::build(short30x_reads(&mut rng), 0x1357_9BDF);
         let mut rng = TestRng::new(0x0B0E_0002);
@@ -18611,5 +18622,977 @@ mod pileup_admission_windows {
         assert!(!b.is_certain(9) && b.is_certain(10));
         b.begin_contig(0, Complete::All);
         assert!(b.is_certain(0));
+    }
+}
+
+// =============================================================================================
+// Stage 3b: htslib-exact `max_depth` admission in the site-mode single-BAM pileup
+// (`par_pileup_sites`, `par_pileup_sites_fold`).
+//
+// Same oracle and fixtures as `pileup_admission_windows`: the whole-contig filtered, mapped reads
+// in file order go through `HtsPlpSim`; the expected columns are restricted to the site positions.
+// Every API / task-batching / thread / index configuration must reproduce them exactly, once per
+// site column.
+//
+// `NOODLES_BAM_PAR_FULL_MATRIX=1` runs the full cartesian matrix (release builds; debug builds run
+// a larger sample), `NOODLES_BAM_PAR_MATRIX_SEED=<u64>` replays a sample (the seed is printed).
+// =============================================================================================
+mod pileup_admission_sites {
+    use super::pileup_admission_windows::{
+        ColSig, DEPTHS, Scn, Spec, THREADS, col_sig, deep_reads, filter_of, full_matrix, m,
+        matrix_seed, mixed_regions, push, restrict, scaled, short30x_reads, varied,
+    };
+    use super::*;
+    use crate::planner::{merge_bgzf_chunks, plan_sites_for_pileup, query_index_fast};
+    use noodles_bam::Index as BamIndex;
+
+    const CHUNKS: [u64; 4] = [256, 4 * 1024, 64 * 1024, 4 * 1024 * 1024];
+    const MAX_TARGETS: [Option<usize>; 4] = [None, Some(1), Some(3), Some(50)];
+
+    // ---------------------------------------------------------------------------------------
+    // Site layouts
+    // ---------------------------------------------------------------------------------------
+
+    fn site(tid: usize, pos1: usize) -> Spec {
+        Spec::new(tid, pos1, pos1)
+    }
+
+    /// Where reads exist on each contig of the deep fixture (1-based upper bound for random sites).
+    const READ_HI: [usize; 4] = [110_000, 85_000, 55_000, 29_000];
+
+    fn single_bp_sites(rng: &mut TestRng, n: usize) -> Vec<Spec> {
+        (0..n)
+            .map(|_| {
+                let tid = rng.gen_range(4);
+                site(tid, 1 + rng.gen_range(READ_HI[tid]))
+            })
+            .collect()
+    }
+
+    fn short_intervals(rng: &mut TestRng, n: usize) -> Vec<Spec> {
+        (0..n)
+            .map(|_| {
+                let tid = rng.gen_range(4);
+                let start = 1 + rng.gen_range(READ_HI[tid]);
+                Spec::new(tid, start, start + 1 + rng.gen_range(60))
+            })
+            .collect()
+    }
+
+    /// Dense clusters inside the deep piles (66,037 with 20k reads, the d-1..d+2 piles at
+    /// 104,001.., the contig-1 piles) with single bp sites 2 bp apart plus short intervals.
+    fn pile_clusters() -> Vec<Spec> {
+        let mut v = Vec::new();
+        for p in (66_020..66_130).step_by(3) {
+            v.push(site(0, p));
+        }
+        for j in 0..9 {
+            let base = 104_001 + 1_500 * j;
+            for p in (base..base + 40).step_by(2) {
+                v.push(site(0, p));
+            }
+            v.push(Spec::new(0, base + 50, base + 80));
+        }
+        for p in (70_001..70_030).step_by(2) {
+            v.push(site(1, p));
+        }
+        for p in (72_001..72_030).step_by(2) {
+            v.push(site(1, p));
+        }
+        v
+    }
+
+    /// Sites at `leaf start + {0, 1, 2, 100, 1023, 1024}` (1-based: `+ 1`) for 2^14 and 2^12 leaves,
+    /// plus the last base of the previous leaf and the second base of the next one (adjacent leaves
+    /// of separate queries).
+    fn leaf_offset_sites() -> Vec<Spec> {
+        let mut v = Vec::new();
+        for (shift, ks) in [
+            (14usize, vec![1usize, 2, 3, 5, 8]),
+            (12, vec![1, 3, 9, 20, 30]),
+        ] {
+            for k in ks {
+                let y = k << shift;
+                for off in [0usize, 1, 2, 100, 1023, 1024] {
+                    v.push(site(0, y + off + 1));
+                }
+                v.push(site(0, y));
+                v.push(site(0, y + 2));
+            }
+        }
+        for k in [1usize, 2, 4] {
+            for off in [0usize, 1, 2, 100, 1023, 1024] {
+                v.push(site(1, (k << 14) + off + 1));
+            }
+        }
+        v
+    }
+
+    /// Sites where no read starts or covers anything (gaps), an empty contig and a tail.
+    fn gap_sites() -> Vec<Spec> {
+        let mut v = Vec::new();
+        for p in (100_100..103_900).step_by(400) {
+            v.push(site(0, p));
+        }
+        v.push(Spec::new(0, 101_000, 101_040));
+        for p in (1_000..29_000).step_by(3_000) {
+            v.push(site(3, p));
+        }
+        for p in (56_500..59_900).step_by(500) {
+            v.push(site(2, p));
+        }
+        v
+    }
+
+    fn spread_sites() -> Vec<Spec> {
+        let mut v = Vec::new();
+        for (tid, &hi) in READ_HI.iter().enumerate() {
+            for p in (100..hi).step_by(2_500) {
+                v.push(site(tid, p));
+            }
+        }
+        v
+    }
+
+    /// Duplicates, nested and overlapping intervals (the API merges them into disjoint spans).
+    fn dup_overlap(base: &[Spec], rng: &mut TestRng) -> Vec<Spec> {
+        let mut v = base.to_vec();
+        v.extend(base.iter().rev());
+        for s in base {
+            if rng.gen_range(2) == 0 {
+                v.push(Spec::new(s.tid, s.start.saturating_sub(3), s.end + 3));
+            } else {
+                v.push(Spec::new(s.tid, s.start + 1, s.end + 1));
+            }
+        }
+        v
+    }
+
+    /// Long multi-leaf intervals (internal byte-balanced splits with small chunk budgets).
+    fn wide_intervals() -> Vec<Spec> {
+        vec![
+            Spec::new(0, 20_001, 70_000),
+            Spec::new(1, 5_000, 80_000),
+            Spec::new(2, 100, 59_000),
+            Spec::new(0, 66_030, 66_200),
+        ]
+    }
+
+    /// Site lists on the deep fixture and which of them are "big" (tens of thousands of columns).
+    struct Sets {
+        lists: Vec<Vec<Spec>>,
+        big: Vec<usize>,
+    }
+
+    fn deep_sets() -> Sets {
+        let mut rng = TestRng::new(0x517E_0003);
+        let singles = single_bp_sites(&mut rng, scaled(150, 80));
+        let shorts = short_intervals(&mut rng, scaled(70, 40));
+        let mut small = vec![
+            singles.clone(),
+            shorts,
+            pile_clusters(),
+            leaf_offset_sites(),
+            gap_sites(),
+            spread_sites(),
+        ];
+        let dup = dup_overlap(&small[2], &mut rng);
+        small.push(dup);
+        let dup = dup_overlap(&small[0], &mut rng);
+        small.push(dup);
+        let n_small = small.len();
+        let mut lists = small;
+        lists.push(wide_intervals());
+        lists.push(mixed_regions(&mut rng, 8));
+        Sets {
+            big: (n_small..lists.len()).collect(),
+            lists,
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Running a configuration
+    // ---------------------------------------------------------------------------------------
+
+    #[derive(Clone, Debug)]
+    struct SCfg {
+        max_depth: usize,
+        threads: usize,
+        chunk: u64,
+        max_targets: Option<usize>,
+        io: IoMode,
+        idx: usize,
+        filter: u8,
+        fold: bool,
+        rset: usize,
+        min_bq: u8,
+        skip_empty: bool,
+    }
+
+    impl SCfg {
+        fn base(max_depth: usize) -> SCfg {
+            SCfg {
+                max_depth,
+                threads: 2,
+                chunk: 256,
+                max_targets: None,
+                io: IoMode::Pread,
+                idx: 0,
+                filter: 0,
+                fold: false,
+                rset: 0,
+                min_bq: 0,
+                skip_empty: true,
+            }
+        }
+    }
+
+    struct SRun {
+        sigs: Vec<ColSig>,
+        restarts: u64,
+        restart_bytes: u64,
+    }
+
+    fn reader_for(
+        scn: &Scn,
+        cfg: &SCfg,
+        pool: Option<Arc<rayon::ThreadPool>>,
+        progress: Arc<Progress>,
+    ) -> io::Result<ParallelReader> {
+        let mut plan = PlanConfig::default().with_target_chunk_bytes(cfg.chunk);
+        if let Some(n) = cfg.max_targets {
+            plan = plan.with_max_targets_per_task(n);
+        }
+        let b = ParallelReader::builder(&scn.fix.bam_path)
+            .index(scn.idx[cfg.idx].clone())
+            .io_mode(cfg.io)
+            .filter(filter_of(cfg.filter))
+            .plan_config(plan)
+            .pileup_config(
+                PileupConfig::default()
+                    .with_max_depth(cfg.max_depth)
+                    .with_min_base_quality(cfg.min_bq)
+                    .with_skip_empty(cfg.skip_empty),
+            )
+            .progress(progress);
+        match pool {
+            Some(p) => b.thread_pool(p),
+            None => b.threads(cfg.threads),
+        }
+        .build()
+    }
+
+    fn pcfg_of(cfg: &SCfg) -> PileupConfig {
+        PileupConfig::default()
+            .with_max_depth(cfg.max_depth)
+            .with_min_base_quality(cfg.min_bq)
+            .with_skip_empty(cfg.skip_empty)
+    }
+
+    fn run_sites(
+        scn: &Scn,
+        cfg: &SCfg,
+        specs: &[Spec],
+        pool: Option<Arc<rayon::ThreadPool>>,
+    ) -> io::Result<SRun> {
+        let progress = Progress::new();
+        let reader = reader_for(scn, cfg, pool, progress.clone())?;
+        let regions: Vec<Region> = specs.iter().map(Spec::region).collect();
+        let pcfg = pcfg_of(cfg);
+        let parts = if cfg.fold {
+            reader.par_pileup_sites_fold(
+                &regions,
+                pcfg,
+                Vec::new,
+                |acc: &mut Vec<ColSig>, col| {
+                    acc.push(col_sig(&col));
+                    Ok(())
+                },
+            )?
+        } else {
+            reader.par_pileup_sites(&regions, pcfg, Vec::new, |acc: &mut Vec<ColSig>, col| {
+                acc.push(col_sig(&col));
+                Ok(())
+            })?
+        };
+        Ok(SRun {
+            sigs: parts.into_iter().flatten().collect(),
+            restarts: progress.pileup_restarts(),
+            restart_bytes: progress.pileup_restart_comp_bytes(),
+        })
+    }
+
+    /// Every site column of the oracle exactly once; in genomic order unless `fold`.
+    fn check(mut got: Vec<ColSig>, exp: &[ColSig], ordered: bool, what: &dyn Fn() -> String) {
+        if !ordered {
+            got.sort_by_key(|c| (c.tid, c.pos));
+        }
+        let n = got.len().min(exp.len());
+        let first_diff = (0..n).find(|&i| got[i] != exp[i]);
+        if first_diff.is_none() && got.len() == exp.len() {
+            return;
+        }
+        let i = first_diff.unwrap_or(n);
+        panic!(
+            "{}\ncolumns: got {} expected {}; first difference at index {i}:\n  got      {:?}\n  expected {:?}",
+            what(),
+            got.len(),
+            exp.len(),
+            got.get(i),
+            exp.get(i),
+        );
+    }
+
+    fn run_and_check(
+        scn: &Scn,
+        sets: &[Vec<Spec>],
+        cfg: &SCfg,
+        pool: Option<Arc<rayon::ThreadPool>>,
+    ) -> SRun {
+        let specs = &sets[cfg.rset];
+        let run = run_sites(scn, cfg, specs, pool)
+            .unwrap_or_else(|e| panic!("run failed: {e}\nconfig {cfg:?}"));
+        let exp = restrict(
+            &scn.expected(cfg.filter, cfg.max_depth, cfg.min_bq),
+            specs,
+            cfg.skip_empty,
+        );
+        check(run.sigs.clone(), &exp, !cfg.fold, &|| {
+            format!("config {cfg:?}\nsites {specs:?}")
+        });
+        run
+    }
+
+    fn random_cfg(rng: &mut TestRng, sets: &Sets) -> SCfg {
+        let skip_empty = rng.gen_range(5) != 0;
+        let mut rset = rng.gen_range(sets.lists.len());
+        // Materialised empty columns over tens of thousands of bp are large: small lists only.
+        while !skip_empty && sets.big.contains(&rset) {
+            rset = rng.gen_range(sets.lists.len());
+        }
+        SCfg {
+            max_depth: DEPTHS[rng.gen_range(DEPTHS.len())],
+            threads: THREADS[rng.gen_range(3)],
+            chunk: CHUNKS[rng.gen_range(4)],
+            max_targets: MAX_TARGETS[rng.gen_range(4)],
+            io: [IoMode::Pread, IoMode::Mmap][rng.gen_range(2)],
+            idx: rng.gen_range(3),
+            filter: rng.gen_range(2) as u8,
+            fold: rng.gen_range(2) == 0,
+            rset,
+            min_bq: 0,
+            skip_empty,
+        }
+    }
+
+    /// Anchors (every `max_depth` on the leaf-offset sites and the pile clusters) plus a random
+    /// sample, or the full cartesian product of depth x threads x chunk x max_targets (288) with
+    /// the remaining dimensions (api, index, io, filter, site list, skip_empty) rotated randomly.
+    fn matrix(sets: &Sets, sample: usize) -> Vec<SCfg> {
+        let mut rng = TestRng::new(matrix_seed());
+        let mut cfgs = Vec::new();
+        for (i, d) in DEPTHS.iter().enumerate() {
+            for (j, rset) in [2usize, 3].into_iter().enumerate() {
+                let mut c = SCfg::base(*d);
+                c.rset = rset;
+                c.idx = (i + j) % 3;
+                c.filter = (i % 2) as u8;
+                c.fold = (i + j) % 2 == 1;
+                cfgs.push(c);
+            }
+        }
+        if full_matrix() && !cfg!(debug_assertions) {
+            for &d in &DEPTHS {
+                for &t in &THREADS {
+                    for &chunk in &CHUNKS {
+                        for &mt in &MAX_TARGETS {
+                            let mut c = random_cfg(&mut rng, sets);
+                            c.max_depth = d;
+                            c.threads = t;
+                            c.chunk = chunk;
+                            c.max_targets = mt;
+                            cfgs.push(c);
+                        }
+                    }
+                }
+            }
+        } else {
+            let n = if full_matrix() { sample * 6 } else { sample };
+            for _ in 0..n {
+                cfgs.push(random_cfg(&mut rng, sets));
+            }
+        }
+        cfgs
+    }
+
+    fn deep_scn() -> (Scn, Sets) {
+        let mut rng = TestRng::new(0x5EED_0003);
+        let scn = Scn::build(deep_reads(&mut rng), 0xABCD_1234);
+        (scn, deep_sets())
+    }
+
+    /// Single bp sites and short intervals starting `>= 200` bp past their leaf start (for both
+    /// 2^14 and 2^12 leaves) on the 30x short-read fixture.
+    fn short_sites(rng: &mut TestRng, n: usize) -> Vec<Spec> {
+        let lens = [
+            scaled(60_000usize, 20_000),
+            scaled(20_000, 8_000),
+            scaled(10_000, 4_000),
+        ];
+        let mut v = Vec::new();
+        while v.len() < n {
+            let tid = rng.gen_range(3);
+            let pos1 = 1 + rng.gen_range(lens[tid] - 3_200);
+            // 0-based offset into the 2^12 (and so 2^14) leaf.
+            if (pos1 - 1) % 4096 < 200 {
+                continue;
+            }
+            let len = [0usize, 0, 1, 40, 700, 3_000][rng.gen_range(6)];
+            v.push(Spec::new(tid, pos1, pos1 + len));
+        }
+        v
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Tests
+    // ---------------------------------------------------------------------------------------
+
+    #[test]
+    fn deep_matrix_equals_htslib_oracle() {
+        let (scn, sets) = deep_scn();
+        let cfgs = matrix(&sets, scaled(40, 10));
+        let mut restarts = 0;
+        for cfg in &cfgs {
+            restarts += run_and_check(&scn, &sets.lists, cfg, None).restarts;
+        }
+        eprintln!("deep site matrix: {} runs, {restarts} restarts", cfgs.len());
+    }
+
+    #[test]
+    fn short_reads_30x_are_exact_and_never_restart() {
+        let mut rng = TestRng::new(0x5407_0031);
+        let scn = Scn::build(short30x_reads(&mut rng), 0x1357_9BDF);
+        let mut rng = TestRng::new(matrix_seed());
+        let lists = vec![
+            short_sites(&mut rng, scaled(120, 50)),
+            short_sites(&mut rng, scaled(60, 20)),
+        ];
+        let depths: &[usize] = if cfg!(debug_assertions) {
+            &[8000, 5]
+        } else {
+            &DEPTHS
+        };
+        let mut n_tasks = 0;
+        for idx in 0..3 {
+            for &depth in depths {
+                for chunk in [256u64, 64 * 1024] {
+                    let mut cfg = SCfg::base(depth);
+                    cfg.idx = idx;
+                    cfg.chunk = chunk;
+                    cfg.threads = THREADS[rng.gen_range(3)];
+                    cfg.max_targets = MAX_TARGETS[rng.gen_range(4)];
+                    cfg.fold = rng.gen_range(2) == 0;
+                    cfg.filter = rng.gen_range(2) as u8;
+                    cfg.rset = rng.gen_range(2);
+                    let run = run_and_check(&scn, &lists, &cfg, None);
+                    assert_eq!(
+                        run.restarts, 0,
+                        "restart on 30x short reads with sites >= 200 bp past the leaf: {cfg:?}"
+                    );
+                    assert_eq!(run.restart_bytes, 0);
+                    n_tasks += 1;
+                }
+            }
+        }
+        assert!(n_tasks >= scaled(36, 12));
+        // Whole-contig sites (multi-leaf intervals split at `leaf + 1024`) never restart either.
+        let whole = vec![vec![
+            Spec::new(0, 5_000, 18_000),
+            Spec::new(1, 300, 19_000),
+            Spec::new(2, 1_000, 9_000),
+        ]];
+        for idx in 0..3 {
+            for depth in [8000usize, 5] {
+                let mut cfg = SCfg::base(depth);
+                cfg.idx = idx;
+                cfg.chunk = 256;
+                cfg.filter = 1;
+                let run = run_and_check(&scn, &whole, &cfg, None);
+                assert_eq!(run.restarts, 0, "multi-leaf sites: {cfg:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn deep_piles_and_long_reads_restart_and_stay_exact() {
+        let (scn, sets) = deep_scn();
+        let mut total = 0;
+        for (i, &depth) in [0usize, 1, 5, 50, 8000].iter().enumerate() {
+            for rset in [2usize, 3, 0] {
+                let mut cfg = SCfg::base(depth);
+                cfg.rset = rset;
+                cfg.idx = (i + rset) % 3;
+                cfg.threads = [1, 2, 8][i % 3];
+                cfg.fold = (i + rset) % 2 == 0;
+                let run = run_and_check(&scn, &sets.lists, &cfg, None);
+                if rset != 0 {
+                    assert!(
+                        run.restarts > 0 && run.restart_bytes > 0,
+                        "finite max_depth {depth} on set {rset} must restart ({} restarts)",
+                        run.restarts
+                    );
+                }
+                total += run.restarts;
+                // Unlimited depth needs no certificate at all.
+                let mut unl = cfg.clone();
+                unl.max_depth = usize::MAX;
+                let run = run_and_check(&scn, &sets.lists, &unl, None);
+                assert_eq!(run.restarts, 0, "unlimited depth must never restart");
+            }
+        }
+        eprintln!("deep/long site restarts: {total}");
+    }
+
+    /// One task with several targets: the first is certain, a middle one needs a restart (undecided
+    /// reads from an incomplete start), a later one in another leaf needs its own restart. Every
+    /// column of every target is emitted exactly once, and the output does not depend on how the
+    /// targets are batched.
+    #[test]
+    fn restart_in_a_middle_target_emits_later_targets_exactly_once() {
+        let mut rng = TestRng::new(0x31D1);
+        let mut v = Vec::new();
+        for (base, n) in [
+            (16_500usize, 30usize),
+            (90_000, 40),
+            (135_000, 40),
+            (20_000, 20),
+        ] {
+            for i in 0..n {
+                push(&mut v, 0, base + i * 40, 0, varied(&mut rng, true));
+            }
+        }
+        // Piles from incomplete starts: 2 of 3 are kept at max_depth 2; they cover the later targets.
+        for _ in 0..3 {
+            push(&mut v, 0, 50_000, 0, m(45_000)); // ends 95_000: covers T1..T3 (leaf 5)
+            push(&mut v, 0, 110_000, 0, m(30_000)); // ends 140_000: covers T4, T5 (leaf 8)
+        }
+        let scn = Scn::build(v, 17);
+        let sets = vec![vec![
+            site(0, 17_001),
+            site(0, 90_001),
+            site(0, 90_500),
+            site(0, 97_001),
+            site(0, 135_001),
+            site(0, 135_200),
+        ]];
+        let mut restarts_one_task = 0;
+        for idx in 0..3 {
+            for depth in [0usize, 1, 2, 3, 50, usize::MAX] {
+                for (chunk, mt) in [
+                    (4u64 << 20, None),
+                    (4 << 20, Some(1)),
+                    (4 << 20, Some(3)),
+                    (256, Some(50)),
+                ] {
+                    for fold in [false, true] {
+                        let mut cfg = SCfg::base(depth);
+                        cfg.idx = idx;
+                        cfg.chunk = chunk;
+                        cfg.max_targets = mt;
+                        cfg.threads = 1;
+                        cfg.fold = fold;
+                        cfg.filter = 1;
+                        let run = run_and_check(&scn, &sets, &cfg, None);
+                        if depth == usize::MAX {
+                            assert_eq!(run.restarts, 0);
+                        }
+                        if depth == 2 && mt.is_none() && !fold && idx == 0 {
+                            restarts_one_task = run.restarts;
+                        }
+                    }
+                }
+            }
+        }
+        // BAI, one task, max_depth 2: the T1 restart and the later, separate T4 restart.
+        assert_eq!(restarts_one_task, 2);
+    }
+
+    #[test]
+    fn output_is_identical_across_batching_threads_and_io() {
+        let (scn, sets) = deep_scn();
+        let mut rng = TestRng::new(matrix_seed());
+        for &depth in &[5usize, 50, usize::MAX] {
+            let rset = [2usize, 3, 7][rng.gen_range(3)];
+            let mut reference: Option<Vec<ColSig>> = None;
+            for _ in 0..scaled(24, 8) {
+                let mut cfg = random_cfg(&mut rng, &sets);
+                cfg.max_depth = depth;
+                cfg.rset = rset;
+                cfg.skip_empty = true;
+                cfg.filter = 1;
+                cfg.idx = 0;
+                cfg.fold = false;
+                let run = run_and_check(&scn, &sets.lists, &cfg, None);
+                match &reference {
+                    None => reference = Some(run.sigs),
+                    Some(r) => assert_eq!(r, &run.sigs, "output depends on {cfg:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn min_base_quality_skip_empty_false_and_empty_contig() {
+        let (scn, sets) = deep_scn();
+        let mut rng = TestRng::new(matrix_seed());
+        for i in 0..scaled(24, 8) {
+            let mut cfg = random_cfg(&mut rng, &sets);
+            cfg.min_bq = [10, 25, 38][i % 3];
+            cfg.skip_empty = i % 2 == 0;
+            cfg.rset = [2usize, 3, 4, 6][i % 4];
+            cfg.max_depth = [0usize, 5, 8000, usize::MAX][(i / 2) % 4];
+            run_and_check(&scn, &sets.lists, &cfg, None);
+        }
+        // Empty contig c3 (no reads, no chunks) with and without `skip_empty`.
+        for skip_empty in [true, false] {
+            let mut cfg = SCfg::base(5);
+            cfg.skip_empty = skip_empty;
+            cfg.chunk = 4 << 20;
+            let r = [vec![Spec::new(3, 1, 3_000), Spec::new(3, 20_000, 21_000)]];
+            let run = run_and_check(&scn, &r, &cfg, None);
+            assert_eq!(run.restarts, 0);
+            assert_eq!(run.sigs.len(), if skip_empty { 0 } else { 3_000 + 1_001 });
+        }
+    }
+
+    /// Engines are pooled per Rayon thread and shared by the window and site paths: reuse one pool
+    /// across back-to-back calls with different `max_depth` / filters / sites and check nothing
+    /// leaks between tasks.
+    #[test]
+    fn pooled_engines_do_not_leak_state_between_site_tasks() {
+        let (scn, sets) = deep_scn();
+        let pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(3)
+                .build()
+                .unwrap(),
+        );
+        let mut rng = TestRng::new(matrix_seed());
+        for i in 0..scaled(16, 8) {
+            let mut cfg = random_cfg(&mut rng, &sets);
+            cfg.skip_empty = true;
+            if cfg.max_depth == usize::MAX {
+                cfg.max_depth = 5;
+            }
+            run_and_check(&scn, &sets.lists, &cfg, Some(pool.clone()));
+            // A window-mode call on the same pooled engines in between.
+            if i % 3 == 0 {
+                let reader = reader_for(&scn, &cfg, Some(pool.clone()), Progress::new()).unwrap();
+                let region: Region = "c1:30001-31000".parse().unwrap();
+                let n = reader
+                    .par_pileup_windows(
+                        Some(std::slice::from_ref(&region)),
+                        pcfg_of(&cfg),
+                        || 0usize,
+                        |acc, _t, _col| {
+                            *acc += 1;
+                            Ok(())
+                        },
+                    )
+                    .unwrap()
+                    .into_iter()
+                    .sum::<usize>();
+                assert!(n > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn site_restarts_honour_cancellation() {
+        let (scn, sets) = deep_scn();
+        let progress = Progress::new();
+        let token = CancelToken::new();
+        let reader = ParallelReader::builder(&scn.fix.bam_path)
+            .index(scn.idx[0].clone())
+            .threads(2)
+            .cancel_token(token.clone())
+            .progress(progress.clone())
+            .plan_config(PlanConfig::default().with_target_chunk_bytes(256))
+            .pileup_config(PileupConfig::default().with_max_depth(5))
+            .build()
+            .unwrap();
+        let regions: Vec<Region> = sets.lists[3].iter().map(Spec::region).collect();
+        let pcfg = PileupConfig::default().with_max_depth(5);
+        let seen = std::sync::atomic::AtomicUsize::new(0);
+        // Cancelling from inside the first column: the call returns Ok promptly, with a prefix.
+        let out = reader
+            .par_pileup_sites_fold(&regions, pcfg, Vec::new, |acc: &mut Vec<usize>, col| {
+                if seen.fetch_add(1, Ordering::Relaxed) == 0 {
+                    token.cancel();
+                }
+                acc.push(col.pos());
+                Ok(())
+            })
+            .unwrap();
+        assert!(token.is_cancelled());
+        let full = scn.expected(0, 5, 0).len();
+        assert!(out.iter().map(Vec::len).sum::<usize>() < full);
+        // A pre-cancelled reader does no work at all.
+        let before = progress.pileup_restarts();
+        let out = reader
+            .par_pileup_sites(&regions, pcfg, Vec::new, |acc: &mut Vec<usize>, col| {
+                acc.push(col.pos());
+                Ok(())
+            })
+            .unwrap();
+        assert!(out.is_empty());
+        assert_eq!(progress.pileup_restarts(), before);
+        // An erroring callback surfaces as the error (and does not hang in the restart loop).
+        token.reset();
+        let err = reader
+            .par_pileup_sites(
+                &regions,
+                pcfg,
+                || (),
+                |_, _col| Err(io::Error::other("boom")),
+            )
+            .unwrap_err();
+        assert_eq!(err.to_string(), "boom");
+    }
+
+    /// The side table of the site planner: for every task the merged index queries of its
+    /// intervals are exactly its chunks, every target lies inside one of them, and tasks that do
+    /// not split multi-leaf sites are identical to the public planner's.
+    #[test]
+    fn site_planner_side_table_matches_the_task_chunks() {
+        let (scn, sets) = deep_scn();
+        let reader = ParallelReader::builder(&scn.fix.bam_path)
+            .index(scn.idx[0].clone())
+            .threads(1)
+            .build()
+            .unwrap();
+        let header = reader.header();
+        let mut n_tasks = 0;
+        let mut rng = TestRng::new(matrix_seed());
+        for (idx, index) in scn.idx.iter().enumerate() {
+            let index: &BamIndex = index;
+            for &chunk in &CHUNKS {
+                for &mt in &MAX_TARGETS {
+                    for excl in [false, true] {
+                        for include_empty in [false, true] {
+                            let mut plan = PlanConfig::default()
+                                .with_target_chunk_bytes(chunk)
+                                .with_merge_gap_bytes([0, 4096, 512 * 1024][rng.gen_range(3)]);
+                            if let Some(n) = mt {
+                                plan = plan.with_max_targets_per_task(n);
+                            }
+                            for (li, list) in sets.lists.iter().enumerate() {
+                                if include_empty && sets.big.contains(&li) {
+                                    continue;
+                                }
+                                let regions: Vec<Region> = list.iter().map(Spec::region).collect();
+                                let (tasks, _, queries) = plan_sites_for_pileup(
+                                    header,
+                                    index,
+                                    &regions,
+                                    plan,
+                                    excl,
+                                    include_empty,
+                                    None,
+                                )
+                                .unwrap();
+                                assert_eq!(tasks.len(), queries.len());
+                                for t in &tasks {
+                                    let q = &queries[t.task_index];
+                                    assert!(!q.is_empty());
+                                    let mut chunks = Vec::new();
+                                    for &(a, b) in q {
+                                        chunks.extend(
+                                            query_index_fast(
+                                                index,
+                                                t.reference_sequence_id,
+                                                a,
+                                                b,
+                                                excl,
+                                            )
+                                            .unwrap(),
+                                        );
+                                    }
+                                    assert_eq!(
+                                        merge_bgzf_chunks(chunks, 0),
+                                        t.bgzf_chunks,
+                                        "idx {idx} chunk {chunk} mt {mt:?} list {li}"
+                                    );
+                                    for tg in &t.targets {
+                                        assert!(
+                                            q.iter().any(|&(a, b)| a <= tg.start && tg.end <= b),
+                                            "target {tg:?} outside every query {q:?}"
+                                        );
+                                    }
+                                    n_tasks += 1;
+                                }
+                                // The public plan is what the pileup plans without the leaf + 1024
+                                // snap; they agree whenever no multi-leaf site is byte-split.
+                                if !sets.big.contains(&li) && chunk == 4 * 1024 * 1024 {
+                                    let public =
+                                        crate::planner::plan_regions_for_sites_with_filter(
+                                            header,
+                                            index,
+                                            &regions,
+                                            plan,
+                                            excl,
+                                            include_empty,
+                                            None,
+                                        )
+                                        .unwrap()
+                                        .0;
+                                    assert_eq!(public, tasks);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(n_tasks > 500, "{n_tasks} tasks checked");
+    }
+
+    /// Pileup-planned multi-leaf sites are split at `leaf + 1024`; the public planner splits on
+    /// leaf starts and its output is unchanged.
+    #[test]
+    fn site_planner_snaps_internal_splits_for_the_pileup_only() {
+        let mut rng = TestRng::new(0x5407_0030);
+        let scn = Scn::build(short30x_reads(&mut rng), 0x1357_9BDF);
+        let regions = vec![Spec::new(0, 5_000, scaled(55_000, 19_000)).region()];
+        let plan = PlanConfig::default().with_target_chunk_bytes(256);
+        for (idx, shift) in [(0usize, 14usize), (1, 14), (2, 12)] {
+            let reader = ParallelReader::builder(&scn.fix.bam_path)
+                .index(scn.idx[idx].clone())
+                .threads(1)
+                .build()
+                .unwrap();
+            let leaf = 1usize << shift;
+            let (snapped, _, queries) = plan_sites_for_pileup(
+                reader.header(),
+                &scn.idx[idx],
+                &regions,
+                plan,
+                false,
+                false,
+                None,
+            )
+            .unwrap();
+            let plain =
+                crate::plan_regions_for_sites(reader.header(), &scn.idx[idx], &regions, plan)
+                    .unwrap();
+            let starts = |ts: &[crate::RegionTask]| {
+                let mut s: Vec<usize> = ts
+                    .iter()
+                    .flat_map(|t| t.targets.iter().map(|g| g.start.get()))
+                    .collect();
+                s.sort_unstable();
+                s
+            };
+            let (ss, ps) = (starts(&snapped), starts(&plain));
+            assert_eq!(ss.len(), ps.len());
+            assert!(ss.len() > if idx == 2 { 3 } else { 1 }, "{ss:?}");
+            assert_eq!(ss[0], 5_000);
+            assert_eq!(ps[0], 5_000);
+            for (a, b) in ss[1..].iter().zip(&ps[1..]) {
+                assert_eq!((b - 1) % leaf, 0, "public planner splits on leaf starts");
+                assert_eq!((a - 1) % leaf, 1024, "pileup planner splits at leaf + 1024");
+            }
+            assert_eq!(queries.len(), snapped.len());
+        }
+    }
+
+    /// Random small fixtures (piles of equal starts, long reads, zero-span / unmapped / filtered
+    /// reads, a read at 0) with random sites, depths and task shapes against the oracle.
+    #[test]
+    fn random_fixtures_and_sites_equal_htslib_oracle() {
+        let mut rng = TestRng::new(matrix_seed());
+        for trial in 0..scaled(40, 12) {
+            let mut v = Vec::new();
+            for tid in 0..3 {
+                if rng.gen_range(3) == 0 {
+                    push(&mut v, tid, 0, 0, m(60));
+                }
+                let n = 30 + rng.gen_range(scaled(120, 60));
+                for _ in 0..n {
+                    let pos0 = rng.gen_range(45_000);
+                    let len = [20usize, 100, 100, 100, 700, 1_500][rng.gen_range(6)];
+                    let copies = if rng.gen_range(6) == 0 {
+                        1 + rng.gen_range(30)
+                    } else {
+                        1
+                    };
+                    for c in 0..copies {
+                        let flag = [0u16, 0, 0, 16, 1024, 256, 4][rng.gen_range(7)];
+                        let cigar = match rng.gen_range(12) {
+                            0 => vec![(Kind::SoftClip, 10)],
+                            1 => vec![],
+                            _ => m(len + c),
+                        };
+                        push(&mut v, tid, pos0, flag, cigar);
+                    }
+                }
+            }
+            // A few long reads (the oracle costs per column: keep the fixtures small).
+            for _ in 0..rng.gen_range(4) {
+                push(
+                    &mut v,
+                    rng.gen_range(3),
+                    rng.gen_range(40_000),
+                    0,
+                    m(12_000),
+                );
+            }
+            let scn = Scn::build(v, 0x9000 + trial as u64);
+            let mut specs = Vec::new();
+            for _ in 0..(5 + rng.gen_range(40)) {
+                let tid = rng.gen_range(3);
+                let start = 1 + rng.gen_range(48_000);
+                let len = [0usize, 0, 0, 2, 40, 900][rng.gen_range(6)];
+                specs.push(Spec::new(tid, start, start + len));
+            }
+            if rng.gen_range(3) == 0 {
+                // Sites hugging leaf boundaries.
+                for _ in 0..6 {
+                    let tid = rng.gen_range(3);
+                    let y = [16_384usize, 32_768, 4_096, 12_288][rng.gen_range(4)];
+                    let off = rng.gen_range(3000);
+                    specs.push(Spec::new(tid, y + off, y + off + rng.gen_range(2)));
+                }
+            }
+            let sets = vec![specs];
+            let mut cfg = random_cfg(
+                &mut rng,
+                &Sets {
+                    lists: vec![Vec::new()],
+                    big: vec![],
+                },
+            );
+            cfg.rset = 0;
+            cfg.max_depth = DEPTHS[rng.gen_range(5)];
+            run_and_check(&scn, &sets, &cfg, None);
+        }
+    }
+
+    /// Placed-unmapped reads, filtered reads and zero-span reads at sites inside piles do not
+    /// count; checked against many tiny task configurations at once.
+    #[test]
+    fn tiny_tasks_in_deep_piles_are_exact() {
+        let (scn, sets) = deep_scn();
+        let mut rng = TestRng::new(matrix_seed());
+        for _ in 0..scaled(24, 8) {
+            let mut cfg = random_cfg(&mut rng, &sets);
+            cfg.rset = 2;
+            cfg.chunk = 256;
+            cfg.max_targets = [Some(1), Some(3)][rng.gen_range(2)];
+            cfg.max_depth = [0usize, 1, 5, 50][rng.gen_range(4)];
+            cfg.skip_empty = true;
+            let run = run_and_check(&scn, &sets.lists, &cfg, None);
+            assert!(run.restarts > 0, "{cfg:?}");
+        }
     }
 }

@@ -307,7 +307,6 @@ pub(crate) fn leaf_floor(pos0: u64, min_shift: u8) -> u64 {
 
 /// Exclusive 0-based end of the index leaf containing `pos0`; equivalently the **1-based
 /// inclusive** last position of that leaf, which is what [`query_index_fast`] expects as `end`.
-#[allow(dead_code)] // stage 3b/4 (site-mode / multi) restarts
 #[inline]
 pub(crate) fn leaf_end(pos0: u64, min_shift: u8) -> u64 {
     ((pos0 >> min_shift) + 1) << min_shift
@@ -510,6 +509,9 @@ struct RawTile {
     start: Position,
     end: Position,
     targets: Vec<TargetRegion>,
+    /// 1-based inclusive intervals whose index queries produced `bgzf_chunks` (`[start, end]`
+    /// unless the tile shares the query of a wider group).
+    queries: Vec<(Position, Position)>,
     bgzf_chunks: Vec<Chunk>,
     min_c: u64,
     eff_end_c: u64,
@@ -849,6 +851,7 @@ fn make_raw_tile_from_chunks(
                 start,
                 end,
                 targets,
+                queries: vec![(start, end)],
                 bgzf_chunks: Vec::new(),
                 min_c: 0,
                 eff_end_c: 0,
@@ -872,6 +875,7 @@ fn make_raw_tile_from_chunks(
         start,
         end,
         targets,
+        queries: vec![(start, end)],
         bgzf_chunks,
         min_c,
         eff_end_c,
@@ -939,7 +943,7 @@ fn coalesce_raw_tiles(
     cfg: PlanConfig,
     target_bytes: u64,
     min_parallel_tasks: Option<usize>,
-) -> (Vec<RegionTask>, usize) {
+) -> (Vec<RegionTask>, usize, SiteQueries) {
     tiles.sort_by(|a, b| {
         a.ref_id
             .cmp(&b.ref_id)
@@ -985,7 +989,9 @@ fn coalesce_raw_tiles(
     };
 
     let mut tasks = Vec::new();
+    let mut task_queries: SiteQueries = Vec::new();
     let mut cur_tiles: Vec<TargetRegion> = Vec::new();
+    let mut cur_queries: Vec<(Position, Position)> = Vec::new();
     let mut cur_chunks: Vec<Chunk> = Vec::new();
     let mut cur_ref: Option<usize> = None;
     let mut cur_empty = false;
@@ -994,8 +1000,10 @@ fn coalesce_raw_tiles(
     let mut cur_max_end = Position::MIN;
 
     let flush_task = |tasks: &mut Vec<RegionTask>,
+                      task_queries: &mut SiteQueries,
                       ref_id: usize,
                       tiles_buf: &mut Vec<TargetRegion>,
+                      queries_buf: &mut Vec<(Position, Position)>,
                       chunks_buf: &mut Vec<Chunk>,
                       max_end: Position,
                       min_c: u64,
@@ -1010,6 +1018,10 @@ fn coalesce_raw_tiles(
                 .then_with(|| a.end.cmp(&b.end))
                 .then_with(|| a.original_index.cmp(&b.original_index))
         });
+        let mut queries = std::mem::take(queries_buf);
+        queries.sort_unstable();
+        queries.dedup();
+        task_queries.push(queries);
         let raw_chunks = std::mem::take(chunks_buf);
         let merged = merge_bgzf_chunks(raw_chunks, 0);
         let raw_sum = sum_chunk_comp_bytes(&merged);
@@ -1053,8 +1065,10 @@ fn coalesce_raw_tiles(
             if let Some(r) = cur_ref {
                 flush_task(
                     &mut tasks,
+                    &mut task_queries,
                     r,
                     &mut cur_tiles,
+                    &mut cur_queries,
                     &mut cur_chunks,
                     cur_max_end,
                     cur_min_c,
@@ -1073,14 +1087,17 @@ fn coalesce_raw_tiles(
         }
 
         cur_tiles.extend(tile.targets);
+        cur_queries.extend(tile.queries);
         cur_chunks.extend(tile.bgzf_chunks);
     }
 
     if let Some(r) = cur_ref {
         flush_task(
             &mut tasks,
+            &mut task_queries,
             r,
             &mut cur_tiles,
+            &mut cur_queries,
             &mut cur_chunks,
             cur_max_end,
             cur_min_c,
@@ -1092,7 +1109,7 @@ fn coalesce_raw_tiles(
         schedule_tasks_hybrid(&mut tasks, eff_target, region_task_sched_weight, |t| {
             t.task_index
         });
-    (tasks, single_prefix)
+    (tasks, single_prefix, task_queries)
 }
 
 /// Resolves, hotspot-splits, and BGZF-coalesces arbitrary BED/genomic regions into [`RegionTask`]s.
@@ -1267,7 +1284,7 @@ fn push_single_bin_tiles(
     for slice in targets.chunks(cap) {
         let s = slice.first().map(|t| t.start).unwrap_or(min_start);
         let e = slice.iter().map(|t| t.end).max().unwrap_or(max_end);
-        if let Some(tile) = make_raw_tile_from_chunks(
+        if let Some(mut tile) = make_raw_tile_from_chunks(
             index,
             ref_id,
             s,
@@ -1276,6 +1293,8 @@ fn push_single_bin_tiles(
             chunks.clone(),
             include_empty,
         ) {
+            // The chunks are the query of the whole group, not of this slice.
+            tile.queries = vec![(min_start, max_end)];
             local.push(tile);
         }
     }
@@ -1362,13 +1381,14 @@ pub(crate) fn plan_regions_with_filter(
         out
     };
 
-    Ok(coalesce_raw_tiles(
-        tiles,
-        cfg,
-        target_bytes,
-        min_parallel_tasks,
-    ))
+    let (tasks, single_prefix, _) =
+        coalesce_raw_tiles(tiles, cfg, target_bytes, min_parallel_tasks);
+    Ok((tasks, single_prefix))
 }
+
+/// Per task (indexed by [`RegionTask::task_index`]): the sorted, deduplicated 1-based inclusive
+/// intervals whose index queries make up the task's `bgzf_chunks`.
+pub(crate) type SiteQueries = Vec<Vec<(Position, Position)>>;
 
 /// Plans strictly disjoint site spans coalesced into byte-bounded [`RegionTask`]s for site-jumping pileup.
 pub(crate) fn plan_regions_for_sites_with_filter(
@@ -1380,8 +1400,58 @@ pub(crate) fn plan_regions_for_sites_with_filter(
     include_empty: bool,
     min_parallel_tasks: Option<usize>,
 ) -> io::Result<(Vec<RegionTask>, usize)> {
+    plan_sites_impl(
+        header,
+        index,
+        sites,
+        cfg,
+        exclude_unmapped,
+        include_empty,
+        min_parallel_tasks,
+        0,
+    )
+    .map(|(tasks, single_prefix, _)| (tasks, single_prefix))
+}
+
+/// [`plan_regions_for_sites_with_filter`] for the site-mode pileup engines: internal byte-balanced
+/// split points of multi-leaf sites are placed at `leaf_floor(pos) + PILEUP_SPLIT_OFFSET_BP`, and
+/// the index-query intervals behind every task's chunks are returned next to the tasks (indexed
+/// by [`RegionTask::task_index`]) so the pileup knows which read starts the task's stream
+/// contains completely.
+pub(crate) fn plan_sites_for_pileup(
+    header: &sam::Header,
+    index: &BamIndex,
+    sites: &[Region],
+    cfg: PlanConfig,
+    exclude_unmapped: bool,
+    include_empty: bool,
+    min_parallel_tasks: Option<usize>,
+) -> io::Result<(Vec<RegionTask>, usize, SiteQueries)> {
+    plan_sites_impl(
+        header,
+        index,
+        sites,
+        cfg,
+        exclude_unmapped,
+        include_empty,
+        min_parallel_tasks,
+        PILEUP_SPLIT_OFFSET_BP,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_sites_impl(
+    header: &sam::Header,
+    index: &BamIndex,
+    sites: &[Region],
+    cfg: PlanConfig,
+    exclude_unmapped: bool,
+    include_empty: bool,
+    min_parallel_tasks: Option<usize>,
+    split_offset_bp: usize,
+) -> io::Result<(Vec<RegionTask>, usize, SiteQueries)> {
     if sites.is_empty() {
-        return Ok((Vec::new(), 0));
+        return Ok((Vec::new(), 0, Vec::new()));
     }
     let mut resolved: Vec<(usize, Position, Position)> =
         resolve_regions_parallel(header, sites, |ref_id, s, e, _, _| (ref_id, s, e))?;
@@ -1435,7 +1505,7 @@ pub(crate) fn plan_regions_for_sites_with_filter(
                     end,
                     target_bytes,
                     None,
-                    0,
+                    split_offset_bp,
                 )?;
                 let mut local = Vec::with_capacity(subs.len());
                 for (s, e) in subs {

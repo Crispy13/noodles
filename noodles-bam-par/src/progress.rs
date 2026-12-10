@@ -102,8 +102,8 @@ impl Progress {
         }
     }
 
-    /// Records one `max_depth` certificate restart of a window-mode pileup task that re-read
-    /// `comp_bytes` compressed bytes (see [`PileupConfig::max_depth`](crate::PileupConfig::max_depth)).
+    /// Records one `max_depth` certificate restart of a window- or site-mode pileup task that
+    /// re-read `comp_bytes` compressed bytes (see [`PileupConfig::max_depth`](crate::PileupConfig::max_depth)).
     #[inline]
     pub(crate) fn add_pileup_restart(&self, comp_bytes: u64) {
         self.pileup_restarts.fetch_add(1, Ordering::Relaxed);
@@ -111,16 +111,19 @@ impl Progress {
             .fetch_add(comp_bytes, Ordering::Relaxed);
     }
 
-    /// Number of times a window-mode pileup task had to restart with a longer look-back stream to
-    /// reproduce `htslib`'s `max_depth` read admission exactly (cumulative until [`Self::reset`]).
+    /// Number of times a window- or site-mode pileup task had to restart with a longer look-back
+    /// stream to reproduce `htslib`'s `max_depth` read admission exactly (cumulative until
+    /// [`Self::reset`]).
     ///
-    /// Restarts are rare: they only happen when reads that start before a window's index leaf
-    /// reach the window's columns and `max_depth` is finite. They never change results, only cost.
+    /// Restarts are rare: they only happen when reads that start before a window's (or site
+    /// task's) index leaf reach its columns, or a deep pile makes admission depend on earlier
+    /// reads, and `max_depth` is finite. They never change results, only cost.
     pub fn pileup_restarts(&self) -> u64 {
         self.pileup_restarts.load(Ordering::Relaxed)
     }
 
-    /// Compressed BGZF bytes spanned by all restart streams counted in [`Self::pileup_restarts`].
+    /// Compressed BGZF bytes spanned by all restart streams counted in [`Self::pileup_restarts`]
+    /// (for site tasks the whole restart stream, look-back included).
     pub fn pileup_restart_comp_bytes(&self) -> u64 {
         self.pileup_restart_comp_bytes.load(Ordering::Relaxed)
     }

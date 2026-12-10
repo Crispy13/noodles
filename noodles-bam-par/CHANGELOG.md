@@ -5,25 +5,29 @@
 ### Changed (pileup semantics)
 
   * bam-par/pileup: `PileupConfig::max_depth` now reproduces htslib's `bam_plp`
-    `maxcnt` read admission **exactly** in the window-mode single-BAM pileup
+    `maxcnt` read admission **exactly** in the single-BAM pileups, window mode
     (`pileup()`, `pileup_regions()`, `par_pileup*`, `par_pileup_windows`,
-    `par_pileup_windows_fold`). A column equals what an htslib pileup iterator over the
-    whole contig yields: reads are admitted in file order (after the reader's
-    `RecordFilter`); a read starting where the previous admitted read started is dropped
-    iff at least `max_depth` kept reads still reach that start (a read whose last base is
-    `start - 1` still counts); the first read at each start is always kept.
+    `par_pileup_windows_fold`) and site mode (`par_pileup_sites`, `par_pileup_sites_fold`).
+    A column equals what an htslib pileup iterator over the whole contig yields: reads are
+    admitted in file order (after the reader's `RecordFilter`); a read starting where the
+    previous admitted read started is dropped iff at least `max_depth` kept reads still
+    reach that start (a read whose last base is `start - 1` still counts); the first read
+    at each start is always kept.
     Consequences: column depth **may exceed `max_depth`**; `max_depth == 0` keeps only
     the first read per start (none at `tid 0 / pos 0`, like htslib); `max_depth >=
     i32::MAX` (incl. `usize::MAX`) is unlimited; reads with the `UNMAPPED` flag are
     skipped before admission (previously placed-unmapped reads could enter the pileup);
     zero-reference-span reads never appear in a column. The old behaviour (at most
-    `max_depth` active reads per column) is gone from this path; `par_pileup_sites*`
-    and `MultiBamReader` pileups still use it until they are moved to the same engine.
-    Results no longer depend on regions, window boundaries, `PlanConfig`, thread count
-    or `IoMode`: when a window's index stream cannot decide a read's admission (reads
-    that start before the window's index leaf), the window is transparently re-read from
-    further back (4x longer look-back per attempt, ending at the contig's first record),
-    emitting each column exactly once. New `Progress::pileup_restarts()` and
+    `max_depth` active reads per column) is gone from these paths; only the
+    `MultiBamReader` pileups still use it until they are moved to the same engine.
+    Results no longer depend on regions or sites, window or task boundaries,
+    `PlanConfig` (`target_chunk_bytes`, `max_targets_per_task`, ...), thread count or
+    `IoMode`: when the index stream of a window or site task cannot decide a read's
+    admission (reads that start before the task's index leaves, or deep piles whose
+    admission depends on earlier reads), the task is transparently re-read from further
+    back (4x longer look-back per attempt, ending at the contig's first record), emitting
+    each column exactly once. Site mode decides it per target column from the index
+    queries the task's chunks were built from. New `Progress::pileup_restarts()` and
     `Progress::pileup_restart_comp_bytes()` expose how often and how much.
 
   * bam-par/planner: the pileup APIs (`par_pileup_windows*` and everything built on them)
@@ -32,7 +36,9 @@
     never force a restart. The snapped `emit_interval` / `fetch_interval` are visible in
     the `&WindowTask` passed to `par_pileup_windows` callbacks (user region starts and
     `max_window_bp` cuts are not moved). `plan_windows`, `ParallelReader::plan_windows`,
-    `par_windows*` and `par_depth_windows` are unchanged.
+    `par_windows*` and `par_depth_windows` are unchanged. `par_pileup_sites*` does the
+    same for the internal byte-balanced splits of sites that span several index leaves;
+    `plan_regions_for_sites`, `ParallelReader::plan_sites` and `RegionTask` are unchanged.
 
 ### Changed
 

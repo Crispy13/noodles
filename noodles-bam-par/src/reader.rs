@@ -35,7 +35,7 @@ use crate::{
     },
     planner::{
         ByteChunk, PlanConfig, RegionTask, WindowTask, find_unmapped_start_vpos,
-        plan_regions_for_sites_with_filter, plan_regions_with_filter,
+        plan_regions_for_sites_with_filter, plan_regions_with_filter, plan_sites_for_pileup,
         plan_whole_file_with_tail_sync, plan_windows_all, plan_windows_for_pileup,
         resolve_closed_region,
     },
@@ -567,6 +567,9 @@ impl ParallelReader {
 
     /// Inspects how [`Self::par_pileup_sites`] plans `sites` with this reader's active
     /// [`PlanConfig`], [`RecordFilter`], and Rayon thread count (pass result to [`crate::PlanStats::from_region_tasks`]).
+    ///
+    /// [`Self::par_pileup_sites`] uses the same plan except that the internal byte-balanced
+    /// splits of sites spanning several index leaves are shifted `1024` bp into their leaf.
     pub fn plan_sites(&self, sites: &[Region]) -> io::Result<Vec<RegionTask>> {
         let index = self.require_index()?;
         let (tasks, _) = self.install(|| {
@@ -1318,6 +1321,15 @@ impl ParallelReader {
     /// so every covered coordinate is visited at most once, and results are returned in
     /// deterministic genomic order.
     ///
+    /// Columns follow `htslib` exactly, see [`PileupConfig::max_depth`]: each emitted column is the
+    /// column an `htslib` pileup iterator over the whole contig yields, however the sites are
+    /// batched into tasks ([`PlanConfig::with_max_targets_per_task`],
+    /// [`PlanConfig::with_target_chunk_bytes`]), whatever the thread count or [`IoMode`]. A task
+    /// whose index stream cannot decide a read's admission is transparently re-read from further
+    /// back ([`Progress::pileup_restarts`]). As in the window mode, internal byte-balanced splits
+    /// of long multi-leaf sites are placed `1024` bp inside an index leaf, so [`Self::plan_sites`]
+    /// (which reports the unsnapped plan) can differ from the tasks actually run for such sites.
+    ///
     /// Note that records rejected by the reader's pushed-down [`RecordFilter`] never enter
     /// `PileupEngine`, so with `config.skip_empty = true` (default) a site covered only by
     /// filtered-out reads emits no [`PileupColumn`]. Keep only `Flags::UNMAPPED` on [`RecordFilter`]
@@ -1346,8 +1358,8 @@ impl ParallelReader {
             return Ok(Vec::new());
         }
         self.source.advise_random();
-        let (tasks, single_prefix) = self.install(|| {
-            plan_regions_for_sites_with_filter(
+        let (tasks, single_prefix, queries) = self.install(|| {
+            plan_sites_for_pileup(
                 &self.header,
                 index,
                 sites,
@@ -1358,6 +1370,7 @@ impl ParallelReader {
             )
         })?;
         let call_cancel = CancelToken::new();
+        let admit_ctx = AdmitCtx::new(index, self.excludes_unmapped(), self.progress.as_deref());
         let mut results = self.run_pooled_tasks(
             tasks.len(),
             single_prefix,
@@ -1368,7 +1381,14 @@ impl ParallelReader {
                 let task = &tasks[i];
                 let mut acc = init();
                 let engine = engine_opt.expect("pileup engine pooled");
-                engine.run_region_task_sites(task, stream, config, |col| f(&mut acc, col))?;
+                engine.run_region_task_sites(
+                    task,
+                    &queries[task.task_index],
+                    stream,
+                    config,
+                    &admit_ctx,
+                    |col| f(&mut acc, col),
+                )?;
                 Ok((task.task_index, acc))
             },
         )?;
@@ -1401,8 +1421,8 @@ impl ParallelReader {
             return Ok(Vec::new());
         }
         self.source.advise_random();
-        let (tasks, single_prefix) = self.install(|| {
-            plan_regions_for_sites_with_filter(
+        let (tasks, single_prefix, queries) = self.install(|| {
+            plan_sites_for_pileup(
                 &self.header,
                 index,
                 sites,
@@ -1413,6 +1433,7 @@ impl ParallelReader {
             )
         })?;
         let call_cancel = CancelToken::new();
+        let admit_ctx = AdmitCtx::new(index, self.excludes_unmapped(), self.progress.as_deref());
         self.run_pooled_workers(
             tasks.len(),
             single_prefix,
@@ -1422,7 +1443,14 @@ impl ParallelReader {
             |acc, engine_opt, stream, i| {
                 let task = &tasks[i];
                 let engine = engine_opt.expect("pileup engine pooled");
-                engine.run_region_task_sites(task, stream, config, |col| f(acc, col))
+                engine.run_region_task_sites(
+                    task,
+                    &queries[task.task_index],
+                    stream,
+                    config,
+                    &admit_ctx,
+                    |col| f(acc, col),
+                )
             },
             std::convert::identity,
         )
