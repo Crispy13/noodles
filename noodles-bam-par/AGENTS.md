@@ -1,0 +1,28 @@
+# noodles-bam-par
+
+## Crate rules
+
+- Work only inside this crate. Don't edit the upstream `noodles-*` crates, the
+  root `Cargo.toml` or this crate's `Cargo.toml`. Don't add dependencies.
+- Keep CRC32 verification on by default.
+- Commit or push only when asked.
+
+## Test rules
+
+Read `TESTING.md` before adding or changing tests.
+
+- Every bug fix needs a regression test. Run it against the unfixed code and
+  report the failure. New behaviour needs tests too, including error paths.
+- Reuse existing fixtures and oracles. Put new unit suites in
+  `src/tests/<topic>.rs`, not in `src/tests.rs`.
+- Get expected values from stock noodles, htslib, the spec or a naive oracle,
+  never from this crate's output.
+- Test one behaviour per test, and name the test after it.
+- Check the error kind or value. A bare `is_err()` is not enough.
+- Don't sleep to wait for threads. Use fixed or printed seeds and unique temp
+  dirs.
+- Never weaken, `#[ignore]` or delete a test to make it pass.
+
+## Before reporting done
+
+Run `scripts/verify_strict.sh`. Say what you ran, skipped and left untested.
