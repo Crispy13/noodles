@@ -5,21 +5,25 @@
 ### Changed (pileup semantics)
 
   * bam-par/pileup: `PileupConfig::max_depth` now reproduces htslib's `bam_plp`
-    `maxcnt` read admission **exactly** in the single-BAM pileups, window mode
+    `maxcnt` read admission **exactly** in every pileup: the single-BAM window mode
     (`pileup()`, `pileup_regions()`, `par_pileup*`, `par_pileup_windows`,
-    `par_pileup_windows_fold`) and site mode (`par_pileup_sites`, `par_pileup_sites_fold`).
+    `par_pileup_windows_fold`), the single-BAM site mode (`par_pileup_sites`,
+    `par_pileup_sites_fold`) and the `MultiBamReader` pileups (`par_pileup`,
+    `par_pileup_windows`, `par_pileup_windows_fold`, `par_pileup_sites`,
+    `par_pileup_sites_fold`), where every sample (BAM) follows htslib on its own, over the
+    reads its reader's `RecordFilter` accepts.
     A column equals what an htslib pileup iterator over the whole contig yields: reads are
-    admitted in file order (after the reader's `RecordFilter`); a read starting where the
-    previous admitted read started is dropped iff at least `max_depth` kept reads still
-    reach that start (a read whose last base is `start - 1` still counts); the first read
-    at each start is always kept.
+    admitted in file order (after the reader's `RecordFilter`); the first read at each
+    start is always kept; a later read at the same start `P` is dropped iff at least
+    `max_depth` kept reads have an exclusive end `>= P` (kept reads that still cover `P`,
+    and kept reads whose last base is the one just before `P`: htslib only removes reads
+    ending before `P - 1` when it emits a column).
     Consequences: column depth **may exceed `max_depth`**; `max_depth == 0` keeps only
     the first read per start (none at `tid 0 / pos 0`, like htslib); `max_depth >=
     i32::MAX` (incl. `usize::MAX`) is unlimited; reads with the `UNMAPPED` flag are
     skipped before admission (previously placed-unmapped reads could enter the pileup);
     zero-reference-span reads never appear in a column. The old behaviour (at most
-    `max_depth` active reads per column) is gone from these paths; only the
-    `MultiBamReader` pileups still use it until they are moved to the same engine.
+    `max_depth` active reads per column) is gone from all paths.
     Results no longer depend on regions or sites, window or task boundaries,
     `PlanConfig` (`target_chunk_bytes`, `max_targets_per_task`, ...), thread count or
     `IoMode`: when the index stream of a window or site task cannot decide a read's
@@ -28,17 +32,24 @@
     back (4x longer look-back per attempt, ending at the contig's first record), emitting
     each column exactly once. Site mode decides it per target column from the index
     queries the task's chunks were built from. New `Progress::pileup_restarts()` and
-    `Progress::pileup_restart_comp_bytes()` expose how often and how much.
+    `Progress::pileup_restart_comp_bytes()` expose how often and how much. In a
+    `MultiBamReader` only the affected sample is re-read (its own index, with its own leaf
+    size, decides the look-back); the other samples keep their streams, and the counters
+    are those of the reader whose stream was re-read. Multi-BAM samples may have different
+    headers (the same contig can have different tids), indexes (BAI / CSI of any
+    `min_shift`) and filters.
 
   * bam-par/planner: the pileup APIs (`par_pileup_windows*` and everything built on them)
     place internal byte-balanced window boundaries at `index leaf start + 1024` bp instead
     of exactly on a leaf start, so reads shorter than 1 kb that start in the previous leaf
     never force a restart. The snapped `emit_interval` / `fetch_interval` are visible in
     the `&WindowTask` passed to `par_pileup_windows` callbacks (user region starts and
-    `max_window_bp` cuts are not moved). `plan_windows`, `ParallelReader::plan_windows`,
-    `par_windows*` and `par_depth_windows` are unchanged. `par_pileup_sites*` does the
-    same for the internal byte-balanced splits of sites that span several index leaves;
-    `plan_regions_for_sites`, `ParallelReader::plan_sites` and `RegionTask` are unchanged.
+    `max_window_bp` cuts are not moved). `MultiBamReader` does the same, with the leaf of
+    the reader with the largest index `min_shift` (leaves nest); `MultiBamReader::
+    plan_windows_in_order` and `par_windows*` are unchanged. `plan_windows`,
+    `ParallelReader::plan_windows`, `par_windows*` and `par_depth_windows` are unchanged. `par_pileup_sites*` does the
+    same for the internal byte-balanced splits of sites that span several index leaves (so
+    does `MultiBamReader::par_pileup_sites*`); `plan_regions_for_sites`, `ParallelReader::plan_sites` and `RegionTask` are unchanged.
 
 ### Changed
 

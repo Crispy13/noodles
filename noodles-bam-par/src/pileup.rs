@@ -13,8 +13,8 @@ use crate::{
     aux::{AuxValueRef, find_aux_float, find_aux_int, find_aux_raw, find_aux_str},
     block_stream::BlockStream,
     ext::{
-        BAM_BASE_LUT, EffCigar, alignment_span_fast_bytes, decode_bam_sequence_into,
-        decode_bam_sequence_string_into, effective_cigar, effective_ref_span,
+        BAM_BASE_LUT, EffCigar, decode_bam_sequence_into, decode_bam_sequence_string_into,
+        effective_cigar, effective_ref_span,
     },
     planner::{
         RegionTask, TargetRegion, WindowTask, leaf_end, leaf_floor, leaf_min_shift,
@@ -83,19 +83,24 @@ fn decode_bam_base_at(raw_bytes: &[u8], seq_start: usize, idx: usize) -> u8 {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PileupConfig {
     /// `htslib`'s `bam_plp_set_maxcnt` (default: `8_000`, matching `samtools`/`pysam`), reproduced
-    /// **exactly** by the single-BAM pileup APIs: the window mode
+    /// **exactly** by every pileup API: the single-BAM window mode
     /// ([`ParallelReader::pileup`](crate::ParallelReader::pileup),
     /// [`ParallelReader::pileup_regions`](crate::ParallelReader::pileup_regions),
     /// [`ParallelReader::par_pileup_windows`](crate::ParallelReader::par_pileup_windows) and the
-    /// `par_pileup*` wrappers) and the site mode
+    /// `par_pileup*` wrappers), the single-BAM site mode
     /// ([`ParallelReader::par_pileup_sites`](crate::ParallelReader::par_pileup_sites),
-    /// [`ParallelReader::par_pileup_sites_fold`](crate::ParallelReader::par_pileup_sites_fold)).
+    /// [`ParallelReader::par_pileup_sites_fold`](crate::ParallelReader::par_pileup_sites_fold)) and
+    /// the multi-BAM pileups ([`MultiBamReader`](crate::MultiBamReader)), where it applies to
+    /// every sample (BAM) on its own.
     ///
     /// Every column equals what an `htslib` `bam_plp` iterator over the whole contig yields for
-    /// that column: reads are admitted in file order (after the reader's
-    /// [`RecordFilter`](crate::RecordFilter)); a read that starts at the same position as the
-    /// previous admitted read is dropped when at least `max_depth` kept reads still reach that
-    /// position. The first read at each start position is always kept. Consequently:
+    /// that column (for a [`MultiBamReader`](crate::MultiBamReader): for that sample's BAM alone):
+    /// reads are admitted in file order (after the reader's
+    /// [`RecordFilter`](crate::RecordFilter)). The first read at each start position is always
+    /// kept. A later read at the same start position `P` is dropped when at least `max_depth`
+    /// kept reads have an exclusive end `>= P`, that is kept reads that still cover `P` and kept
+    /// reads whose last base is the one just before `P` (`htslib` only removes reads that end
+    /// before `P - 1` when it emits a column). Consequently:
     ///
     /// * the depth of a column **can exceed `max_depth`** (a deep pile of reads starting at
     ///   different positions is not truncated); `max_depth` bounds how many reads are admitted per
@@ -108,12 +113,11 @@ pub struct PileupConfig {
     /// * results do not depend on regions or sites, window or task boundaries,
     ///   [`PlanConfig`](crate::PlanConfig) settings, thread count or [`IoMode`](crate::IoMode).
     ///   When the index stream of a window or site task cannot decide a read's admission, the
-    ///   task is transparently re-read from further back (see
-    ///   [`Progress::pileup_restarts`](crate::Progress::pileup_restarts)); site-mode columns are
+    ///   task (for a [`MultiBamReader`](crate::MultiBamReader): only the affected sample's
+    ///   stream) is transparently re-read from further back (see
+    ///   [`Progress::pileup_restarts`](crate::Progress::pileup_restarts), counted in the
+    ///   [`Progress`] of the reader whose stream was re-read); columns are
     ///   emitted exactly once either way.
-    ///
-    /// The multi-BAM pileups ([`MultiBamReader`](crate::MultiBamReader)) still apply the previous
-    /// "at most `max_depth` active reads per column" cap.
     pub max_depth: usize,
     /// Minimum Phred base quality required for aligned bases (`M`/`=`/`X`); deletions and ref-skips
     /// are unaffected (default: `0`).
@@ -935,17 +939,14 @@ impl ActiveCursor {
     }
 }
 
-/// "No legacy depth cap": passed to the push functions by the `htslib`-exact window path, whose
-/// admission is decided by [`Admission`] before a read is pushed.
-const NO_LEGACY_CAP: usize = usize::MAX;
-
-/// Per-call context of the window-mode `max_depth` admission (see [`PileupEngine::run_window`]).
+/// Per-reader context of the `max_depth` admission restarts (see [`PileupEngine::run_window`],
+/// [`PileupEngine::run_region_task_sites`] and the multi-BAM pileup).
 pub(crate) struct AdmitCtx<'a> {
-    index: &'a BamIndex,
+    pub(crate) index: &'a BamIndex,
     /// Index leaf shift (`min_shift`; 14 for BAI).
-    min_shift: u8,
-    exclude_unmapped: bool,
-    stats: Option<&'a Progress>,
+    pub(crate) min_shift: u8,
+    pub(crate) exclude_unmapped: bool,
+    pub(crate) stats: Option<&'a Progress>,
 }
 
 impl<'a> AdmitCtx<'a> {
@@ -999,7 +1000,7 @@ struct SiteRestart {
 /// Sorts `ivs` and merges intervals that overlap or touch with at most one start between them:
 /// when one query ends exactly where the next query's leaf begins, the start at that boundary is
 /// complete as well (reads that end there overlap the first query's last leaf).
-fn normalize_intervals(ivs: &mut Vec<(u64, u64)>) {
+pub(crate) fn normalize_intervals(ivs: &mut Vec<(u64, u64)>) {
     ivs.sort_unstable();
     let mut w = 0usize;
     for r in 1..ivs.len() {
@@ -1016,7 +1017,7 @@ fn normalize_intervals(ivs: &mut Vec<(u64, u64)>) {
 
 /// Reference span of `raw`'s effective (CG-resolved) CIGAR, as `bam_cigar2rlen` computes it.
 #[inline(always)]
-fn read_ref_span(raw: &[u8]) -> io::Result<u64> {
+pub(crate) fn read_ref_span(raw: &[u8]) -> io::Result<u64> {
     if u16::from_le_bytes([raw[12], raw[13]]) == 1 {
         let off = 32 + usize::from(raw[8]);
         if let Some(b) = raw.get(off..off + 4) {
@@ -1128,22 +1129,6 @@ impl PileupEngine {
         }
     }
 
-    /// Legacy (non-`htslib`) depth cap: accept a read only while fewer than `max_depth` reads are
-    /// active at `target_pos`. Used by the multi-BAM pileup only.
-    ///
-    // TODO(stage 4): replace by [`Admission`] in `multi.rs`, then delete this and the `max_depth`
-    // parameters of the push functions.
-    #[inline]
-    fn legacy_cap_accepts(&mut self, target_pos: usize, max_depth: usize) -> bool {
-        if self.active.len() >= max_depth {
-            self.prune_expired(target_pos);
-            if self.active.len() >= max_depth {
-                return false;
-            }
-        }
-        true
-    }
-
     #[inline]
     #[allow(clippy::too_many_arguments)]
     fn push_single_op_raw(
@@ -1152,12 +1137,11 @@ impl PileupEngine {
         align_start: usize,
         align_end: usize,
         target_pos: usize,
-        max_depth: usize,
         l_read_name: usize,
         code: u8,
         op_len: u32,
     ) -> io::Result<()> {
-        if align_end < target_pos || !self.legacy_cap_accepts(target_pos, max_depth) {
+        if align_end < target_pos {
             return Ok(());
         }
         let align_start_u32 = u32::try_from(align_start).map_err(|_| {
@@ -1207,11 +1191,10 @@ impl PileupEngine {
         align_start: usize,
         align_end: usize,
         target_pos: usize,
-        max_depth: usize,
         l_read_name: usize,
         eff: EffCigar,
     ) -> io::Result<()> {
-        if align_end < target_pos || !self.legacy_cap_accepts(target_pos, max_depth) {
+        if align_end < target_pos {
             return Ok(());
         }
         let align_start_u32 = u32::try_from(align_start).map_err(|_| {
@@ -1272,101 +1255,15 @@ impl PileupEngine {
         Ok(())
     }
 
-    #[inline]
-    pub(crate) fn try_push_raw_if_covering(
-        &mut self,
-        raw: &[u8],
-        align_start: usize,
-        cur_pos: usize,
-        max_depth: usize,
-    ) -> io::Result<()> {
-        let n_cigar_op = u16::from_le_bytes([raw[12], raw[13]]);
-        if n_cigar_op == 0 {
-            return Ok(());
-        }
-        let l_read_name = usize::from(raw[8]);
-        let cigar_start = 32 + l_read_name;
-        if n_cigar_op == 1 {
-            let word = u32::from_le_bytes([
-                raw[cigar_start],
-                raw[cigar_start + 1],
-                raw[cigar_start + 2],
-                raw[cigar_start + 3],
-            ]);
-            let code = (word & 0x0F) as u8;
-            if code > 8 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("invalid BAM CIGAR op code {code}"),
-                ));
-            }
-            // A lone `<l_seq>S` may still be a `CG` placeholder (`htslib` resolves any `n_cigar >= 1`
-            // whose first op is `l_seq S`); every other single op is final.
-            if code != 4 {
-                if !matches!(code, 0 | 2 | 3 | 7 | 8) {
-                    return Ok(());
-                }
-                let op_len = word >> 4;
-                if op_len == 0 {
-                    return Ok(());
-                }
-                let align_end =
-                    align_start
-                        .checked_add((op_len as usize) - 1)
-                        .ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "alignment end position overflow",
-                            )
-                        })?;
-                return self.push_single_op_raw(
-                    raw,
-                    align_start,
-                    align_end,
-                    cur_pos.max(align_start),
-                    max_depth,
-                    l_read_name,
-                    code,
-                    op_len,
-                );
-            }
-        }
-
-        // `effective_cigar` returns after a single header compare unless the first op is `l_seq S`.
-        let eff = effective_cigar(raw)?;
-        if n_cigar_op == 1 && !eff.from_cg {
-            return Ok(());
-        }
-        let cigar_bytes = &raw[eff.off..eff.off + eff.n_ops as usize * 4];
-        let Some(span) = alignment_span_fast_bytes(cigar_bytes)? else {
-            return Ok(());
-        };
-        let align_end = align_start.checked_add(span - 1).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "alignment end position overflow",
-            )
-        })?;
-        self.push_multi_op_raw(
-            raw,
-            align_start,
-            align_end,
-            cur_pos.max(align_start),
-            max_depth,
-            l_read_name,
-            eff,
-        )
-    }
-
     /// Pushes a record whose `align_end` (computed from the effective CIGAR by the caller) is known.
+    /// The caller has already decided (`max_depth` admission) that the read is kept.
     #[inline]
-    pub(crate) fn push_from_raw_slice(
+    fn push_from_raw_slice(
         &mut self,
         raw: &[u8],
         align_start: usize,
         align_end: usize,
         target_pos: usize,
-        max_depth: usize,
     ) -> io::Result<()> {
         let n_cigar_op = u16::from_le_bytes([raw[12], raw[13]]);
         if n_cigar_op == 0 {
@@ -1401,7 +1298,6 @@ impl PileupEngine {
                     align_start,
                     align_end,
                     target_pos,
-                    max_depth,
                     l_read_name,
                     code,
                     op_len,
@@ -1412,15 +1308,7 @@ impl PileupEngine {
         if n_cigar_op == 1 && !eff.from_cg {
             return Ok(());
         }
-        self.push_multi_op_raw(
-            raw,
-            align_start,
-            align_end,
-            target_pos,
-            max_depth,
-            l_read_name,
-            eff,
-        )
+        self.push_multi_op_raw(raw, align_start, align_end, target_pos, l_read_name, eff)
     }
 
     #[inline]
@@ -1480,14 +1368,14 @@ impl PileupEngine {
 
     /// Pushes a read that [`Admission`] kept and that reaches `target_pos` (1-based).
     #[inline]
-    fn push_admitted(
+    pub(crate) fn push_admitted(
         &mut self,
         raw: &[u8],
         align_start: usize,
         align_end: usize,
         target_pos: usize,
     ) -> io::Result<()> {
-        self.push_from_raw_slice(raw, align_start, align_end, target_pos, NO_LEGACY_CAP)
+        self.push_from_raw_slice(raw, align_start, align_end, target_pos)
     }
 
     /// Streams one window and emits its columns exactly as an `htslib` `bam_plp` iterator over

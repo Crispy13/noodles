@@ -41,9 +41,6 @@
 //! ([`Complete::Intervals`], with `lo = 0` for a query of the contig's first leaf); a stream that
 //! is contiguous from the contig's first record is [`Complete::All`].
 
-// Some accessors are only used by tests and by the multi-BAM pileup (a later stage).
-#![allow(dead_code)]
-
 use std::{cmp::Reverse, collections::BinaryHeap};
 
 /// `maxcnt` values at or above this are "unlimited" (htslib passes an `int`).
@@ -485,6 +482,7 @@ impl Admission {
 
     /// Largest `end0` (exclusive) of an [`Verdict::Unknown`] read with non-zero span, if any.
     /// Every column `>= ` this value is not covered by an Unknown read.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn unknown_max_end0(&self) -> Option<u64> {
         (self.unknown_max_end0 != 0).then_some(self.unknown_max_end0)

@@ -3038,17 +3038,6 @@ fn oracle_pileup_window(
     oracle_pileup_window_impl(records, win_start, win_end, config, Some(&kept))
 }
 
-/// Column oracle for the legacy per-column cap (`active.len() < max_depth`), which the multi-BAM
-/// pileups still apply (stage 4 moves them to htslib semantics).
-fn oracle_pileup_window_legacy_cap(
-    records: &[RecordBuf],
-    win_start: usize,
-    win_end: usize,
-    config: PileupConfig,
-) -> std::collections::BTreeMap<usize, Vec<OracleSegment>> {
-    oracle_pileup_window_impl(records, win_start, win_end, config, None)
-}
-
 fn oracle_pileup_window_impl(
     records: &[RecordBuf],
     win_start: usize,
@@ -3321,8 +3310,8 @@ fn test_pileup_max_depth_prunes_expired_reads_before_dropping_new_reads() -> io:
     let quals5 = QualityScores::from(vec![30; 5]);
 
     // Exactly 3 reads ending at position 10, immediately followed by 3 reads starting at pos 11.
-    // The multi-BAM pileup (stage 4) still prunes expired reads before enforcing the legacy cap:
-    // without that, active.len() == max_depth (3) at cur_pos=11 dropped all 3 reads starting at 11.
+    // `old1..3` end at 10 and `new1..3` start at 11: whether the old reads still count when
+    // `new2`/`new3` are admitted decides how many of the new reads are kept.
     let records = vec![
         RecordBuf::builder()
             .set_name("old1")
@@ -3399,7 +3388,7 @@ fn test_pileup_max_depth_prunes_expired_reads_before_dropping_new_reads() -> io:
         .collect();
     assert_eq!(single_depths, expected);
 
-    // Same input on MultiBamReader::par_pileup (legacy cap, unchanged).
+    // MultiBamReader follows htslib per sample as well: both samples see the single-BAM result.
     let fix2 = TempBamFixture::create(&header, &records, true)?;
     let r1 = ParallelReader::from_path(&fix.bam_path)?;
     let r2 = ParallelReader::from_path(&fix2.bam_path)?;
@@ -3415,7 +3404,8 @@ fn test_pileup_max_depth_prunes_expired_reads_before_dropping_new_reads() -> io:
         },
     )?;
     let multi_depths: Vec<(usize, usize, usize)> = per_win.into_iter().flatten().collect();
-    let expected_multi: Vec<(usize, usize, usize)> = (6..=15).map(|p| (p, 3, 3)).collect();
+    let expected_multi: Vec<(usize, usize, usize)> =
+        expected.iter().map(|&(p, d)| (p, d, d)).collect();
     assert_eq!(multi_depths, expected_multi);
 
     Ok(())
@@ -3952,9 +3942,9 @@ fn test_oracle_multi_bam_mpileup_parity() -> io::Result<()> {
                 assert!(cols.is_empty());
                 continue;
             }
-            let m0 = oracle_pileup_window_legacy_cap(&recs0, ws, we, cfg);
-            let m1 = oracle_pileup_window_legacy_cap(&recs1, ws, we, cfg);
-            let m2 = oracle_pileup_window_legacy_cap(&recs2, ws, we, cfg);
+            let m0 = oracle_pileup_window(&recs0, ws, we, cfg);
+            let m1 = oracle_pileup_window(&recs1, ws, we, cfg);
+            let m2 = oracle_pileup_window(&recs2, ws, we, cfg);
             let mut expected = Vec::new();
             for p in ws..=we {
                 let s0 = m0.get(&p).cloned().unwrap_or_default();
@@ -4545,10 +4535,13 @@ fn test_multi_bam_streaming_pileup_parity_and_depth_cap() -> io::Result<()> {
         let mut recs = Vec::with_capacity(n);
         for i in 0..n {
             // Create two separated clusters (1_000..1_200 and 40_000..40_250) with indels & skips.
+            // Consecutive reads share a start, so a small `max_depth` drops every second one.
+            let j = if i < n / 2 { i } else { i - n / 2 };
+            let pair = j - j % 2;
             let pos = if i < n / 2 {
-                1_000 + (i * 3) % 150
+                1_000 + (pair * 3) % 150
             } else {
-                40_000 + ((i - n / 2) * 4) % 200
+                40_000 + (pair * 4) % 200
             };
             let seq: Vec<u8> = (0..35)
                 .map(|j| bases[(j + seed_bias + rng.gen_range(4)) & 3])
@@ -4632,8 +4625,8 @@ fn test_multi_bam_streaming_pileup_parity_and_depth_cap() -> io::Result<()> {
         let got: Vec<(usize, Vec<OracleSegment>, Vec<OracleSegment>)> =
             parts.into_iter().flatten().collect();
 
-        let exp_a = oracle_pileup_window_legacy_cap(&recs_a, 990, 40_300, cfg);
-        let exp_b = oracle_pileup_window_legacy_cap(&recs_b, 990, 40_300, cfg);
+        let exp_a = oracle_pileup_window(&recs_a, 990, 40_300, cfg);
+        let exp_b = oracle_pileup_window(&recs_b, 990, 40_300, cfg);
         let mut all_pos: Vec<usize> = exp_a.keys().chain(exp_b.keys()).copied().collect();
         all_pos.sort_unstable();
         all_pos.dedup();
@@ -4672,12 +4665,55 @@ fn test_multi_bam_streaming_pileup_parity_and_depth_cap() -> io::Result<()> {
         .collect();
     assert_eq!(got_full, (995usize..=1060).collect::<Vec<_>>());
 
-    let cfg_cap = PileupConfig::default().with_max_depth(2);
-    multi.par_pileup(&region, cfg_cap, |col| {
-        assert!(col.sample(0).depth() <= 2);
-        assert!(col.sample(1).depth() <= 2);
-        Ok(())
-    })?;
+    // `max_depth` follows htslib per sample: a column can exceed it (the first read at each start
+    // is always kept), so compare with the htslib oracle of each sample on its own.
+    for max_depth in [0usize, 1, 2] {
+        let cfg_cap = PileupConfig::default().with_max_depth(max_depth);
+        let got: Vec<(usize, Vec<OracleSegment>, Vec<OracleSegment>)> = multi
+            .par_pileup_windows(
+                Some(std::slice::from_ref(&region)),
+                cfg_cap,
+                Vec::new,
+                |acc, _task, col| {
+                    acc.push((
+                        col.pos(),
+                        collect_col_segments(&col.sample(0)),
+                        collect_col_segments(&col.sample(1)),
+                    ));
+                    Ok(())
+                },
+            )?
+            .into_iter()
+            .flatten()
+            .collect();
+        let exp_a = oracle_pileup_window(&recs_a, 990, 40_300, cfg_cap);
+        let exp_b = oracle_pileup_window(&recs_b, 990, 40_300, cfg_cap);
+        let mut all_pos: Vec<usize> = exp_a.keys().chain(exp_b.keys()).copied().collect();
+        all_pos.sort_unstable();
+        all_pos.dedup();
+        let expected: Vec<(usize, Vec<OracleSegment>, Vec<OracleSegment>)> = all_pos
+            .into_iter()
+            .map(|p| {
+                (
+                    p,
+                    exp_a.get(&p).cloned().unwrap_or_default(),
+                    exp_b.get(&p).cloned().unwrap_or_default(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got, expected,
+            "multi max_depth={max_depth} vs htslib oracle"
+        );
+        // The cap really bites in this fixture (otherwise the comparison proves little).
+        if max_depth <= 1 {
+            let full = oracle_pileup_window(&recs_a, 990, 40_300, PileupConfig::default());
+            assert!(
+                exp_a.values().map(Vec::len).sum::<usize>()
+                    < full.values().map(Vec::len).sum::<usize>()
+            );
+        }
+    }
 
     Ok(())
 }
@@ -4888,7 +4924,7 @@ fn test_shared_thread_pool_multi_bam_concurrent_and_nested_stealing() -> io::Res
     assert_eq!(explicit_out, inherited_out);
 
     for (sample_idx, got) in explicit_out.iter().enumerate() {
-        let oracle = oracle_pileup_window_legacy_cap(&all_recs[sample_idx], 1_000, 1_500, pcfg);
+        let oracle = oracle_pileup_window(&all_recs[sample_idx], 1_000, 1_500, pcfg);
         let expected: Vec<(usize, Vec<OracleSegment>)> = site_coords
             .iter()
             .filter_map(|p| oracle.get(p).cloned().map(|s| (*p, s)))
@@ -18653,14 +18689,14 @@ mod pileup_admission_sites {
     // Site layouts
     // ---------------------------------------------------------------------------------------
 
-    fn site(tid: usize, pos1: usize) -> Spec {
+    pub(super) fn site(tid: usize, pos1: usize) -> Spec {
         Spec::new(tid, pos1, pos1)
     }
 
     /// Where reads exist on each contig of the deep fixture (1-based upper bound for random sites).
-    const READ_HI: [usize; 4] = [110_000, 85_000, 55_000, 29_000];
+    pub(super) const READ_HI: [usize; 4] = [110_000, 85_000, 55_000, 29_000];
 
-    fn single_bp_sites(rng: &mut TestRng, n: usize) -> Vec<Spec> {
+    pub(super) fn single_bp_sites(rng: &mut TestRng, n: usize) -> Vec<Spec> {
         (0..n)
             .map(|_| {
                 let tid = rng.gen_range(4);
@@ -18669,7 +18705,7 @@ mod pileup_admission_sites {
             .collect()
     }
 
-    fn short_intervals(rng: &mut TestRng, n: usize) -> Vec<Spec> {
+    pub(super) fn short_intervals(rng: &mut TestRng, n: usize) -> Vec<Spec> {
         (0..n)
             .map(|_| {
                 let tid = rng.gen_range(4);
@@ -18681,7 +18717,7 @@ mod pileup_admission_sites {
 
     /// Dense clusters inside the deep piles (66,037 with 20k reads, the d-1..d+2 piles at
     /// 104,001.., the contig-1 piles) with single bp sites 2 bp apart plus short intervals.
-    fn pile_clusters() -> Vec<Spec> {
+    pub(super) fn pile_clusters() -> Vec<Spec> {
         let mut v = Vec::new();
         for p in (66_020..66_130).step_by(3) {
             v.push(site(0, p));
@@ -18705,7 +18741,7 @@ mod pileup_admission_sites {
     /// Sites at `leaf start + {0, 1, 2, 100, 1023, 1024}` (1-based: `+ 1`) for 2^14 and 2^12 leaves,
     /// plus the last base of the previous leaf and the second base of the next one (adjacent leaves
     /// of separate queries).
-    fn leaf_offset_sites() -> Vec<Spec> {
+    pub(super) fn leaf_offset_sites() -> Vec<Spec> {
         let mut v = Vec::new();
         for (shift, ks) in [
             (14usize, vec![1usize, 2, 3, 5, 8]),
@@ -18729,7 +18765,7 @@ mod pileup_admission_sites {
     }
 
     /// Sites where no read starts or covers anything (gaps), an empty contig and a tail.
-    fn gap_sites() -> Vec<Spec> {
+    pub(super) fn gap_sites() -> Vec<Spec> {
         let mut v = Vec::new();
         for p in (100_100..103_900).step_by(400) {
             v.push(site(0, p));
@@ -18744,7 +18780,7 @@ mod pileup_admission_sites {
         v
     }
 
-    fn spread_sites() -> Vec<Spec> {
+    pub(super) fn spread_sites() -> Vec<Spec> {
         let mut v = Vec::new();
         for (tid, &hi) in READ_HI.iter().enumerate() {
             for p in (100..hi).step_by(2_500) {
@@ -18755,7 +18791,7 @@ mod pileup_admission_sites {
     }
 
     /// Duplicates, nested and overlapping intervals (the API merges them into disjoint spans).
-    fn dup_overlap(base: &[Spec], rng: &mut TestRng) -> Vec<Spec> {
+    pub(super) fn dup_overlap(base: &[Spec], rng: &mut TestRng) -> Vec<Spec> {
         let mut v = base.to_vec();
         v.extend(base.iter().rev());
         for s in base {
@@ -18769,7 +18805,7 @@ mod pileup_admission_sites {
     }
 
     /// Long multi-leaf intervals (internal byte-balanced splits with small chunk budgets).
-    fn wide_intervals() -> Vec<Spec> {
+    pub(super) fn wide_intervals() -> Vec<Spec> {
         vec![
             Spec::new(0, 20_001, 70_000),
             Spec::new(1, 5_000, 80_000),
@@ -19593,6 +19629,1025 @@ mod pileup_admission_sites {
             cfg.skip_empty = true;
             let run = run_and_check(&scn, &sets.lists, &cfg, None);
             assert!(run.restarts > 0, "{cfg:?}");
+        }
+    }
+}
+
+// =============================================================================================
+// Stage 4: htslib-exact `max_depth` admission in the multi-BAM pileups
+// (`MultiBamReader::par_pileup`, `par_pileup_windows[_fold]`, `par_pileup_sites[_fold]`).
+//
+// Every sample (BAM) of a multi-column must equal the column an `htslib` `bam_plp` iterator
+// over the whole contig yields for that BAM alone (`maxcnt = max_depth`, the reader's own
+// `RecordFilter`, unmapped reads skipped). Oracle: the per-sample `HtsPlpSim` columns, combined
+// with the multi API's `skip_empty` rule.
+//
+// Fixtures: four BAMs with different contents (30x short reads, a deep pile + long reads, long
+// reads only, plain 20x with empty contigs), different headers (reference order, an extra contig,
+// missing contigs, so the same contig has different tids and `tid 0` is a different contig per
+// BAM), different indexes (BAI / CSI14 / CSI12, rotated per configuration) and different
+// `RecordFilter`s per reader.
+//
+// `NOODLES_BAM_PAR_FULL_MATRIX=1` runs the full cartesian matrix (release builds; debug builds run
+// a larger sample), `NOODLES_BAM_PAR_MATRIX_SEED=<u64>` replays a sample (the seed is printed).
+// =============================================================================================
+mod pileup_admission_multi {
+    use super::admission_suite::htslib_kept_of;
+    use super::pileup_admission_sites::{
+        READ_HI, dup_overlap, gap_sites, leaf_offset_sites, pile_clusters, short_intervals,
+        single_bp_sites, site, spread_sites, wide_intervals,
+    };
+    use super::pileup_admission_windows::{
+        CHUNKS, Contrib, DEPTHS, FNV, Fx, LENS, MAX_WINS, Spec, THREADS, build_indexes, col_sig,
+        deep_reads, filter_of, flag_mix, fold, full_matrix, leaf_offset_regions, m, matrix_seed,
+        mixed_regions, pile, push, scaled, seg_hash, short30x_reads, to_record, union, varied,
+        whole_contigs,
+    };
+    use super::*;
+    use crate::MultiPileupColumn;
+    use noodles_bam::Index as BamIndex;
+    use std::{
+        collections::HashMap,
+        sync::{Mutex, OnceLock, Weak},
+    };
+
+    const N: usize = 4;
+    const XLEN: usize = 20_000;
+    const MAX_TARGETS: [Option<usize>; 4] = [None, Some(1), Some(3), Some(50)];
+
+    /// Canonical contigs: `c0..c3` of the single-BAM fixtures plus the extra contig `4` (`x4`).
+    fn canon_len(c: usize) -> usize {
+        if c < 4 { LENS[c] } else { XLEN }
+    }
+
+    fn canon_name(c: usize) -> String {
+        if c < 4 {
+            format!("c{c}")
+        } else {
+            format!("x{c}")
+        }
+    }
+
+    fn header_for(order: &[usize]) -> sam::Header {
+        let mut hdr_map = Map::<SamHeaderRecord>::default();
+        hdr_map
+            .other_fields_mut()
+            .insert(SORT_ORDER, COORDINATE.into());
+        let mut b = sam::Header::builder().set_header(hdr_map);
+        for &c in order {
+            b = b.add_reference_sequence(
+                canon_name(c),
+                Map::<ReferenceSequence>::new(NonZero::new(canon_len(c)).unwrap()),
+            );
+        }
+        b.build()
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Fixture
+    // ---------------------------------------------------------------------------------------
+
+    /// `(canonical contig, 1-based position, depth, hash)` of a non-empty expected column.
+    type SCol = (u32, u32, u32, u64);
+    /// `(filter id, max_depth, min_base_quality)` -> expected columns.
+    type ExpectedCache = HashMap<(u8, usize, u8), Arc<Vec<SCol>>>;
+
+    struct Samp {
+        /// Canonical contig of every tid of this BAM's header.
+        order: Vec<usize>,
+        recs: Vec<RecordBuf>,
+        fix: TempBamFixture,
+        idx: [Arc<BamIndex>; 3],
+        contribs: OnceLock<Vec<Vec<Contrib>>>,
+        exp: Mutex<ExpectedCache>,
+    }
+
+    impl Samp {
+        /// `fxs` use canonical contig numbers; reads on contigs absent from `order` are dropped.
+        fn build(order: &[usize], fxs: Vec<Fx>, seed: u64) -> Samp {
+            let mut fxs: Vec<Fx> = fxs
+                .into_iter()
+                .filter_map(|mut f| {
+                    if let Some(c) = f.tid {
+                        f.tid = Some(order.iter().position(|&o| o == c)?);
+                    }
+                    Some(f)
+                })
+                .collect();
+            fxs.sort_by_key(|f| (f.tid.unwrap_or(usize::MAX), f.pos0));
+            let mut rng = TestRng::new(seed);
+            let recs: Vec<RecordBuf> = fxs
+                .iter()
+                .enumerate()
+                .map(|(i, f)| to_record(i, f, &mut rng))
+                .collect();
+            let fix = TempBamFixture::create(&header_for(order), &recs, false).unwrap();
+            let idx = build_indexes(&fix.bam_path, &fxs).unwrap();
+            Samp {
+                order: order.to_vec(),
+                recs,
+                fix,
+                idx,
+                contribs: OnceLock::new(),
+                exp: Mutex::new(HashMap::new()),
+            }
+        }
+
+        /// Non-empty columns of this BAM alone, sorted by `(canonical contig, pos)`.
+        fn expected(&self, filter_id: u8, max_depth: usize, min_bq: u8) -> Arc<Vec<SCol>> {
+            let key = (filter_id, max_depth.min(i32::MAX as usize), min_bq);
+            if let Some(v) = self.exp.lock().unwrap().get(&key) {
+                return v.clone();
+            }
+            let filter = filter_of(filter_id);
+            let idxs: Vec<usize> = (0..self.recs.len())
+                .filter(|&i| {
+                    let r = &self.recs[i];
+                    filter.matches_decoded(
+                        r.flags(),
+                        r.mapping_quality(),
+                        r.reference_sequence_id(),
+                        r.sequence().as_ref().len(),
+                        r.template_length(),
+                    )
+                })
+                .collect();
+            let kept = htslib_kept_of(&self.recs, &idxs, max_depth);
+            let contribs = self.contribs.get_or_init(|| {
+                self.recs
+                    .iter()
+                    .map(|rec| {
+                        let Some(tid) = rec.reference_sequence_id() else {
+                            return Vec::new();
+                        };
+                        let len = canon_len(self.order[tid]);
+                        let mut out = Vec::new();
+                        for (pos, segs) in build_oracle_columns(std::slice::from_ref(rec), 1, len) {
+                            for seg in segs {
+                                out.push(Contrib {
+                                    pos: pos as u32,
+                                    hash: seg_hash(
+                                        seg.name.as_bytes(),
+                                        seg.qpos,
+                                        seg.base,
+                                        seg.qual,
+                                        [seg.is_del, seg.is_refskip, seg.is_head, seg.is_tail],
+                                        seg.indel,
+                                        &seg.inserted,
+                                    ),
+                                    qual: seg.qual,
+                                    del_or_skip: seg.is_del || seg.is_refskip,
+                                });
+                            }
+                        }
+                        out
+                    })
+                    .collect()
+            });
+            let mut acc: Vec<Vec<(u32, u64)>> = self
+                .order
+                .iter()
+                .map(|&c| vec![(0, FNV); canon_len(c) + 2])
+                .collect();
+            for (i, rec) in self.recs.iter().enumerate() {
+                if !kept[i] {
+                    continue;
+                }
+                let Some(tid) = rec.reference_sequence_id() else {
+                    continue;
+                };
+                for c in &contribs[i] {
+                    if min_bq > 0 && !c.del_or_skip && c.qual.is_none_or(|q| q < min_bq) {
+                        continue;
+                    }
+                    let e = &mut acc[tid][c.pos as usize];
+                    e.0 += 1;
+                    e.1 = fold(e.1, c.hash);
+                }
+            }
+            let mut out: Vec<SCol> = Vec::new();
+            for (tid, cols) in acc.iter().enumerate() {
+                for (pos, &(depth, hash)) in cols.iter().enumerate() {
+                    if depth > 0 {
+                        out.push((self.order[tid] as u32, pos as u32, depth, hash));
+                    }
+                }
+            }
+            out.sort_unstable_by_key(|c| (c.0, c.1));
+            let out = Arc::new(out);
+            self.exp.lock().unwrap().insert(key, out.clone());
+            out
+        }
+    }
+
+    /// 20x of 100 bp reads on every canonical contig listed in `contigs` (`span` bp each).
+    fn plain20x_reads(rng: &mut TestRng, contigs: &[usize], span: usize) -> Vec<Fx> {
+        let mut v = Vec::new();
+        for &tid in contigs {
+            push(&mut v, tid, 0, 0, m(100));
+            for j in 0..span / 5 {
+                let pos0 = j * 5 + rng.gen_range(5);
+                let flag = if rng.gen_range(40) == 0 { 1024 } else { 0 };
+                push(&mut v, tid, pos0, flag, m(100));
+            }
+        }
+        v
+    }
+
+    /// Long reads only: 2-45 kb reads, piles of identical-start long reads next to leaf boundaries
+    /// and reads from position 0, on canonical contigs 0 and 2.
+    fn long_reads(rng: &mut TestRng) -> Vec<Fx> {
+        let mut v = Vec::new();
+        for (tid, hi) in [(0usize, 140_000usize), (2, 55_000)] {
+            push(&mut v, tid, 0, 0, m(scaled(30_000, 12_000)));
+            for _ in 0..scaled(90, 14) {
+                let len = [1_500usize, 6_000, 20_000, scaled(45_000, 24_000)][rng.gen_range(4)];
+                let pos0 = rng.gen_range(hi);
+                let flag = flag_mix(rng);
+                push(&mut v, tid, pos0, flag, m(len));
+            }
+            // Identical starts, long, near the 2^14 leaf starts.
+            for k in [1usize, 3] {
+                for off in [-3i64, 0, 700] {
+                    let pos0 = ((k << 14) as i64 + off) as usize;
+                    pile(
+                        &mut v,
+                        rng,
+                        tid,
+                        pos0,
+                        scaled(7, 5),
+                        scaled(12_000, 5_000),
+                        false,
+                    );
+                }
+            }
+        }
+        v
+    }
+
+    struct MFix {
+        samples: Vec<Samp>,
+    }
+
+    /// Per-reader filter id `filters[i]` (see `filter_of`: 0 = all, 1 = mapped primary).
+    const BASE_FILTERS: [u8; N] = [1, 0, 1, 0];
+
+    impl MFix {
+        fn build() -> MFix {
+            let mut rng = TestRng::new(0x4D55_1717);
+            // S0: 30x short reads on c0..c2, the reference order of the primary header.
+            let s0 = Samp::build(&[0, 1, 2, 3], short30x_reads(&mut rng), 0x51);
+            // S1: deep piles + long reads; an extra contig first (its tid 0 is not c0), c0 is tid 2.
+            let mut deep = deep_reads(&mut rng);
+            push(&mut deep, 4, 0, 0, m(40));
+            push(&mut deep, 4, 0, 0, m(40));
+            for i in 0..scaled(400, 150) {
+                let pos0 = 50 + i * 40 + rng.gen_range(30);
+                push(
+                    &mut deep,
+                    4,
+                    pos0,
+                    flag_mix(&mut rng),
+                    varied(&mut rng, false),
+                );
+            }
+            pile(&mut deep, &mut rng, 4, 5_000, 30, 20, false);
+            let s1 = Samp::build(&[4, 1, 0, 3, 2], deep, 0x52);
+            // S2: long reads, lacks c1 and c3; c0 is tid 0 (the iterator quirk applies to it).
+            let s2 = Samp::build(&[0, 2], long_reads(&mut rng), 0x53);
+            // S3: reversed order, all contigs in the header but reads on c0 and c3 only.
+            let span = scaled(30_000, 10_000);
+            let s3 = Samp::build(&[3, 2, 1, 0], plain20x_reads(&mut rng, &[0, 3], span), 0x54);
+            MFix {
+                samples: vec![s0, s1, s2, s3],
+            }
+        }
+    }
+
+    /// Shares one fixture between concurrently running tests; it is removed with the last user.
+    fn fix() -> Arc<MFix> {
+        static SHARED: Mutex<Weak<MFix>> = Mutex::new(Weak::new());
+        let mut g = SHARED.lock().unwrap();
+        if let Some(a) = g.upgrade() {
+            return a;
+        }
+        let a = Arc::new(MFix::build());
+        *g = Arc::downgrade(&a);
+        a
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Columns
+    // ---------------------------------------------------------------------------------------
+
+    /// A multi-column: canonical contig, position and `(depth, hash)` of every sample.
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    struct MCol {
+        c: u32,
+        pos: u32,
+        per: Vec<(u32, u64)>,
+    }
+
+    fn mcol_of(col: &MultiPileupColumn<'_>) -> MCol {
+        let name = col.reference_name();
+        let c: u32 = std::str::from_utf8(&name[1..]).unwrap().parse().unwrap();
+        let per = (0..col.len())
+            .map(|i| {
+                let s = col_sig(&col.sample(i));
+                assert_eq!(s.pos as usize, col.pos());
+                (s.depth, s.hash)
+            })
+            .collect();
+        MCol {
+            c,
+            pos: col.pos() as u32,
+            per,
+        }
+    }
+
+    /// The multi-columns inside `specs` (canonical contigs = the primary reader's tids) from the
+    /// per-sample expected columns, with the multi API's `skip_empty` rule.
+    fn combine(per_sample: &[Arc<Vec<SCol>>], specs: &[Spec], skip_empty: bool) -> Vec<MCol> {
+        let mut out = Vec::new();
+        for (c, ivs) in union(specs).into_iter().enumerate() {
+            for (s, e) in ivs {
+                let mut cur: Vec<&[SCol]> = per_sample
+                    .iter()
+                    .map(|v| {
+                        let lo = v.partition_point(|x| (x.0 as usize, x.1 as usize) < (c, s));
+                        let hi = v.partition_point(|x| (x.0 as usize, x.1 as usize) <= (c, e));
+                        &v[lo..hi]
+                    })
+                    .collect();
+                let mut emit = |pos: usize, cur: &mut Vec<&[SCol]>| {
+                    let mut per = Vec::with_capacity(cur.len());
+                    for sl in cur.iter_mut() {
+                        match sl.first() {
+                            Some(x) if x.1 as usize == pos => {
+                                per.push((x.2, x.3));
+                                *sl = &sl[1..];
+                            }
+                            _ => per.push((0, FNV)),
+                        }
+                    }
+                    out.push(MCol {
+                        c: c as u32,
+                        pos: pos as u32,
+                        per,
+                    });
+                };
+                if skip_empty {
+                    while let Some(pos) = cur
+                        .iter()
+                        .filter_map(|sl| sl.first().map(|x| x.1 as usize))
+                        .min()
+                    {
+                        emit(pos, &mut cur);
+                    }
+                } else {
+                    for pos in s..=e {
+                        emit(pos, &mut cur);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Running a configuration
+    // ---------------------------------------------------------------------------------------
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum MApi {
+        Windows,
+        WindowsFold,
+        ParPileup,
+        Sites,
+        SitesFold,
+    }
+
+    impl MApi {
+        fn sites(self) -> bool {
+            matches!(self, MApi::Sites | MApi::SitesFold)
+        }
+        /// Results arrive in genomic order (the fold variants are per worker).
+        fn ordered(self) -> bool {
+            matches!(self, MApi::Windows | MApi::Sites)
+        }
+        /// `par_pileup` takes one region.
+        fn single(self) -> bool {
+            self == MApi::ParPileup
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct MCfg {
+        max_depth: usize,
+        threads: usize,
+        chunk: u64,
+        max_win: Option<usize>,
+        halo: usize,
+        max_targets: Option<usize>,
+        /// `PlanConfig::merge_gap_bytes` override (a huge value merges all site tiles of a contig).
+        merge_gap: Option<u64>,
+        io: IoMode,
+        /// Index flavour of sample `i` is `(i + rot) % 3` of its `[BAI, CSI14, CSI12]`.
+        rot: usize,
+        filters: [u8; N],
+        api: MApi,
+        rset: usize,
+        min_bq: u8,
+        skip_empty: bool,
+    }
+
+    impl MCfg {
+        fn base(max_depth: usize, api: MApi) -> MCfg {
+            MCfg {
+                max_depth,
+                threads: 2,
+                chunk: 256,
+                max_win: None,
+                halo: 0,
+                max_targets: None,
+                merge_gap: None,
+                io: IoMode::Pread,
+                rot: 0,
+                filters: BASE_FILTERS,
+                api,
+                rset: 0,
+                min_bq: 0,
+                skip_empty: true,
+            }
+        }
+
+        fn pileup_config(&self) -> PileupConfig {
+            PileupConfig::default()
+                .with_max_depth(self.max_depth)
+                .with_min_base_quality(self.min_bq)
+                .with_skip_empty(self.skip_empty)
+        }
+
+        fn plan(&self) -> PlanConfig {
+            let mut plan = PlanConfig::default()
+                .with_target_chunk_bytes(self.chunk)
+                .with_halo_bp(self.halo);
+            if let Some(w) = self.max_win {
+                plan = plan.with_max_window_bp(w);
+            }
+            if let Some(n) = self.max_targets {
+                plan = plan.with_max_targets_per_task(n);
+            }
+            if let Some(g) = self.merge_gap {
+                plan = plan.with_merge_gap_bytes(g);
+            }
+            plan
+        }
+    }
+
+    struct MRun {
+        cols: Vec<MCol>,
+        /// `Progress::pileup_restarts()` of every reader.
+        restarts: Vec<u64>,
+    }
+
+    fn build_multi(
+        fix: &MFix,
+        cfg: &MCfg,
+        progress: &[Arc<Progress>],
+        cancel: Option<&CancelToken>,
+    ) -> io::Result<MultiBamReader> {
+        let pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(cfg.threads)
+                .build()
+                .unwrap(),
+        );
+        let mut readers = Vec::new();
+        for (i, s) in fix.samples.iter().enumerate() {
+            let mut b = ParallelReader::builder(&s.fix.bam_path)
+                .index(s.idx[(i + cfg.rot) % 3].clone())
+                .io_mode(cfg.io)
+                .filter(filter_of(cfg.filters[i]))
+                .plan_config(cfg.plan())
+                .progress(progress[i].clone())
+                .thread_pool(pool.clone());
+            if let Some(t) = cancel {
+                b = b.cancel_token(t.clone());
+            }
+            readers.push(b.build()?);
+        }
+        MultiBamReader::new(readers)
+    }
+
+    fn run_multi(fix: &MFix, cfg: &MCfg, specs: &[Spec]) -> io::Result<MRun> {
+        let progress: Vec<Arc<Progress>> = (0..N).map(|_| Progress::new()).collect();
+        let multi = build_multi(fix, cfg, &progress, None)?;
+        let pcfg = cfg.pileup_config();
+        let specs = if cfg.api.single() { &specs[..1] } else { specs };
+        let regions: Vec<Region> = specs.iter().map(Spec::region).collect();
+        let cell = Mutex::new(Vec::<MCol>::new());
+        let cols: Vec<MCol> = match cfg.api {
+            MApi::Windows => multi
+                .par_pileup_windows(
+                    Some(&regions),
+                    pcfg,
+                    Vec::new,
+                    |acc: &mut Vec<MCol>, _t, col| {
+                        acc.push(mcol_of(&col));
+                        Ok(())
+                    },
+                )?
+                .into_iter()
+                .flatten()
+                .collect(),
+            MApi::WindowsFold => multi
+                .par_pileup_windows_fold(
+                    Some(&regions),
+                    pcfg,
+                    Vec::new,
+                    |acc: &mut Vec<MCol>, _t, col| {
+                        acc.push(mcol_of(&col));
+                        Ok(())
+                    },
+                )?
+                .into_iter()
+                .flatten()
+                .collect(),
+            MApi::ParPileup => {
+                multi.par_pileup(&regions[0], pcfg, |col| {
+                    cell.lock().unwrap().push(mcol_of(&col));
+                    Ok(())
+                })?;
+                cell.into_inner().unwrap()
+            }
+            MApi::Sites => multi
+                .par_pileup_sites(&regions, pcfg, Vec::new, |acc: &mut Vec<MCol>, col| {
+                    acc.push(mcol_of(&col));
+                    Ok(())
+                })?
+                .into_iter()
+                .flatten()
+                .collect(),
+            MApi::SitesFold => multi
+                .par_pileup_sites_fold(&regions, pcfg, Vec::new, |acc: &mut Vec<MCol>, col| {
+                    acc.push(mcol_of(&col));
+                    Ok(())
+                })?
+                .into_iter()
+                .flatten()
+                .collect(),
+        };
+        Ok(MRun {
+            cols,
+            restarts: progress.iter().map(|p| p.pileup_restarts()).collect(),
+        })
+    }
+
+    fn check(mut got: Vec<MCol>, exp: &[MCol], ordered: bool, what: &dyn Fn() -> String) {
+        if !ordered {
+            got.sort_by_key(|c| (c.c, c.pos));
+        }
+        let n = got.len().min(exp.len());
+        let first_diff = (0..n).find(|&i| got[i] != exp[i]);
+        if first_diff.is_none() && got.len() == exp.len() {
+            return;
+        }
+        let i = first_diff.unwrap_or(n);
+        panic!(
+            "{}\ncolumns: got {} expected {}; first difference at index {i}:\n  got      {:?}\n  expected {:?}",
+            what(),
+            got.len(),
+            exp.len(),
+            got.get(i),
+            exp.get(i),
+        );
+    }
+
+    fn run_and_check(fix: &MFix, rsets: &[Vec<Spec>], cfg: &MCfg) -> MRun {
+        let specs = &rsets[cfg.rset];
+        let run = run_multi(fix, cfg, specs)
+            .unwrap_or_else(|e| panic!("run failed: {e}\nconfig {cfg:?}"));
+        let used = if cfg.api.single() { &specs[..1] } else { specs };
+        let per: Vec<Arc<Vec<SCol>>> = fix
+            .samples
+            .iter()
+            .enumerate()
+            .map(|(i, s)| s.expected(cfg.filters[i], cfg.max_depth, cfg.min_bq))
+            .collect();
+        let exp = combine(&per, used, cfg.skip_empty);
+        check(run.cols.clone(), &exp, cfg.api.ordered(), &|| {
+            format!("config {cfg:?}\nregions {used:?}")
+        });
+        run
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Regions and the matrix
+    // ---------------------------------------------------------------------------------------
+
+    /// Sites at least 400 bp away from every `2^12` / `2^14` leaf start (a read of <= 250 bp that
+    /// starts in the previous leaf cannot reach them).
+    fn far_sites(rng: &mut TestRng, n: usize) -> Vec<Spec> {
+        let mut v = Vec::new();
+        while v.len() < n {
+            let tid = rng.gen_range(3);
+            let pos0 = 400 + rng.gen_range(READ_HI[tid] - 800);
+            if (400..3_900).contains(&(pos0 % 4_096)) {
+                v.push(site(tid, pos0 + 1));
+            }
+        }
+        v
+    }
+
+    fn window_rsets() -> Vec<Vec<Spec>> {
+        let mut rng = TestRng::new(0x0B0E_0004);
+        let small = vec![
+            Spec::new(0, 66_037, 66_050),
+            Spec::new(0, 66_040, 66_100),
+            Spec::new(1, 70_001, 70_030),
+            Spec::new(1, 30_001, 33_000),
+            Spec::new(2, 20_001, 22_000),
+            Spec::new(0, 16_000, 17_500),
+            Spec::new(3, 1, 3_000),
+        ];
+        vec![
+            whole_contigs(),
+            leaf_offset_regions(&mut rng, 0, 4),
+            mixed_regions(&mut rng, 8),
+            small,
+        ]
+    }
+
+    /// Window region lists that stay small enough for `skip_empty = false`.
+    const WINDOW_SMALL: [usize; 1] = [3];
+
+    fn site_rsets() -> Vec<Vec<Spec>> {
+        let mut rng = TestRng::new(0x517E_0004);
+        let singles = single_bp_sites(&mut rng, scaled(120, 60));
+        let shorts = short_intervals(&mut rng, scaled(60, 30));
+        let piles = pile_clusters();
+        let dup_a = dup_overlap(&piles, &mut rng);
+        let dup_b = dup_overlap(&singles, &mut rng);
+        vec![
+            singles,
+            shorts,
+            piles,
+            leaf_offset_sites(),
+            gap_sites(),
+            spread_sites(),
+            dup_a,
+            dup_b,
+            wide_intervals(),
+            mixed_regions(&mut rng, 8),
+        ]
+    }
+
+    /// Site lists that stay small enough for `skip_empty = false`.
+    const SITE_SMALL: [usize; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+
+    fn random_cfg(rng: &mut TestRng, apis: &[MApi], n_rsets: usize) -> MCfg {
+        let api = apis[rng.gen_range(apis.len())];
+        let skip_empty = rng.gen_range(5) != 0;
+        let small: &[usize] = if api.sites() {
+            &SITE_SMALL
+        } else {
+            &WINDOW_SMALL
+        };
+        let rset = if !skip_empty {
+            small[rng.gen_range(small.len())]
+        } else if api.single() {
+            1 + rng.gen_range(n_rsets - 1)
+        } else {
+            rng.gen_range(n_rsets)
+        };
+        MCfg {
+            max_depth: DEPTHS[rng.gen_range(DEPTHS.len())],
+            threads: THREADS[rng.gen_range(3)],
+            chunk: CHUNKS[rng.gen_range(4)],
+            max_win: if api.sites() {
+                None
+            } else {
+                MAX_WINS[rng.gen_range(3)]
+            },
+            halo: if api.sites() {
+                0
+            } else {
+                [0, 500][rng.gen_range(2)]
+            },
+            max_targets: if api.sites() {
+                MAX_TARGETS[rng.gen_range(4)]
+            } else {
+                None
+            },
+            merge_gap: [None, None, Some(1 << 40)][rng.gen_range(3)],
+            io: [IoMode::Pread, IoMode::Mmap][rng.gen_range(2)],
+            rot: rng.gen_range(3),
+            filters: std::array::from_fn(|_| rng.gen_range(2) as u8),
+            api,
+            rset,
+            min_bq: [0, 0, 0, 20][rng.gen_range(4)],
+            skip_empty,
+        }
+    }
+
+    /// Anchors (every `max_depth` with every API) plus a random sample, or the full cartesian
+    /// product of depth x threads x chunk x (window cap | targets per task) with the remaining
+    /// dimensions rotated pseudo-randomly.
+    fn matrix(apis: &[MApi], n_rsets: usize, sample: usize) -> Vec<MCfg> {
+        let mut rng = TestRng::new(matrix_seed() ^ apis.len() as u64);
+        let mut cfgs = Vec::new();
+        for (i, &d) in DEPTHS.iter().enumerate() {
+            let mut c = MCfg::base(d, apis[i % apis.len()]);
+            c.rset = if apis[i % apis.len()].single() {
+                1
+            } else {
+                (1 + i) % n_rsets.min(4)
+            };
+            c.rot = i % 3;
+            cfgs.push(c);
+        }
+        if full_matrix() && !cfg!(debug_assertions) {
+            let sites = apis[0].sites();
+            let thirds: &[Option<usize>] = if sites { &MAX_TARGETS } else { &MAX_WINS };
+            for &d in &DEPTHS {
+                for &t in &THREADS {
+                    for &chunk in &CHUNKS {
+                        for &third in thirds {
+                            let mut c = random_cfg(&mut rng, apis, n_rsets);
+                            c.max_depth = d;
+                            c.threads = t;
+                            c.chunk = chunk;
+                            if sites {
+                                c.max_targets = third;
+                            } else {
+                                c.max_win = third;
+                            }
+                            cfgs.push(c);
+                        }
+                    }
+                }
+            }
+        } else {
+            let n = if full_matrix() { sample * 6 } else { sample };
+            for _ in 0..n {
+                cfgs.push(random_cfg(&mut rng, apis, n_rsets));
+            }
+        }
+        cfgs
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Tests
+    // ---------------------------------------------------------------------------------------
+
+    #[test]
+    fn multi_windows_equal_per_sample_htslib_oracle() {
+        let fix = fix();
+        let rsets = window_rsets();
+        let apis = [MApi::Windows, MApi::WindowsFold, MApi::ParPileup];
+        for cfg in &matrix(&apis, rsets.len(), scaled(40, 4)) {
+            run_and_check(&fix, &rsets, cfg);
+        }
+    }
+
+    #[test]
+    fn multi_sites_equal_per_sample_htslib_oracle() {
+        let fix = fix();
+        let rsets = site_rsets();
+        let apis = [MApi::Sites, MApi::SitesFold];
+        for cfg in &matrix(&apis, rsets.len(), scaled(40, 4)) {
+            run_and_check(&fix, &rsets, cfg);
+        }
+    }
+
+    /// 30x / 20x short-read samples never restart (leaf + 1024 snapped splits, sites away from
+    /// leaf starts); restarts only happen in the deep / long-read samples, and only for a finite
+    /// `max_depth`.
+    #[test]
+    fn short_samples_never_restart_and_restarts_stay_in_deep_samples() {
+        let fix = fix();
+        let mut rng = TestRng::new(0xFA57_0001);
+        let far = far_sites(&mut rng, scaled(150, 60));
+        let sets = vec![whole_contigs(), far];
+        let mut deep_restarts = 0;
+        let depths: &[usize] = if cfg!(debug_assertions) {
+            &[1, 5, usize::MAX]
+        } else {
+            &[1, 5, 50, 8000, usize::MAX]
+        };
+        for &d in depths {
+            for (api, rset) in [(MApi::Windows, 0), (MApi::WindowsFold, 0), (MApi::Sites, 1)] {
+                for (chunk, halo, rot) in [(256u64, 0usize, 0usize), (64 * 1024, 500, 1)] {
+                    // Debug builds: the second variant (other chunk size, halo and index
+                    // flavours) on sites only; whole-contig window runs are slow there.
+                    if cfg!(debug_assertions) && !api.sites() && chunk != 256 {
+                        continue;
+                    }
+                    let mut cfg = MCfg::base(d, api);
+                    cfg.rset = rset;
+                    cfg.chunk = chunk;
+                    cfg.halo = if api.sites() { 0 } else { halo };
+                    cfg.rot = rot;
+                    cfg.threads = 3;
+                    let run = run_and_check(&fix, &sets, &cfg);
+                    assert_eq!(run.restarts[0], 0, "30x short sample restarted: {cfg:?}");
+                    assert_eq!(run.restarts[3], 0, "20x short sample restarted: {cfg:?}");
+                    if d == usize::MAX {
+                        assert_eq!(
+                            run.restarts,
+                            vec![0; N],
+                            "unlimited depth restarts: {cfg:?}"
+                        );
+                    }
+                    deep_restarts += run.restarts[1] + run.restarts[2];
+                }
+            }
+        }
+        assert!(deep_restarts > 0, "the deep / long samples never restarted");
+    }
+
+    /// One task with several targets: the deep sample restarts in the middle targets (its long
+    /// reads start before the leaves of those targets); the other samples are untouched and every
+    /// column is emitted exactly once.
+    #[test]
+    fn forced_restart_of_one_sample_in_the_middle_of_a_multi_site_task() {
+        let fix = fix();
+        let sites = vec![
+            site(0, 10_500),
+            site(0, 17_000),
+            Spec::new(0, 17_050, 17_060),
+            site(0, 25_000),
+            Spec::new(0, 40_000, 40_010),
+            site(0, 66_040),
+            site(0, 66_100),
+        ];
+        let sets = vec![sites.clone()];
+        for rot in 0..3 {
+            for d in [1usize, 5, 50] {
+                let mut cfg = MCfg::base(d, MApi::Sites);
+                cfg.chunk = 1 << 40;
+                cfg.merge_gap = Some(1 << 40);
+                cfg.threads = 2;
+                cfg.rot = rot;
+                let run = run_and_check(&fix, &sets, &cfg);
+                assert_eq!(run.restarts[0], 0, "{cfg:?}");
+                assert_eq!(run.restarts[3], 0, "{cfg:?}");
+                assert!(run.restarts[1] > 0, "deep sample did not restart: {cfg:?}");
+
+                // A single task: the restart really happens in the middle of it.
+                let progress: Vec<Arc<Progress>> = (0..N).map(|_| Progress::new()).collect();
+                let multi = build_multi(&fix, &cfg, &progress, None).unwrap();
+                let regions: Vec<Region> = sites.iter().map(Spec::region).collect();
+                let parts = multi
+                    .par_pileup_sites(
+                        &regions,
+                        cfg.pileup_config(),
+                        Vec::new,
+                        |acc: &mut Vec<MCol>, col| {
+                            acc.push(mcol_of(&col));
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(parts.len(), 1, "expected a single site task: {cfg:?}");
+                let first_restart_col = parts[0]
+                    .iter()
+                    .position(|c| c.pos >= 17_000)
+                    .expect("columns at the middle target");
+                assert!(first_restart_col > 0, "columns before the restart: {cfg:?}");
+            }
+        }
+    }
+
+    /// `max_depth` windows planned for several readers split at `leaf start + 1024` of the
+    /// coarsest leaf; `plan_windows_in_order` keeps splitting on the leaf start.
+    #[test]
+    fn multi_pileup_windows_split_at_leaf_plus_1024_public_plan_unchanged() {
+        let fix = fix();
+        let mut cfg = MCfg::base(8000, MApi::Windows);
+        cfg.chunk = 256;
+        let progress: Vec<Arc<Progress>> = (0..N).map(|_| Progress::new()).collect();
+        let multi = build_multi(&fix, &cfg, &progress, None).unwrap();
+        // Every reader (BAI or CSI) has a 2^14 leaf except the CSI12 one: the coarsest leaf rules.
+        let leaf = 1usize << 14;
+        let regions: Vec<Region> = whole_contigs().iter().map(Spec::region).collect();
+        let plain = multi.plan_windows_in_order(Some(&regions)).unwrap();
+        let parts = multi
+            .par_pileup_windows(
+                Some(&regions),
+                cfg.pileup_config(),
+                || None,
+                |acc: &mut Option<(usize, usize)>, task, _col| {
+                    *acc = Some(task.emit_range());
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(parts.len(), plain.len(), "same number of windows");
+        let mut internal = 0;
+        for (p, got) in plain.iter().zip(&parts) {
+            let (ps, pe) = p.emit_range();
+            if ps > 1 {
+                assert_eq!((ps - 1) % leaf, 0, "public plan splits on leaf starts");
+            }
+            let Some((qs, qe)) = *got else { continue };
+            if ps > 1 {
+                assert_eq!((qs - 1) % leaf, 1024, "pileup plan splits at leaf + 1024");
+                assert_eq!(qs - ps, 1024);
+                internal += 1;
+            } else {
+                assert_eq!(qs, 1);
+            }
+            assert!(qe == pe || qe - pe == 1024, "{pe} -> {qe}");
+        }
+        assert!(internal >= 2, "{internal} internal splits");
+    }
+
+    /// A cancelled call returns promptly with a prefix, also while samples restart; a pre-cancelled
+    /// reader does no work.
+    #[test]
+    fn multi_restarts_honour_cancellation() {
+        let fix = fix();
+        let mut cfg = MCfg::base(5, MApi::Windows);
+        cfg.threads = 2;
+        let progress: Vec<Arc<Progress>> = (0..N).map(|_| Progress::new()).collect();
+        let token = CancelToken::new();
+        let multi = build_multi(&fix, &cfg, &progress, Some(&token)).unwrap();
+        let rsets = window_rsets();
+        let regions: Vec<Region> = rsets[1].iter().map(Spec::region).collect();
+        let seen = AtomicUsize::new(0);
+        let parts = multi
+            .par_pileup_windows(
+                Some(&regions),
+                cfg.pileup_config(),
+                Vec::new,
+                |acc: &mut Vec<u32>, _t, col| {
+                    if seen.fetch_add(1, Ordering::Relaxed) == 0 {
+                        token.cancel();
+                    }
+                    acc.push(col.pos() as u32);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(token.is_cancelled());
+        let per: Vec<_> = fix
+            .samples
+            .iter()
+            .enumerate()
+            .map(|(i, s)| s.expected(cfg.filters[i], 5, 0))
+            .collect();
+        let full = combine(&per, &rsets[1], true).len();
+        let got: usize = parts.iter().map(Vec::len).sum();
+        assert!(
+            got < full,
+            "cancelled run must be partial ({got} of {full})"
+        );
+        let before: Vec<u64> = progress.iter().map(|p| p.pileup_restarts()).collect();
+        let again = multi
+            .par_pileup_windows(
+                Some(&regions),
+                cfg.pileup_config(),
+                Vec::new,
+                |acc: &mut Vec<u32>, _t, col| {
+                    acc.push(col.pos() as u32);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(again.is_empty());
+        let after: Vec<u64> = progress.iter().map(|p| p.pileup_restarts()).collect();
+        assert_eq!(before, after);
+        // A failing callback surfaces as the error (no hang in the restart loop).
+        token.reset();
+        let err = multi
+            .par_pileup_windows(
+                Some(&regions),
+                cfg.pileup_config(),
+                Vec::new,
+                |_acc: &mut Vec<u32>, _t, _col| Err(io::Error::other("boom")),
+            )
+            .unwrap_err();
+        assert_eq!(err.to_string(), "boom");
+    }
+
+    /// Worker-local sample state (admission, restarted streams) must not leak between tasks: many
+    /// small tasks on few threads with finite depths, back to back on one reader.
+    #[test]
+    fn sample_state_does_not_leak_between_tasks() {
+        let fix = fix();
+        let rsets = window_rsets();
+        let mut rng = TestRng::new(matrix_seed() ^ 0x1EA4);
+        for _ in 0..scaled(12, 4) {
+            let mut cfg = random_cfg(&mut rng, &[MApi::Windows, MApi::WindowsFold], rsets.len());
+            if cfg.skip_empty {
+                cfg.rset = 1 + cfg.rset % (rsets.len() - 1);
+            }
+            cfg.threads = 1;
+            cfg.chunk = 256;
+            cfg.max_win = Some(997);
+            run_and_check(&fix, &rsets, &cfg);
         }
     }
 }
