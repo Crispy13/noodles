@@ -582,7 +582,11 @@ impl<'a> PileupSegment<'a> {
         (self.entry.flags & SEG_FLAG_TAIL) != 0
     }
 
-    /// Returns any insertion or deletion immediately following this column (matches `htslib`/`pysam`).
+    /// Returns any insertion or deletion immediately following this column, resolved like
+    /// `htslib`'s `bam_plp` (`resolve_cigar2`) at the last base of an `M`/`=`/`X`/`D`/`N` op: a
+    /// following `D` (not inside a deletion) is reported with directly adjacent `D` ops merged
+    /// (`1D2D` is `3D`), a following `I` with further `I` ops summed (`P` ops in between are
+    /// skipped), and `P` followed by `I` ops reports those `I` ops; `M P D` reports nothing.
     #[inline]
     pub fn indel(&self) -> Indel {
         match (self.entry.flags & SEG_INDEL_MASK) >> SEG_INDEL_SHIFT {
@@ -754,7 +758,7 @@ impl ActiveCursor {
                         self.next_op_off = op_off as u32;
                         self.next_ref_pos = r_next;
                         self.next_query_pos = q_end;
-                        let (ik, il) = Self::peek_next_indel(raw_bytes, op_off, cigar_end)?;
+                        let (ik, il) = Self::peek_next_indel(raw_bytes, op_off, cigar_end, code)?;
                         self.next_indel_kind = ik;
                         self.next_indel_len = il;
                         return Ok(true);
@@ -777,11 +781,7 @@ impl ActiveCursor {
                         self.next_op_off = op_off as u32;
                         self.next_ref_pos = r_next;
                         self.next_query_pos = q_pos;
-                        let (ik, il) = if code == 2 {
-                            Self::peek_next_indel(raw_bytes, op_off, cigar_end)?
-                        } else {
-                            (INDEL_NONE, 0)
-                        };
+                        let (ik, il) = Self::peek_next_indel(raw_bytes, op_off, cigar_end, code)?;
                         self.next_indel_kind = ik;
                         self.next_indel_len = il;
                         return Ok(true);
@@ -803,31 +803,77 @@ impl ActiveCursor {
         Ok(false)
     }
 
+    /// The indel htslib attaches to the last base of the `cur_code` op (`resolve_cigar2`), from the
+    /// op that immediately follows it (`op_off`):
+    ///
+    /// * `D` (when the current op is not itself `D`): all directly following `D` ops merged
+    ///   (`1D2D` is `3D`); inside a deletion nothing is reported;
+    /// * `I`: the following `I` ops summed, skipping `P` between them (`1I2P2I` is `3I`);
+    /// * `P` followed by more ops: the `I` ops after it, up to the next `M`/`=`/`X`/`D`/`N`.
+    ///
+    /// Applies to `M`/`=`/`X`, `D` and `N` (so `N` followed by `D` or `I` reports it too).
     fn peek_next_indel(
         raw_bytes: &[u8],
-        mut op_off: usize,
+        op_off: usize,
         cigar_end: usize,
+        cur_code: u8,
     ) -> io::Result<(u8, u32)> {
-        while op_off < cigar_end {
-            let (code, len) = Self::cigar_op_at(raw_bytes, op_off);
-            if code > 8 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("invalid BAM CIGAR op code {code}"),
-                ));
-            }
-            op_off += 4;
-            if len == 0 || code == 6 {
-                // Skip zero-length and Padding (`P`) ops.
-                continue;
-            }
-            return Ok(match code {
-                1 => (INDEL_INS, len),
-                2 => (INDEL_DEL, len),
-                _ => (INDEL_NONE, 0),
-            });
+        if op_off >= cigar_end {
+            return Ok((INDEL_NONE, 0));
         }
-        Ok((INDEL_NONE, 0))
+        let (code, len) = Self::cigar_op_at(raw_bytes, op_off);
+        if code > 8 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid BAM CIGAR op code {code}"),
+            ));
+        }
+        let mut off = op_off + 4;
+        match code {
+            2 if cur_code != 2 => {
+                let mut total = u64::from(len);
+                while off < cigar_end {
+                    let (c, l) = Self::cigar_op_at(raw_bytes, off);
+                    if c != 2 {
+                        break;
+                    }
+                    total += u64::from(l);
+                    off += 4;
+                }
+                Ok((INDEL_DEL, total.min(u64::from(u32::MAX)) as u32))
+            }
+            1 => {
+                let mut total = u64::from(len);
+                while off < cigar_end {
+                    let (c, l) = Self::cigar_op_at(raw_bytes, off);
+                    match c {
+                        1 => total += u64::from(l),
+                        6 => {}
+                        _ => break,
+                    }
+                    off += 4;
+                }
+                Ok((INDEL_INS, total.min(u64::from(u32::MAX)) as u32))
+            }
+            6 if off < cigar_end => {
+                let mut total = 0u64;
+                while off < cigar_end {
+                    let (c, l) = Self::cigar_op_at(raw_bytes, off);
+                    match c {
+                        1 => total += u64::from(l),
+                        0 | 2 | 3 | 7 | 8 => break,
+                        _ => {}
+                    }
+                    off += 4;
+                }
+                if total > 0 {
+                    Ok((INDEL_INS, total.min(u64::from(u32::MAX)) as u32))
+                } else {
+                    Ok((INDEL_NONE, 0))
+                }
+            }
+            _ => Ok((INDEL_NONE, 0)),
+        }
     }
 
     #[inline(always)]

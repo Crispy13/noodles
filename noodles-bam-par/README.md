@@ -121,6 +121,9 @@ multi.par_pileup(&region, PileupConfig::default().with_min_base_quality(20), |co
 })?;
 ```
 
+**`max_depth` is htslib's, exactly.** `PileupConfig::max_depth` (default `8000`) reproduces `bam_plp_set_maxcnt` admission in every pileup API (single-BAM windows and sites, `MultiBamReader` per sample): reads are admitted in file order after the `RecordFilter`; the first read at a start position is always kept, a later read at the same start is dropped once `max_depth` kept reads still reach it. So a column's depth **can exceed** `max_depth`, `0` keeps one read per start, `>= i32::MAX` (e.g. `usize::MAX`) is unlimited, and `UNMAPPED` reads never enter a pileup.
+Columns equal an htslib iterator over the whole contig whatever the regions, windows, threads or `PlanConfig` (a task that cannot decide a read's admission re-reads further back, see `Progress::pileup_restarts`). `CG:B,I` long CIGARs (> 65,535 ops, ONT/minimap2) are honoured by the pileup, `par_depth`, region overlap and span APIs.
+
 **Choosing the right pileup API** (on `WES_IL_N_1 chr20:1-20M`, **12T pre-opened vs 12T pre-opened**, CRC32 ON):
 - **`pileup(...)` / `par_pileup*`** (**`142.0 ms`**): fluent `pysam`-style per-base columns (`base`, `qual`, `indel`, `RecordRef`) with 16-byte packed `SegmentEntry` and 64B `ActiveCursor` slab; **`2.53×`** faster than **12T pre-opened Rayon-sharded `rust-htslib`** (`360.0 ms`) and **`19.36×`** faster than **`rust-htslib set_threads(12)`** (`2,748.8 ms`).
 - **`par_pileup_sites`**: site-jumping `PileupColumn` over discrete/clustered sites (deduplicates same-16kb-bin queries, skips gap bases and non-hitting read copies; **`54.3 ms`** vs `107.2 ms` best batched `rust-htslib` [`1.98×`] on 20k `38x` hotspot sites, and **`46.8 ms`** vs `49.2 ms` [`1.05×`] on 48.7k `7.7x` shallow sites without manual batching).
@@ -210,13 +213,15 @@ stream.for_each_record(|rec| {
 // Or pull owned records: `for rec in stream.raw_records() { let rec = rec?; ... }`
 ```
 
-**Benchmarks** (297.84 MiB chr20 slice of a real WES BAM, 6,337,700 records, 12 threads on both sides, CRC32 ON, filter `mapped_primary` + `MAPQ >= 20` keeping 3,548,664 records, release build, median of 5 runs):
+**Benchmarks** (297.84 MiB chr20 slice of a real WES BAM, 6,337,700 records, 12 threads on both sides, CRC32 ON, filter `mapped_primary` + `MAPQ >= 20` keeping 3,548,664 records, release build, 5 iterations per run; ranges span repeated runs):
 
 | Workload | Baseline | `noodles-bam-par` | Speedup |
 |---|---:|---:|---|
-| BAM -> BAM filter + write | `1,958.0 ms` stock `noodles` `MultithreadedReader` + `MultithreadedWriter` (12 workers each) · `1,736.0 ms` `rust-htslib` (12 + 12 threads) | **`1,201.1 ms`** | **`1.63×`** vs `noodles` · **`1.45×`** vs `rust-htslib` |
-| Streaming read from a `File` + filter | `565.7 ms` stock `noodles_bgzf::io::MultithreadedReader` + `noodles_bam::io::Reader::read_record` | **`289.3 ms`** (`StreamReader`) | **`1.96×`** |
-| Streaming read from a pipe (`cat file \|`) + filter | `850.1 ms` stock (same as above) | **`381.0 ms`** (`StreamReader`) | **`2.23×`** |
+| BAM -> BAM filter + write | `~1,630-1,670 ms` stock `noodles` `MultithreadedReader` + `MultithreadedWriter` (12 workers each) · `~1,470-1,570 ms` `rust-htslib` (12 + 12 threads) | **`~1,000-1,150 ms`** | **`1.4-1.7×`** vs `noodles` · **`1.4-1.5×`** vs `rust-htslib` |
+| Streaming read from a `File` + filter | `514-545 ms` stock `noodles_bgzf::io::MultithreadedReader` + `noodles_bam::io::Reader::read_record` | **`250-261 ms`** (`StreamReader`) | **`1.9-2.2×`** |
+| Streaming read from a pipe (`cat file \|`) + filter | `~770-850 ms` stock (same as above) | **`~330-380 ms`** (`StreamReader`) | **`2.2-2.4×`** |
+| Pull iteration, whole file, `ParallelReader::raw_records()` (owned `RawRecord` / `next_into` reused buffer) | `~550-570 ms` stock `MultithreadedReader` + `read_record` | **`~150-170 ms`** | **`3.4-3.8×`** |
+| Pull iteration, whole file, `ParallelReader::bam_records()` (owned `bam::Record` / `next_into` reused record) | `~550-570 ms` (same) | **`~160-200 ms`** | **`2.8×`** owned · **`3.2-3.5×`** `next_into` |
 | Sequence + quality ASCII decoding (FASTQ-style), inside `par_fold_records` | `237.1 ms` `Sequence::iter` + `QualityScores::iter` | **`123.3 ms`** (`RecordRefExt` AVX2 `decode_sequence_into` + `decode_quality_ascii_into`) | **`1.92×`** |
 
 The decoding row measures decoding only: both sides run inside the same `ParallelReader::par_fold_records`, so it isolates the record-decoding cost, not I/O.

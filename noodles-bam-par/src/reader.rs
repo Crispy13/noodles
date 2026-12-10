@@ -976,6 +976,8 @@ impl ParallelReader {
     ///
     /// Honors the reader's configured [`RecordFilter`] (to match `noodles_util::alignment::iter::Depth`
     /// / `samtools depth`, exclude `UNMAPPED | SECONDARY | QC_FAIL | DUPLICATE`).
+    /// Placed-unmapped reads that carry a CIGAR are counted unless `UNMAPPED` is excluded (a pileup
+    /// always skips them). `CG:B,I` long CIGARs are honoured.
     pub fn par_depth_windows<T, F>(&self, regions: Option<&[Region]>, f: F) -> io::Result<Vec<T>>
     where
         T: Send,
@@ -1006,6 +1008,8 @@ impl ParallelReader {
     ///
     /// Honors the reader's configured [`RecordFilter`] (to match `noodles_util::alignment::iter::Depth`
     /// / `samtools depth`, exclude `UNMAPPED | SECONDARY | QC_FAIL | DUPLICATE`).
+    /// Placed-unmapped reads that carry a CIGAR are counted unless `UNMAPPED` is excluded (a pileup
+    /// always skips them). `CG:B,I` long CIGARs are honoured.
     pub fn par_depth(&self, region: &Region) -> io::Result<Vec<u32>> {
         let index = self.require_index()?;
         if self.cancel_token.is_cancelled() {

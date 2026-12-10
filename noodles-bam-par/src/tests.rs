@@ -1994,6 +1994,60 @@ struct OracleSegment {
     inserted: Vec<u8>,
 }
 
+/// Independent re-implementation of htslib's `resolve_cigar2` indel rule (sam.c), for the oracle:
+/// the indel attached to the last base of `ops[i]` (an `M`/`=`/`X`/`D`/`N` op), plus the number of
+/// inserted query bases that follow it.
+fn htslib_indel_after(ops: &[Op], i: usize) -> (Indel, usize) {
+    if i + 1 >= ops.len() {
+        return (Indel::None, 0);
+    }
+    let next = ops[i + 1];
+    match next.kind() {
+        Kind::Deletion if ops[i].kind() != Kind::Deletion => {
+            let mut n = next.len();
+            for o in &ops[i + 2..] {
+                if o.kind() == Kind::Deletion {
+                    n += o.len();
+                } else {
+                    break;
+                }
+            }
+            (Indel::Deletion(n), 0)
+        }
+        Kind::Insertion => {
+            let mut n = next.len();
+            for o in &ops[i + 2..] {
+                match o.kind() {
+                    Kind::Insertion => n += o.len(),
+                    Kind::Pad => {}
+                    _ => break,
+                }
+            }
+            (Indel::Insertion(n), n)
+        }
+        Kind::Pad if i + 2 < ops.len() => {
+            let mut l3 = 0;
+            for o in &ops[i + 2..] {
+                match o.kind() {
+                    Kind::Insertion => l3 += o.len(),
+                    Kind::Deletion
+                    | Kind::Match
+                    | Kind::Skip
+                    | Kind::SequenceMatch
+                    | Kind::SequenceMismatch => break,
+                    _ => {}
+                }
+            }
+            if l3 > 0 {
+                (Indel::Insertion(l3), l3)
+            } else {
+                (Indel::None, 0)
+            }
+        }
+        _ => (Indel::None, 0),
+    }
+}
+
 fn build_oracle_columns(
     records: &[RecordBuf],
     start: usize,
@@ -2035,24 +2089,11 @@ fn build_oracle_columns(
                         let mut indel = Indel::None;
                         let mut inserted = Vec::new();
                         if k + 1 == len {
-                            for next_op in &ops[op_idx + 1..] {
-                                if next_op.is_empty() || next_op.kind() == Kind::Pad {
-                                    continue;
-                                }
-                                match next_op.kind() {
-                                    Kind::Insertion => {
-                                        indel = Indel::Insertion(next_op.len());
-                                        let iq_start = qp + len;
-                                        let iq_end = iq_start + next_op.len();
-                                        if iq_end <= seq_bytes.len() {
-                                            inserted
-                                                .extend_from_slice(&seq_bytes[iq_start..iq_end]);
-                                        }
-                                    }
-                                    Kind::Deletion => indel = Indel::Deletion(next_op.len()),
-                                    _ => {}
-                                }
-                                break;
+                            let (ind, n_ins) = htslib_indel_after(&ops, op_idx);
+                            indel = ind;
+                            let iq_start = qp + len;
+                            if n_ins > 0 && iq_start + n_ins <= seq_bytes.len() {
+                                inserted.extend_from_slice(&seq_bytes[iq_start..iq_start + n_ins]);
                             }
                         }
                         per_pos.push((
@@ -2080,23 +2121,11 @@ fn build_oracle_columns(
                         let p = rp + k;
                         let mut indel = Indel::None;
                         let mut inserted = Vec::new();
-                        if is_del && k + 1 == len {
-                            for next_op in &ops[op_idx + 1..] {
-                                if next_op.is_empty() || next_op.kind() == Kind::Pad {
-                                    continue;
-                                }
-                                match next_op.kind() {
-                                    Kind::Insertion => {
-                                        indel = Indel::Insertion(next_op.len());
-                                        let iq_end = qp + next_op.len();
-                                        if iq_end <= seq_bytes.len() {
-                                            inserted.extend_from_slice(&seq_bytes[qp..iq_end]);
-                                        }
-                                    }
-                                    Kind::Deletion => indel = Indel::Deletion(next_op.len()),
-                                    _ => {}
-                                }
-                                break;
+                        if k + 1 == len {
+                            let (ind, n_ins) = htslib_indel_after(&ops, op_idx);
+                            indel = ind;
+                            if n_ins > 0 && qp + n_ins <= seq_bytes.len() {
+                                inserted.extend_from_slice(&seq_bytes[qp..qp + n_ins]);
                             }
                         }
                         per_pos.push((
@@ -5430,6 +5459,180 @@ fn test_spec_corner_cigars_missing_seq_missing_qual_and_multi_indels() -> io::Re
 
     // Confirm `qual10` unused warning avoided.
     let _ = qual10;
+    Ok(())
+}
+
+/// htslib (`resolve_cigar2`) attaches an indel to the last base of an `M`/`=`/`X`/`D`/`N` op from
+/// the op that follows it: adjacent `D` ops merge, `I` ops separated only by `P` are summed, `N`
+/// followed by `D`/`I` reports it, and `M P D` reports nothing. Verified against htslib 1.25
+/// (`bam_plp_auto`) by the external real-htslib cross-check.
+#[test]
+fn test_pileup_indel_follows_htslib_resolve_cigar2() -> io::Result<()> {
+    let header = make_coord_sorted_header();
+    type Case = (&'static str, usize, Vec<Op>, Vec<(usize, Indel)>);
+    let cases: Vec<Case> = vec![
+        (
+            "dd",
+            100,
+            vec![
+                Op::new(Kind::Match, 5),
+                Op::new(Kind::Deletion, 1),
+                Op::new(Kind::Deletion, 2),
+                Op::new(Kind::Match, 5),
+            ],
+            vec![(104, Indel::Deletion(3))],
+        ),
+        (
+            "ipi",
+            200,
+            vec![
+                Op::new(Kind::Match, 4),
+                Op::new(Kind::Insertion, 1),
+                Op::new(Kind::Pad, 2),
+                Op::new(Kind::Insertion, 2),
+                Op::new(Kind::Match, 4),
+            ],
+            vec![(203, Indel::Insertion(3))],
+        ),
+        (
+            "nd",
+            300,
+            vec![
+                Op::new(Kind::Match, 3),
+                Op::new(Kind::Skip, 4),
+                Op::new(Kind::Deletion, 2),
+                Op::new(Kind::Match, 3),
+            ],
+            vec![(306, Indel::Deletion(2))],
+        ),
+        (
+            "ni",
+            400,
+            vec![
+                Op::new(Kind::Match, 3),
+                Op::new(Kind::Skip, 2),
+                Op::new(Kind::Insertion, 2),
+                Op::new(Kind::Match, 3),
+            ],
+            vec![(404, Indel::Insertion(2))],
+        ),
+        (
+            "di",
+            500,
+            vec![
+                Op::new(Kind::Match, 3),
+                Op::new(Kind::Deletion, 2),
+                Op::new(Kind::Insertion, 1),
+                Op::new(Kind::Match, 3),
+            ],
+            vec![(502, Indel::Deletion(2)), (504, Indel::Insertion(1))],
+        ),
+        (
+            "mpd",
+            600,
+            vec![
+                Op::new(Kind::Match, 3),
+                Op::new(Kind::Pad, 1),
+                Op::new(Kind::Deletion, 2),
+                Op::new(Kind::Match, 2),
+            ],
+            vec![],
+        ),
+        (
+            "mpi",
+            700,
+            vec![
+                Op::new(Kind::Match, 3),
+                Op::new(Kind::Pad, 1),
+                Op::new(Kind::Insertion, 2),
+                Op::new(Kind::Match, 2),
+            ],
+            vec![(702, Indel::Insertion(2))],
+        ),
+    ];
+
+    let records: Vec<RecordBuf> = cases
+        .iter()
+        .map(|(name, pos, ops, _)| {
+            let qlen: usize = ops
+                .iter()
+                .filter(|o| {
+                    matches!(
+                        o.kind(),
+                        Kind::Match
+                            | Kind::Insertion
+                            | Kind::SoftClip
+                            | Kind::SequenceMatch
+                            | Kind::SequenceMismatch
+                    )
+                })
+                .map(|o| o.len())
+                .sum();
+            RecordBuf::builder()
+                .set_name(*name)
+                .set_flags(Flags::empty())
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::try_from(*pos).unwrap())
+                .set_mapping_quality(MappingQuality::new(60).unwrap())
+                .set_cigar(ops.iter().copied().collect())
+                .set_sequence(Sequence::from(vec![b'A'; qlen]))
+                .set_quality_scores(QualityScores::from(vec![30u8; qlen]))
+                .build()
+        })
+        .collect();
+    let fix = TempBamFixture::create(&header, &records, true)?;
+    let reg: Region = "chr1:90-800".parse().unwrap();
+    let r = ParallelReader::builder(&fix.bam_path).threads(2).build()?;
+
+    let mut got: Vec<(String, usize, Indel)> = r
+        .pileup(&reg)
+        .config(PileupConfig::default())
+        .windows(Vec::new, |acc, _, col| {
+            for seg in col.segments() {
+                if seg.indel() != Indel::None {
+                    acc.push((
+                        String::from_utf8_lossy(seg.raw_name_bytes()).into_owned(),
+                        col.pos(),
+                        seg.indel(),
+                    ));
+                }
+            }
+            Ok(())
+        })?
+        .into_iter()
+        .flatten()
+        .collect();
+    got.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+    let mut expected: Vec<(String, usize, Indel)> = cases
+        .iter()
+        .flat_map(|(name, _, _, ind)| ind.iter().map(|&(p, i)| (name.to_string(), p, i)))
+        .collect();
+    expected.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+    assert_eq!(got, expected);
+
+    // Site mode reports the same indels.
+    let sites: Vec<Region> = expected
+        .iter()
+        .map(|(_, p, _)| format!("chr1:{p}-{p}").parse().unwrap())
+        .collect();
+    let mut got_sites: Vec<(String, usize, Indel)> = r
+        .par_pileup_sites(&sites, PileupConfig::default(), Vec::new, |acc, col| {
+            for seg in col.segments() {
+                if seg.indel() != Indel::None {
+                    acc.push((
+                        String::from_utf8_lossy(seg.raw_name_bytes()).into_owned(),
+                        col.pos(),
+                        seg.indel(),
+                    ));
+                }
+            }
+            Ok(())
+        })?
+        .into_iter()
+        .flatten()
+        .collect();
+    got_sites.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+    assert_eq!(got_sites, expected);
     Ok(())
 }
 
@@ -17133,7 +17336,10 @@ mod cg_long_cigar {
         acc.extend(s.cigar_bytes());
     }
 
-    const GOLDEN_NORMAL_HASH: u64 = 0xb1fc_500b_8855_49e1;
+    /// Re-baselined when `indel()` / inserted bases were made htslib-exact for adjacent `D` / `I`
+    /// ops, `I P I` and `N` + `D`/`I` (random reads contain them). With the indel fields left out
+    /// of the hash, the old (`0xb1fc_500b_8855_49e1`) and the new implementation hash identically.
+    const GOLDEN_NORMAL_HASH: u64 = 0x681a_06de_d98f_6ea5;
 }
 
 // =============================================================================================
