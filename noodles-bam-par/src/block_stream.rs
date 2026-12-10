@@ -28,6 +28,8 @@ pub(crate) const SMALL_SEEK_READAHEAD_BYTES: usize = 32 * 1024;
 pub(crate) const MAX_BGZF_BLOCK_SIZE: usize = 65_536;
 pub(crate) const MIN_BAM_RECORD_SIZE: usize = 32;
 pub(crate) const MAX_SANE_BAM_RECORD_SIZE: usize = 512 * 1024 * 1024;
+/// Up-front reserve for a record spilling across BGZF blocks; larger records grow as data arrives.
+const SPILL_PREALLOC: usize = 1 << 20;
 const BLOCK_CACHE_SLOTS: usize = 4;
 const PROGRESS_FLUSH_BLOCKS: u64 = 16;
 /// Maximum number of idle [`BlockStream`] buffer sets cached per thread.
@@ -1101,6 +1103,25 @@ impl BlockStream {
                 self.flush_progress();
                 return Ok(ScanStop::ReachedEnd);
             }
+            // An index-derived range reaching past the file (e.g. a BAM truncated at a block
+            // boundary, opened with its original index) must fail, not look like a clean end.
+            // `(file_len, 0)` stays valid: the whole-file end sentinel, and the chunk end of a
+            // file that lacks the BGZF EOF marker (scanning such a file only reaches EOF, as in
+            // htslib, which merely warns). So does `VirtualPosition::MAX` ("to the end").
+            let end_c = end.compressed();
+            if end != VirtualPosition::MAX
+                && (end_c > self.file_len || (end_c == self.file_len && end.uncompressed() != 0))
+            {
+                self.flush_progress();
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "BAM range ends at compressed offset {end_c}, beyond the {}-byte file \
+                         (truncated BAM or stale index?)",
+                        self.file_len
+                    ),
+                ));
+            }
             if self.is_cancelled() {
                 self.flush_progress();
                 return Ok(ScanStop::Cancelled);
@@ -1290,8 +1311,7 @@ impl BlockStream {
                 ));
             }
             let mut spill = std::mem::take(&mut self.spill_buf);
-            spill.resize(bs, 0);
-            match self.read_exact_across_blocks(&mut spill, end_hint_c) {
+            match self.read_across_blocks_into_vec(&mut spill, bs, end_hint_c) {
                 Ok(true) => {}
                 Ok(false) => {
                     self.spill_buf = spill;
@@ -1386,6 +1406,41 @@ impl BlockStream {
             );
             self.uoffset += take;
             dst = &mut dst[take..];
+        }
+        Ok(true)
+    }
+
+    /// Replaces `dst` with the next `n` bytes of the stream, growing it only as bytes actually
+    /// arrive: a corrupt `block_size` (up to [`MAX_SANE_BAM_RECORD_SIZE`]) in a tiny file must not
+    /// force an `n`-byte allocation. Normal records need a single reserve; longer ones double.
+    fn read_across_blocks_into_vec(
+        &mut self,
+        dst: &mut Vec<u8>,
+        n: usize,
+        end_hint_c: u64,
+    ) -> io::Result<bool> {
+        dst.clear();
+        dst.reserve(n.min(SPILL_PREALLOC));
+        while dst.len() < n {
+            while self.uoffset == self.active_uncomp_len() {
+                let next_c = self.active_next_coffset();
+                match self.load_block_at(next_c, end_hint_c, true)? {
+                    LoadStatus::Loaded => {}
+                    LoadStatus::Cancelled => return Ok(false),
+                    LoadStatus::Eof => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "unexpected EOF inside BAM record",
+                        ));
+                    }
+                }
+            }
+            let avail = self.active_uncomp_len() - self.uoffset;
+            let take = avail.min(n - dst.len());
+            dst.extend_from_slice(
+                &self.cache[self.active_slot].data[self.uoffset..self.uoffset + take],
+            );
+            self.uoffset += take;
         }
         Ok(true)
     }

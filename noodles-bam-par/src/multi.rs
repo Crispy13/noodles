@@ -26,7 +26,7 @@ use crate::{
         index_shift, leaf_end, leaf_floor, merge_bgzf_chunks, pos_or_err, push_capped_range,
         query_index_fast, resolve_regions_parallel, sum_chunk_comp_bytes,
     },
-    progress::CancelToken,
+    progress::{CancelToken, CancelWatch},
     reader::{ParallelReader, chunk_readahead_hint, parse_raw_ref_and_pos},
 };
 
@@ -639,6 +639,7 @@ impl MultiBamReader {
         Prod: Fn(&mut S, &MultiWindowTask, &mut MultiWindowStreams<'_>) -> io::Result<T> + Sync,
         Cons: FnMut(usize, T) -> io::Result<()> + Send,
     {
+        let watch = CancelWatch::new(self.readers.iter().map(ParallelReader::cancel_token));
         if self.readers.iter().any(|r| r.cancel_token().is_cancelled()) {
             return Ok(());
         }
@@ -653,7 +654,7 @@ impl MultiBamReader {
             &windows,
             max_in_flight,
             &batch_cancel,
-            || self.readers.iter().any(|r| r.cancel_token().is_cancelled()),
+            || watch.tripped(),
             || {
                 let mut streams = Vec::with_capacity(self.readers.len());
                 for r in &self.readers {

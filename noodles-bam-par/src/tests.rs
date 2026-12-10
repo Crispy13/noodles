@@ -9934,14 +9934,45 @@ mod stream_pipeline {
                 let (got, err) = run(&data, chunk, bb)?;
                 let err = err.unwrap_or_else(|| panic!("{ctx}: expected an error"));
                 assert_eq!(err.kind(), kind, "{ctx}: {err}");
-                assert!(
-                    got.len() <= idx && got[..] == expected[..got.len()],
-                    "{ctx}"
-                );
-                if kind == io::ErrorKind::UnexpectedEof {
-                    assert_eq!(got.len(), idx, "{ctx}");
-                }
+                // Every record before the damaged one is delivered, then the error once.
+                assert_eq!(got.len(), idx, "{ctx}");
+                assert!(got[..] == expected[..idx], "{ctx}");
             }
+        }
+        Ok(())
+    }
+
+    /// A CRC error inside a batch must not drop the valid records of the frames before it: they
+    /// are delivered, then the error once, then the stream is over.
+    #[test]
+    fn test_stream_reader_crc_error_delivers_valid_prefix_of_its_batch() -> io::Result<()> {
+        let fx = Fixture::new()?;
+        let expected = fx.expected(RecordFilter::all());
+        let chunk = 8_000usize;
+        let bytes = bgzf_from(&fx.uncompressed, chunk);
+        let frames = frame_spans(&bytes);
+        assert!(frames.len() > 40);
+
+        for (k, bb) in [(23usize, 7usize), (25, 4), (26, 3), (30, 8), (21, 2)] {
+            let mut bad = bytes.clone();
+            bad[frames[k].1 - 8] ^= 0x55;
+            // Frame `k` holds uncompressed bytes `k * chunk..`; every record ending before is whole.
+            let want = fx.records.iter().filter(|&&(_, e)| e <= k * chunk).count();
+            assert!(want > 0 && want < expected.len());
+            let mut sr = StreamReader::builder()
+                .threads(2)
+                .batch_blocks(bb)
+                .build(Cursor::new(&bad))?;
+            let (got, err) = collect_until_err(&mut sr);
+            let err = err.expect("CRC mismatch must be reported");
+            assert!(err.to_string().contains("CRC32"), "k={k} bb={bb}: {err}");
+            assert_eq!(got.len(), want, "k={k} bb={bb}");
+            assert!(got[..] == expected[..want], "k={k} bb={bb}");
+            let mut dst = RawRecord::default();
+            assert!(
+                !sr.next_raw_record_into(&mut dst)?,
+                "k={k} bb={bb}: not over"
+            );
         }
         Ok(())
     }
@@ -20855,5 +20886,539 @@ mod pileup_admission_multi {
             cfg.max_win = Some(997);
             run_and_check(&fix, &rsets, &cfg);
         }
+    }
+}
+
+/// Cycle 7, batch A: writer sealing on panic, cancel/reset races, bounded spill allocation,
+/// index ranges past a truncated file, bounded pull-iterator slabs.
+mod cycle7_batch_a {
+    use super::*;
+    use crate::{
+        ordered::run_ordered_bounded_checked,
+        writer::{BGZF_EOF, compress_bgzf_block, parse_compression_level},
+    };
+    use std::{
+        io::Read,
+        panic::{AssertUnwindSafe, catch_unwind},
+        sync::Mutex,
+        time::Duration,
+    };
+
+    /// Runs `f` on its own thread and fails (instead of hanging the suite) if it takes too long.
+    fn watchdog<R: Send + 'static>(label: &str, f: impl FnOnce() -> R + Send + 'static) -> R {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(catch_unwind(AssertUnwindSafe(f)));
+        });
+        match rx.recv_timeout(Duration::from_secs(60)) {
+            Ok(Ok(v)) => v,
+            Ok(Err(p)) => std::panic::resume_unwind(p),
+            Err(_) => panic!("{label}: no completion within 60s (hang)"),
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct SharedSink(Arc<Mutex<Vec<u8>>>);
+    impl SharedSink {
+        fn bytes(&self) -> Vec<u8> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+    impl io::Write for SharedSink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn fresh_writer(
+        reader: &ParallelReader,
+    ) -> io::Result<(ParallelWriter<SharedSink>, SharedSink)> {
+        let sink = SharedSink::default();
+        let mut pw = ParallelWriter::builder()
+            .compression_level(1)
+            .threads(2)
+            .batch_blocks(2)
+            .build(sink.clone())?;
+        pw.write_header(reader.header())?;
+        Ok((pw, sink))
+    }
+
+    fn inflate_all(bytes: &[u8]) -> io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        bgzf::io::Reader::new(Cursor::new(bytes)).read_to_end(&mut out)?;
+        Ok(out)
+    }
+
+    /// Re-blocks `data` into BGZF blocks of at most `chunk` uncompressed bytes, plus an EOF block.
+    fn bgzf_blocks(data: &[u8], chunk: usize) -> Vec<u8> {
+        let mut comp = libdeflater::Compressor::new(parse_compression_level(1).unwrap());
+        let mut out = Vec::new();
+        let mut blk = Vec::new();
+        for c in data.chunks(chunk) {
+            compress_bgzf_block(&mut comp, c, &mut blk).unwrap();
+            out.extend_from_slice(&blk);
+        }
+        out.extend_from_slice(&BGZF_EOF);
+        out
+    }
+
+    /// `(start, end)` byte span of every BGZF block in `bytes`.
+    fn block_spans(bytes: &[u8]) -> Vec<(usize, usize)> {
+        let mut v = Vec::new();
+        let mut off = 0;
+        while off < bytes.len() {
+            let bsize = u16::from_le_bytes([bytes[off + 16], bytes[off + 17]]) as usize + 1;
+            v.push((off, off + bsize));
+            off += bsize;
+        }
+        v
+    }
+
+    /// One contig, `n` incompressible-ish records of `read_len` bases.
+    fn random_fixture(n: usize, read_len: usize, seed: u64) -> (sam::Header, Vec<RecordBuf>) {
+        let header = sam::Header::builder()
+            .add_reference_sequence(
+                "chr1",
+                Map::<ReferenceSequence>::new(NonZero::new(200_000_000).unwrap()),
+            )
+            .build();
+        let mut rng = TestRng::new(seed);
+        let records = (0..n)
+            .map(|i| {
+                let seq: Vec<u8> = (0..read_len).map(|_| b"ACGT"[rng.gen_range(4)]).collect();
+                let qual: Vec<u8> = (0..read_len)
+                    .map(|_| (rng.gen_range(40) + 2) as u8)
+                    .collect();
+                RecordBuf::builder()
+                    .set_name(format!("rnd_{i:06}"))
+                    .set_flags(Flags::empty())
+                    .set_reference_sequence_id(0)
+                    .set_alignment_start(Position::try_from(i * 50 + 1).unwrap())
+                    .set_mapping_quality(MappingQuality::new(60).unwrap())
+                    .set_cigar([Op::new(Kind::Match, read_len)].into_iter().collect())
+                    .set_sequence(Sequence::from(seq))
+                    .set_quality_scores(QualityScores::from(qual))
+                    .build()
+            })
+            .collect();
+        (header, records)
+    }
+
+    fn stock_raw(path: &Path) -> io::Result<Vec<Vec<u8>>> {
+        let mut reader = File::open(path).map(noodles_bam::io::Reader::new)?;
+        let header = reader.read_header()?;
+        let mut out = Vec::new();
+        let mut rec = Record::default();
+        while reader.read_record(&mut rec)? != 0 {
+            out.push(RawRecord::from_alignment_record(&header, &rec)?.into_vec());
+        }
+        Ok(out)
+    }
+
+    // ----- A1: a panicking predicate must not leave a BAM that looks complete ---------------
+
+    /// Runs one writer API with a predicate that panics; the caller catches the panic and keeps
+    /// the writer. Returns `(panic reached the caller, try_finish failed, output ends with EOF)`.
+    fn run_panicking_writer_call(bam: PathBuf, threads: usize, query: bool) -> (bool, bool, bool) {
+        let reader = ParallelReader::builder(&bam)
+            .threads(threads)
+            .plan_config(PlanConfig::default().with_target_chunk_bytes(1))
+            .build()
+            .unwrap();
+        let regions: Vec<Region> = vec![
+            "chr1:1-200000".parse().unwrap(),
+            "chr2:1-150000".parse().unwrap(),
+        ];
+        let (mut pw, sink) = fresh_writer(&reader).unwrap();
+        let seen = AtomicUsize::new(0);
+        let pred = |_: noodles_bam::RecordRef<'_>| {
+            if seen.fetch_add(1, Ordering::SeqCst) == 300 {
+                panic!("injected predicate panic");
+            }
+            Ok(true)
+        };
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            if query {
+                reader.par_query_to_writer(&regions, &mut pw, pred)
+            } else {
+                reader.par_filter_to_writer(&mut pw, pred)
+            }
+        }));
+        let finish_failed = pw.try_finish().is_err();
+        drop(pw);
+        (
+            res.is_err(),
+            finish_failed,
+            sink.bytes().ends_with(&BGZF_EOF),
+        )
+    }
+
+    #[test]
+    fn a1_panicking_predicate_never_seals_truncated_output() -> io::Result<()> {
+        let header = make_coord_sorted_header();
+        let fix = TempBamFixture::create(&header, &make_synthetic_records(false), true)?;
+        for threads in [1usize, 3] {
+            for query in [false, true] {
+                let ctx = format!("threads={threads} query={query}");
+                let bam = fix.bam_path.clone();
+                let (panicked, finish_failed, sealed) =
+                    watchdog(&ctx, move || run_panicking_writer_call(bam, threads, query));
+                assert!(panicked, "{ctx}: the predicate panic must reach the caller");
+                assert!(
+                    finish_failed,
+                    "{ctx}: try_finish must fail after a panicked call"
+                );
+                assert!(!sealed, "{ctx}: truncated output sealed with an EOF marker");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a1_writer_dropped_while_unwinding_is_not_sealed() {
+        let sink = SharedSink::default();
+        let s = sink.clone();
+        let res = catch_unwind(AssertUnwindSafe(move || {
+            let mut pw = ParallelWriter::builder()
+                .compression_level(1)
+                .threads(1)
+                .build(s)
+                .unwrap();
+            pw.write_header(&make_coord_sorted_header()).unwrap();
+            pw.flush().unwrap();
+            panic!("user panic while holding the writer");
+        }));
+        assert!(res.is_err());
+        assert!(
+            !sink.bytes().ends_with(&BGZF_EOF),
+            "a writer dropped by an unwinding panic must not be sealed"
+        );
+
+        // Control: a normal drop still seals the stream.
+        let sink = SharedSink::default();
+        let mut pw = ParallelWriter::builder()
+            .compression_level(1)
+            .threads(1)
+            .build(sink.clone())
+            .unwrap();
+        pw.write_header(&make_coord_sorted_header()).unwrap();
+        drop(pw);
+        assert!(sink.bytes().ends_with(&BGZF_EOF));
+    }
+
+    // ----- A2: cancel + reset mid-run ----------------------------------------------------
+
+    /// A cancellation that is gone again by the next poll must neither hang the caller (waiting
+    /// for a task a job skipped) nor let the run continue with a hole.
+    #[test]
+    fn a2_ordered_executor_latches_cancellation_reset_before_recheck() {
+        watchdog("a2 executor", || {
+            for threads in [1usize, 2, 3] {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .unwrap();
+                let tasks: Vec<usize> = (0..32).collect();
+                let polls = AtomicUsize::new(0);
+                let call_cancel = CancelToken::new();
+                let mut got = Vec::new();
+                let completed = run_ordered_bounded_checked(
+                    Some(&pool),
+                    &tasks,
+                    4,
+                    &call_cancel,
+                    // True exactly once, on the first poll made by a producer job.
+                    || polls.fetch_add(1, Ordering::SeqCst) == 1,
+                    || Ok(()),
+                    |_, &t| Ok(t),
+                    |idx, v| {
+                        got.push((idx, v));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                assert!(
+                    !completed,
+                    "threads={threads}: cancelled run reported complete"
+                );
+                assert!(got.len() < tasks.len());
+                for (i, &(idx, v)) in got.iter().enumerate() {
+                    assert_eq!((idx, v), (i, i), "threads={threads}: not a gap-free prefix");
+                }
+            }
+        });
+    }
+
+    /// A chunk cut short by a cancellation that is reset before the executor looks again must not
+    /// be delivered as a complete chunk.
+    #[test]
+    fn a2_chunk_cut_short_by_cancel_then_reset_is_never_delivered() -> io::Result<()> {
+        let (header, records) = random_fixture(6000, 200, 11);
+        let fix = TempBamFixture::create(&header, &records, false)?;
+        let path = fix.bam_path.clone();
+        watchdog("a2 chunks", move || -> io::Result<()> {
+            let token = CancelToken::new();
+            let cfg = PlanConfig::default().with_target_chunk_bytes(150 * 1024);
+            let reader = ParallelReader::builder(&path)
+                .allow_unindexed(true)
+                .threads(3)
+                .plan_config(cfg)
+                .cancel_token(token.clone())
+                .build()?;
+            let run = |trigger: Option<usize>| -> io::Result<Vec<Vec<Vec<u8>>>> {
+                token.reset();
+                let mut delivered = Vec::new();
+                reader.par_chunks_ordered(
+                    8,
+                    || (),
+                    |_, cs| {
+                        let mut recs = Vec::new();
+                        let mut cut = false;
+                        let idx = cs.chunk().chunk_index;
+                        cs.for_each_raw_record(|raw, _| {
+                            if Some(idx) == trigger && recs.is_empty() {
+                                // The stream sees this at the end of its current block.
+                                token.cancel();
+                                cut = true;
+                            }
+                            recs.push(raw.to_vec());
+                            Ok(())
+                        })?;
+                        if cut {
+                            // The cancellation is gone before the executor looks at the result.
+                            token.reset();
+                        }
+                        Ok(recs)
+                    },
+                    |_, recs| {
+                        delivered.push(recs);
+                        Ok(())
+                    },
+                )?;
+                Ok(delivered)
+            };
+            let full = run(None)?;
+            assert!(full.len() >= 3, "fixture must plan several chunks");
+            assert_eq!(full.concat().len(), records.len());
+            let cut = run(Some(1))?;
+            assert!(cut.len() < full.len(), "the cancellation had no effect");
+            for (i, chunk) in cut.iter().enumerate() {
+                assert!(
+                    chunk == &full[i],
+                    "chunk {i} was delivered incomplete or out of order"
+                );
+            }
+            Ok(())
+        })
+    }
+
+    // ----- A3: a corrupt block_size must not force a huge allocation ----------------------
+
+    #[test]
+    fn a3_corrupt_block_size_does_not_preallocate_the_claimed_record() -> io::Result<()> {
+        let (header, records) = random_fixture(20, 100, 7);
+        let fix = TempBamFixture::create(&header, &records, false)?;
+        let mut data = inflate_all(&fs::read(&fix.bam_path)?)?;
+        // A record claiming ~512 MiB whose first bytes sit in one block and continue in the next.
+        data.extend_from_slice(&0x1FFF_FFFFu32.to_le_bytes());
+        data.extend_from_slice(&[0u8; 1000]);
+        let bytes = bgzf_blocks(&data, 700);
+        let file_len = bytes.len() as u64;
+        fs::write(&fix.bam_path, &bytes)?;
+
+        let reader = ParallelReader::builder(&fix.bam_path)
+            .allow_unindexed(true)
+            .threads(1)
+            .build()?;
+        let mut stream = reader.make_worker_stream(None)?;
+        let end = bgzf::VirtualPosition::new(file_len, 0).unwrap();
+        let mut seen = 0usize;
+        let err = stream
+            .stream_range(reader.header_end(), end, |_| {
+                seen += 1;
+                Ok(())
+            })
+            .expect_err("the bogus record cannot be completed");
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof, "{err}");
+        assert_eq!(seen, records.len());
+        assert!(
+            stream.spill_capacity() <= 1 << 20,
+            "spill buffer grew to {} bytes for a ~1 KB file",
+            stream.spill_capacity()
+        );
+        Ok(())
+    }
+
+    // ----- A4: index ranges past the end of a truncated file are errors -------------------
+
+    #[test]
+    fn a4_query_past_truncation_with_original_index_is_unexpected_eof() -> io::Result<()> {
+        let header = make_coord_sorted_header();
+        let fix = TempBamFixture::create(&header, &make_synthetic_records(false), true)?;
+        let pristine = fs::read(&fix.bam_path)?;
+        let spans = block_spans(&pristine);
+        assert!(spans.len() >= 6, "fixture needs several BGZF blocks");
+        let region_a: Region = "chr1:1-2000".parse().unwrap();
+        let region_late: Region = "chr2:60000-88000".parse().unwrap();
+        let region_mid: Region = "chr2:1-88000".parse().unwrap();
+
+        let count = |reader: &ParallelReader, region: &Region| -> io::Result<usize> {
+            let n = AtomicUsize::new(0);
+            reader.par_query(region, |_| {
+                n.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            })?;
+            Ok(n.into_inner())
+        };
+        let full = ParallelReader::builder(&fix.bam_path).threads(2).build()?;
+        let want_a = count(&full, &region_a)?;
+        assert!(want_a > 0);
+
+        // Truncated at a block boundary; the .bai is the original.
+        // Cut where the late chr2 chunks begin: they start or end beyond the truncated file.
+        let cut = spans[4].0;
+        fs::write(&fix.bam_path, &pristine[..cut])?;
+        for threads in [1usize, 3] {
+            let reader = ParallelReader::builder(&fix.bam_path)
+                .threads(threads)
+                .build()?;
+            assert_eq!(count(&reader, &region_a)?, want_a, "region before the cut");
+            for region in [&region_late, &region_mid] {
+                let err = count(&reader, region).expect_err("range past the end of the file");
+                assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof, "{region}: {err}");
+            }
+        }
+
+        // A file merely lacking the BGZF EOF marker is fine (htslib only warns): index ranges that
+        // end exactly at the end of the file, and whole-file scans, stay valid.
+        fs::write(&fix.bam_path, &pristine[..pristine.len() - BGZF_EOF.len()])?;
+        let reader = ParallelReader::builder(&fix.bam_path).threads(2).build()?;
+        assert_eq!(count(&reader, &region_a)?, want_a);
+        assert_eq!(count(&reader, &region_mid)?, count(&full, &region_mid)?);
+        let total = AtomicUsize::new(0);
+        reader.par_for_each_record(|_| {
+            total.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })?;
+        assert_eq!(total.into_inner(), make_synthetic_records(false).len());
+        Ok(())
+    }
+
+    // ----- A6: pull iterators keep their slabs small on unindexed files ---------------------
+
+    /// Pulls every record of `path` (unindexed) with the given piece size; returns the records and
+    /// the largest slab (uncompressed bytes of one job).
+    fn pull_with_piece(
+        reader: &ParallelReader,
+        piece: Option<u64>,
+    ) -> io::Result<(Vec<Vec<u8>>, usize)> {
+        let mut it = reader.raw_records()?;
+        if let Some(p) = piece {
+            it.set_piece_bytes(p);
+        }
+        let mut out = Vec::new();
+        for rec in it.by_ref() {
+            out.push(rec?.into_vec());
+        }
+        Ok((out, it.max_slab_len()))
+    }
+
+    #[test]
+    fn a6_pull_iterator_splits_oversized_unindexed_chunks_lazily() -> io::Result<()> {
+        // Thousands of small blocks: the planner's 512-chunk cap makes every planned chunk several
+        // KiB, far above the 600-byte test piece size.
+        let n = if cfg!(debug_assertions) {
+            8_000
+        } else {
+            20_000
+        };
+        let (header, records) = random_fixture(n, 200, 5);
+        let fix = TempBamFixture::create(&header, &records, false)?;
+        let data = inflate_all(&fs::read(&fix.bam_path)?)?;
+        let bytes = bgzf_blocks(&data, 400);
+        fs::write(&fix.bam_path, &bytes)?;
+        let want = stock_raw(&fix.bam_path)?;
+        assert_eq!(want.len(), records.len());
+
+        for threads in [1usize, 3] {
+            let reader = ParallelReader::builder(&fix.bam_path)
+                .allow_unindexed(true)
+                .threads(threads)
+                .plan_config(PlanConfig::default().with_target_chunk_bytes(1))
+                .build()?;
+            let (unsplit, unsplit_max) = pull_with_piece(&reader, Some(u64::MAX))?;
+            let (split, split_max) = pull_with_piece(&reader, Some(600))?;
+            assert!(
+                unsplit == want,
+                "threads={threads}: unsplit run differs from stock"
+            );
+            assert!(
+                split == want,
+                "threads={threads}: split run differs from stock"
+            );
+            // One piece is ~600 compressed bytes plus the block and record alignment of its cut.
+            assert!(
+                split_max <= 4 * 1024,
+                "threads={threads}: largest slab {split_max} B (unsplit: {unsplit_max} B)"
+            );
+            assert!(
+                unsplit_max >= 2 * split_max,
+                "threads={threads}: planned chunks are not larger than pieces \
+                 ({unsplit_max} vs {split_max})"
+            );
+        }
+        Ok(())
+    }
+
+    /// Long reads: records far larger than a piece, cuts must still land on record starts (or be
+    /// skipped), whatever the piece size.
+    #[test]
+    fn a6_pull_iterator_split_long_reads_matches_stock() -> io::Result<()> {
+        let n = if cfg!(debug_assertions) { 20 } else { 60 };
+        let (header, records) = random_fixture(n, 30_000, 9);
+        let fix = TempBamFixture::create(&header, &records, false)?;
+        let want = stock_raw(&fix.bam_path)?;
+        assert_eq!(want.len(), records.len());
+        for piece in [1u64, 1_000, 40_000, 300_000] {
+            let reader = ParallelReader::builder(&fix.bam_path)
+                .allow_unindexed(true)
+                .threads(3)
+                .build()?;
+            let (got, _) = pull_with_piece(&reader, Some(piece))?;
+            assert!(got == want, "piece={piece}: records differ from stock");
+        }
+        Ok(())
+    }
+
+    // ----- A7a ---------------------------------------------------------------------------
+
+    #[test]
+    fn a7_par_query_to_writer_empty_regions_honours_cancellation() -> io::Result<()> {
+        let header = make_coord_sorted_header();
+        let fix = TempBamFixture::create(&header, &make_synthetic_records(false), true)?;
+        let token = CancelToken::new();
+        let reader = ParallelReader::builder(&fix.bam_path)
+            .threads(2)
+            .cancel_token(token.clone())
+            .build()?;
+
+        let (mut pw, _) = fresh_writer(&reader)?;
+        assert_eq!(reader.par_query_to_writer(&[], &mut pw, |_| Ok(true))?, 0);
+        pw.try_finish()?;
+
+        token.cancel();
+        let (mut pw, sink) = fresh_writer(&reader)?;
+        let err = reader
+            .par_query_to_writer(&[], &mut pw, |_| Ok(true))
+            .expect_err("pre-cancelled empty query");
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert!(pw.try_finish().is_err());
+        drop(pw);
+        assert!(!sink.bytes().ends_with(&BGZF_EOF));
+        Ok(())
     }
 }

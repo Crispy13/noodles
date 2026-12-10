@@ -71,10 +71,50 @@
     compressed data per guess) and a chain of >= 2 fully validated records covering
     >= 256 KiB is accepted (the 4-record chain still applies to short reads).
 
+  * bam-par/reader: `raw_records()` / `bam_records()` memory no longer grows with the file
+    size. Planned chunks above ~8 MiB compressed (unindexed files and oversized index chunks
+    are planned in at most 512 pieces) are split lazily into pieces of that size, each cut
+    synchronized to a record start when the piece is dispatched.
+
+  * bam-par/progress: `Progress::snapshot()` documents that its fields are read
+    independently; `CancelToken` documents that it must not be reset during a call, and
+    the unordered `par_*` APIs that they may return `Ok` with an incomplete result on
+    cancellation. `ParallelReaderBuilder::thread_pool` documents the cross-pool blocking
+    caveat.
+
   * bam-par/block_stream: the per-thread buffer pool keeps at most 4 idle streams
     (was 32) and releases spill buffers larger than 1 MiB.
 
 ### Fixed
+
+  * bam-par/writer: a panic in the `predicate` of `par_filter_to_writer` /
+    `par_query_to_writer` no longer leaves a truncated BAM that looks complete. The writer
+    is marked failed on unwind (a caller that caught the panic gets an error from
+    `try_finish` and no EOF marker), and `ParallelWriter::drop` never appends the EOF
+    marker while the thread is panicking.
+
+  * bam-par/ordered, progress: a `CancelToken` that is reset while an ordered call runs
+    (`par_chunks_ordered`, `par_fetch_regions_ordered`, `par_windows_ordered`, the writer
+    APIs, `MultiBamReader::par_windows_ordered`) no longer hangs the caller waiting for a
+    skipped task, and a chunk cut short by the cancellation is never delivered as complete.
+    The executor latches the first observed cancellation; `CancelToken` counts
+    cancellations so a cancel-then-reset during the call is still seen.
+
+  * bam-par/block_stream, stream_reader: a corrupt `block_size` (up to 512 MiB) in a record
+    crossing a BGZF block boundary no longer allocates and zero-fills that size up front;
+    the record buffer grows as bytes arrive and the error is `UnexpectedEof`.
+
+  * bam-par/block_stream: an index range whose end lies beyond the file (a BAM truncated at
+    a block boundary, opened with its original `.bai`/`.csi`) is `UnexpectedEof` instead
+    of silently yielding no records. A range ending exactly at the end of the file (also
+    a file without the BGZF EOF marker, as htslib only warns) stays valid.
+
+  * bam-par/stream_reader: on a CRC error or a malformed record the valid records before
+    it in the same batch are delivered first, then the error once, then the stream ends
+    (as `ParallelRawRecords`); the whole batch used to be dropped.
+
+  * bam-par/reader: `par_query_to_writer(&[], ..)` with an already cancelled token returns
+    `Interrupted` (and fails the writer) like the non-empty path.
 
   * bam-par/pileup, depth, region queries: reads with more than 65,535 CIGAR ops (ONT,
     minimap2 stores the placeholder `<l_seq>S <ref_span>N` and the real CIGAR in

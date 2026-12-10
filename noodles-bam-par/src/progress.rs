@@ -6,34 +6,81 @@ use std::sync::{
 };
 
 /// Shared cooperative cancellation token checked once per BGZF block.
+///
+/// Do not [`reset`](Self::reset) a token while a call using it is still running: the call may
+/// already have observed the cancellation. The ordered APIs latch a cancellation the first time
+/// any thread sees it (a later `reset` does not resurrect the run), but the unordered `par_*`
+/// APIs only stop early and may return `Ok` with an incomplete result.
 #[derive(Clone, Debug, Default)]
-pub struct CancelToken(Arc<AtomicBool>);
+pub struct CancelToken(Arc<TokenState>);
+
+#[derive(Debug, Default)]
+struct TokenState {
+    cancelled: AtomicBool,
+    /// Number of [`CancelToken::cancel`] calls ever made; survives [`CancelToken::reset`].
+    cancels: AtomicU64,
+}
 
 impl CancelToken {
     /// Creates a new active (non-cancelled) token.
     pub fn new() -> Self {
-        Self(Arc::new(AtomicBool::new(false)))
+        Self::default()
     }
 
     /// Signals cancellation to all readers and workers sharing this token.
     #[inline]
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Relaxed);
+        // Count first: a thread that sees `cancelled` (Acquire) also sees the count.
+        self.0.cancels.fetch_add(1, Ordering::Relaxed);
+        self.0.cancelled.store(true, Ordering::Release);
     }
 
     /// Returns `true` if cancellation has been requested.
     #[inline(always)]
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.0.cancelled.load(Ordering::Acquire)
     }
 
     /// Resets the cancellation flag back to `false`.
+    ///
+    /// Only call this when no operation using the token is running (see the type docs).
     pub fn reset(&self) {
-        self.0.store(false, Ordering::Relaxed);
+        self.0.cancelled.store(false, Ordering::Release);
+    }
+
+    #[inline]
+    fn cancel_count(&self) -> u64 {
+        self.0.cancels.load(Ordering::Acquire)
     }
 }
 
-/// Point-in-time snapshot of [`Progress`] counters.
+/// Remembers how often a set of tokens had been cancelled when it was created, so a call can tell
+/// that a cancellation happened during it even if the token was [reset](CancelToken::reset)
+/// before the call looked again.
+pub(crate) struct CancelWatch {
+    tokens: Vec<(CancelToken, u64)>,
+}
+
+impl CancelWatch {
+    pub(crate) fn new<'a>(tokens: impl IntoIterator<Item = &'a CancelToken>) -> Self {
+        Self {
+            tokens: tokens
+                .into_iter()
+                .map(|t| (t.clone(), t.cancel_count()))
+                .collect(),
+        }
+    }
+
+    /// `true` if any watched token is cancelled now or was cancelled since the watch was created.
+    #[inline]
+    pub(crate) fn tripped(&self) -> bool {
+        self.tokens
+            .iter()
+            .any(|(t, n)| t.is_cancelled() || t.cancel_count() != *n)
+    }
+}
+
+/// Copy of the [`Progress`] counters; the fields are read independently (see [`Progress::snapshot`]).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ProgressSnapshot {
     /// Total compressed BGZF bytes decoded across all workers.
@@ -128,7 +175,8 @@ impl Progress {
         self.pileup_restart_comp_bytes.load(Ordering::Relaxed)
     }
 
-    /// Returns a consistent counter snapshot.
+    /// Returns a counter snapshot. Each field is read independently (relaxed), so it is not an
+    /// atomic snapshot across fields while workers are still running.
     pub fn snapshot(&self) -> ProgressSnapshot {
         ProgressSnapshot {
             comp_bytes_done: self.comp_bytes_done.load(Ordering::Relaxed),

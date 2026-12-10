@@ -29,6 +29,16 @@
 //! 3. **Never call `par_query` or `par_pileup` inside a tight loop over thousands of small BED/VCF intervals** — pass the entire `&[Region]` slice once to [`ParallelReader::par_fetch_regions`], [`ParallelReader::par_query_to_writer`], or [`ParallelReader::par_pileup_sites`] to coalesce shared BGZF blocks.
 //! 4. **Keep BGZF CRC32 enabled (`verify_crc(true)`, the default)** in production across both [`ParallelReader`] and [`StreamReader`] to preserve end-to-end decompression integrity checks.
 //!
+//! # Cancellation
+//!
+//! A [`CancelToken`] (see [`ParallelReaderBuilder::cancel_token`]) stops a run at the next BGZF
+//! block. The ordered APIs ([`ParallelReader::par_chunks_ordered`], ...) deliver a strict prefix
+//! and latch the cancellation; the writer APIs and pull iterators return
+//! [`std::io::ErrorKind::Interrupted`]. The unordered `par_*` APIs (`par_map_chunks`,
+//! `par_fold_records`, `par_windows*`, `par_unmapped*`, ...) only stop early and may return `Ok`
+//! with an incomplete result, so check [`CancelToken::is_cancelled`] afterwards. Do not
+//! [`reset`](CancelToken::reset) a token while a call using it is running.
+//!
 //! # Examples
 //!
 //! ## 1. Parallel BAM filter & subset to BAM ([`ParallelWriter`])

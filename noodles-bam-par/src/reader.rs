@@ -39,10 +39,10 @@ use crate::{
         plan_whole_file_with_tail_sync, plan_windows_all, plan_windows_for_pileup,
         resolve_closed_region,
     },
-    progress::{CancelToken, Progress},
+    progress::{CancelToken, CancelWatch, Progress},
     raw_record::BamRecordDecoder,
     stream_reader::{JobResult, spawn_catching, wait_pool_job},
-    sync::plan_unindexed_range,
+    sync::{PieceSplitter, plan_unindexed_range},
     writer::{
         MAX_BGZF_UNCOMPRESSED_SIZE, ParallelWriter, compress_bgzf_block, compress_bgzf_slices,
         parse_compression_level,
@@ -170,6 +170,11 @@ impl ParallelReaderBuilder {
 
     /// Attaches a caller-managed shared [`rayon::ThreadPool`] to this reader so planning and
     /// execution share workers across multiple BAMs without spawning per-reader OS thread pools.
+    ///
+    /// A caller that is itself a worker of a *different* pool blocks while it waits for this
+    /// reader's pool: producers that run Rayon work on that other pool (for example `par_iter`
+    /// inside a `par_chunks_ordered` producer) can deadlock if it has a single thread. Use one
+    /// shared pool, or make sure the other pool has a thread to spare.
     pub fn thread_pool(mut self, pool: Arc<rayon::ThreadPool>) -> Self {
         self.thread_pool = Some(pool);
         self.threads = None;
@@ -211,6 +216,13 @@ impl ParallelReaderBuilder {
     }
 
     /// Attaches a shared [`CancelToken`] checked once per BGZF block across all workers.
+    ///
+    /// On cancellation the ordered, writer and pull APIs report it (a strict prefix, or
+    /// [`io::ErrorKind::Interrupted`]), but the unordered `par_*` APIs (`par_map_chunks`,
+    /// `par_fold_records`, `par_for_each_record`, `par_fetch_regions*`, `par_windows*`,
+    /// `par_unmapped*`, `par_depth*`, `par_pileup*`, ...) just stop early and may return `Ok` with
+    /// an incomplete result: check [`CancelToken::is_cancelled`] afterwards, and do not
+    /// [`reset`](CancelToken::reset) the token while a call is running.
     pub fn cancel_token(mut self, token: CancelToken) -> Self {
         self.cancel_token = Some(token);
         self
@@ -1508,8 +1520,9 @@ impl ParallelReader {
         Cons: FnMut(usize, T) -> io::Result<()>,
     {
         self.source.advise_sequential();
+        let watch = CancelWatch::new([&self.cancel_token]);
         let mut chunks = self.plan_whole_file_chunks(&self.cancel_token)?;
-        if self.cancel_token.is_cancelled() {
+        if watch.tripped() {
             // Planning observed the cancellation and may have produced a truncated plan.
             return Ok(false);
         }
@@ -1521,7 +1534,7 @@ impl ParallelReader {
             &chunks,
             max_in_flight,
             &call_cancel,
-            || self.cancel_token.is_cancelled(),
+            || watch.tripped(),
             || {
                 self.checkout_stream(Some(&call_cancel))
                     .map(|stream| (init(), stream))
@@ -1585,6 +1598,7 @@ impl ParallelReader {
         if regions.is_empty() {
             return Ok(true);
         }
+        let watch = CancelWatch::new([&self.cancel_token]);
         if self.cancel_token.is_cancelled() {
             return Ok(false);
         }
@@ -1599,7 +1613,7 @@ impl ParallelReader {
                 self.adaptive_min_tasks(),
             )
         })?;
-        if self.cancel_token.is_cancelled() {
+        if watch.tripped() {
             return Ok(false);
         }
         tasks.sort_unstable_by_key(|t| t.task_index);
@@ -1610,7 +1624,7 @@ impl ParallelReader {
             &tasks,
             max_in_flight,
             &call_cancel,
-            || self.cancel_token.is_cancelled(),
+            || watch.tripped(),
             || {
                 self.checkout_stream(Some(&call_cancel))
                     .map(|stream| (init(), stream))
@@ -1676,27 +1690,29 @@ impl ParallelReader {
         let max_in_flight = (self.pool_num_threads() * 2).max(8);
         let mut total_kept = 0u64;
 
-        let completed = self.par_chunks_ordered_checked(
-            max_in_flight,
-            || BamBlockPacker::new(comp_lvl),
-            |packer, stream| {
-                let mut kept = 0u64;
-                let mut comp_out = Vec::new();
-                stream.for_each_raw_record(|raw, rec| {
-                    if predicate(rec)? {
-                        kept += 1;
-                        packer.push_raw(raw, &mut comp_out)?;
-                    }
-                    Ok(())
-                })?;
-                packer.finish_chunk(&mut comp_out)?;
-                Ok((kept, comp_out))
-            },
-            |_, (kept, comp_out)| {
-                total_kept = total_kept.saturating_add(kept);
-                writer.write_compressed_bytes(&comp_out)
-            },
-        );
+        let completed = fail_writer_on_panic(writer, |writer| {
+            self.par_chunks_ordered_checked(
+                max_in_flight,
+                || BamBlockPacker::new(comp_lvl),
+                |packer, stream| {
+                    let mut kept = 0u64;
+                    let mut comp_out = Vec::new();
+                    stream.for_each_raw_record(|raw, rec| {
+                        if predicate(rec)? {
+                            kept += 1;
+                            packer.push_raw(raw, &mut comp_out)?;
+                        }
+                        Ok(())
+                    })?;
+                    packer.finish_chunk(&mut comp_out)?;
+                    Ok((kept, comp_out))
+                },
+                |_, (kept, comp_out)| {
+                    total_kept = total_kept.saturating_add(kept);
+                    writer.write_compressed_bytes(&comp_out)
+                },
+            )
+        });
         finish_writer_call(writer, completed, total_kept)
     }
 
@@ -1726,6 +1742,10 @@ impl ParallelReader {
         F: Fn(RecordRef<'_>) -> io::Result<bool> + Sync,
     {
         if regions.is_empty() {
+            if self.cancel_token.is_cancelled() {
+                writer.mark_failed();
+                return Err(interrupted_err());
+            }
             return Ok(0);
         }
         let _ = self.require_index()?;
@@ -1785,38 +1805,40 @@ impl ParallelReader {
         let max_in_flight = (self.pool_num_threads() * 2).max(8);
         let mut total_kept = 0u64;
 
-        let completed = self.par_fetch_regions_ordered_checked(
-            &merged_regions,
-            max_in_flight,
-            || BamBlockPacker::new(comp_lvl),
-            |packer, _task, stream| {
-                let mut kept = 0u64;
-                let mut comp_out = Vec::new();
-                stream.for_each_raw_record(|orig_idx, raw, _rec| {
-                    let prev_end = prev_end_for_target[orig_idx];
-                    if prev_end > 0 {
-                        let raw_pos = i32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
-                        if raw_pos >= 0 && (raw_pos as usize + 1) <= prev_end {
-                            return Ok(());
+        let completed = fail_writer_on_panic(writer, |writer| {
+            self.par_fetch_regions_ordered_checked(
+                &merged_regions,
+                max_in_flight,
+                || BamBlockPacker::new(comp_lvl),
+                |packer, _task, stream| {
+                    let mut kept = 0u64;
+                    let mut comp_out = Vec::new();
+                    stream.for_each_raw_record(|orig_idx, raw, _rec| {
+                        let prev_end = prev_end_for_target[orig_idx];
+                        if prev_end > 0 {
+                            let raw_pos = i32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+                            if raw_pos >= 0 && (raw_pos as usize + 1) <= prev_end {
+                                return Ok(());
+                            }
                         }
-                    }
-                    let rec = RecordRef::new(raw).ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidData, "truncated BAM record")
+                        let rec = RecordRef::new(raw).ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::InvalidData, "truncated BAM record")
+                        })?;
+                        if predicate(rec)? {
+                            kept += 1;
+                            packer.push_raw(raw, &mut comp_out)?;
+                        }
+                        Ok(())
                     })?;
-                    if predicate(rec)? {
-                        kept += 1;
-                        packer.push_raw(raw, &mut comp_out)?;
-                    }
-                    Ok(())
-                })?;
-                packer.finish_chunk(&mut comp_out)?;
-                Ok((kept, comp_out))
-            },
-            |_, (kept, comp_out)| {
-                total_kept = total_kept.saturating_add(kept);
-                writer.write_compressed_bytes(&comp_out)
-            },
-        );
+                    packer.finish_chunk(&mut comp_out)?;
+                    Ok((kept, comp_out))
+                },
+                |_, (kept, comp_out)| {
+                    total_kept = total_kept.saturating_add(kept);
+                    writer.write_compressed_bytes(&comp_out)
+                },
+            )
+        });
         finish_writer_call(writer, completed, total_kept)
     }
 
@@ -2031,6 +2053,7 @@ impl ParallelReader {
         Cons: FnMut(usize, T) -> io::Result<()>,
     {
         let index = self.require_index()?;
+        let watch = CancelWatch::new([&self.cancel_token]);
         if self.cancel_token.is_cancelled() {
             return Ok(());
         }
@@ -2053,7 +2076,7 @@ impl ParallelReader {
             &windows,
             max_in_flight,
             &call_cancel,
-            || self.cancel_token.is_cancelled(),
+            || watch.tripped(),
             || {
                 self.checkout_stream(Some(&call_cancel))
                     .map(|stream| (init(), stream))
@@ -2838,6 +2861,22 @@ fn finish_writer_call<W: io::Write>(
     }
 }
 
+/// Runs `f`; if it unwinds (a panicking predicate, producer or sink), marks `writer` failed before
+/// resuming the unwind, so the output is never sealed with a BGZF EOF marker by a later drop or
+/// `try_finish` of a writer whose owner caught the panic.
+fn fail_writer_on_panic<W: io::Write, R>(
+    writer: &mut ParallelWriter<W>,
+    f: impl FnOnce(&mut ParallelWriter<W>) -> R,
+) -> R {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut *writer))) {
+        Ok(r) => r,
+        Err(payload) => {
+            writer.mark_failed();
+            std::panic::resume_unwind(payload)
+        }
+    }
+}
+
 struct BamBlockPacker {
     compressor: libdeflater::Compressor,
     uncomp: Vec<u8>,
@@ -2917,6 +2956,11 @@ enum ChunkEnd {
 /// [`ParallelRawRecords`]).
 const PULL_JOBS_PER_THREAD: usize = 1;
 
+/// Largest compressed span a pull-iterator chunk job reads, unless no record boundary can be
+/// proven inside it. Planned chunks beyond it (unindexed files and oversized index chunks are
+/// planned in at most 512 pieces, so they grow with the file) are split lazily when dispatched.
+const PULL_PIECE_BYTES: u64 = 8 * 1024 * 1024;
+
 /// Everything a pull-iterator chunk job needs, all cheap to share (`'static`, `Send + Sync`).
 struct PullFactory {
     source: BlockSource,
@@ -2982,7 +3026,9 @@ impl PullFactory {
 /// that buffer (there is no second copy) and buffers are recycled through a free list. Resident
 /// memory is therefore bounded by about `read_ahead` buffers (in-flight plus the one being
 /// consumed), i.e. roughly `read_ahead` times the uncompressed size of one chunk (a few MiB for
-/// the default 512 KiB compressed chunks), independent of the file size.
+/// the default 512 KiB compressed chunks), independent of the file size: planned chunks larger
+/// than about 8 MiB compressed (unindexed files, oversized index chunks) are cut into pieces of
+/// that size as they are dispatched, each piece boundary synchronized to a record start.
 ///
 /// The iterator may be driven from a worker thread of its own pool (for example within
 /// `pool.install`, even on a 1-thread pool): while waiting it keeps executing pool work instead
@@ -3002,8 +3048,19 @@ pub struct ParallelRawRecords<'a> {
     reader: &'a ParallelReader,
     factory: Arc<PullFactory>,
     chunks: Vec<ByteChunk>,
-    /// Index of the next chunk to dispatch.
+    /// Index of the next planned chunk to dispatch.
     next_chunk_idx: usize,
+    /// Unsplit remainder of the planned chunk being dispatched piece by piece.
+    rest: Option<(VirtualPosition, VirtualPosition)>,
+    /// Compressed size above which a planned chunk is split into pieces.
+    piece_bytes: u64,
+    /// Finds the cut points between pieces (created on first use).
+    splitter: Option<PieceSplitter>,
+    /// Sequence number of the next dispatched piece.
+    next_piece_idx: usize,
+    /// Largest slab (uncompressed record bytes of one job) seen so far.
+    #[cfg(test)]
+    max_slab_len: usize,
     /// Maximum number of chunk jobs in flight (the `read_ahead`).
     read_ahead: usize,
     /// Dispatched chunks, oldest (next in file order) first.
@@ -3066,6 +3123,12 @@ impl<'a> ParallelRawRecords<'a> {
             }),
             chunks,
             next_chunk_idx: 0,
+            rest: None,
+            piece_bytes: PULL_PIECE_BYTES,
+            splitter: None,
+            next_piece_idx: 0,
+            #[cfg(test)]
+            max_slab_len: 0,
             read_ahead,
             inflight: VecDeque::with_capacity(read_ahead),
             free: Vec::new(),
@@ -3081,6 +3144,18 @@ impl<'a> ParallelRawRecords<'a> {
     #[inline]
     fn is_cancelled(&self) -> bool {
         self.reader.cancel_token.is_cancelled()
+    }
+
+    /// Test override of the piece size (call before the first record is pulled).
+    #[cfg(test)]
+    pub(crate) fn set_piece_bytes(&mut self, bytes: u64) {
+        self.piece_bytes = bytes;
+    }
+
+    /// Largest uncompressed slab (record bytes of one job) served so far.
+    #[cfg(test)]
+    pub(crate) fn max_slab_len(&self) -> usize {
+        self.max_slab_len
     }
 
     /// Ends the iteration for good: nothing more is delivered, nothing stays in flight, and the
@@ -3102,14 +3177,58 @@ impl<'a> ParallelRawRecords<'a> {
         Err(err)
     }
 
+    fn has_undispatched(&self) -> bool {
+        self.rest.is_some() || self.next_chunk_idx < self.chunks.len()
+    }
+
+    /// Takes the next job's range in file order. A planned chunk larger than `piece_bytes` is
+    /// handed out one record-aligned piece at a time (cut when dispatched, so planning stays cheap
+    /// and the buffers of the in-flight jobs stay bounded whatever the file size). If no cut can
+    /// be proven (or reading the source fails, which the job then reports in order) the remainder
+    /// is dispatched as one piece.
+    fn next_piece(&mut self) -> Option<ByteChunk> {
+        let (start, end) = match self.rest.take() {
+            Some(range) => range,
+            None => {
+                let c = *self.chunks.get(self.next_chunk_idx)?;
+                self.next_chunk_idx += 1;
+                (c.start, c.end)
+            }
+        };
+        let span = end.compressed().saturating_sub(start.compressed());
+        let mut piece_end = end;
+        if span > self.piece_bytes {
+            let reader = self.reader;
+            let splitter = self
+                .splitter
+                .get_or_insert_with(|| PieceSplitter::new(&reader.header));
+            if let Ok(Some(cut)) = splitter.cut(&reader.source, start, end, self.piece_bytes) {
+                piece_end = cut;
+                self.rest = Some((cut, end));
+            }
+        }
+        let chunk_index = self.next_piece_idx;
+        self.next_piece_idx += 1;
+        Some(ByteChunk {
+            chunk_index,
+            start,
+            end: piece_end,
+            estimated_comp_bytes: piece_end
+                .compressed()
+                .saturating_sub(start.compressed())
+                .max(1),
+        })
+    }
+
     /// Dispatches chunk jobs until `read_ahead` are in flight.
     fn fill_inflight(&mut self) {
         while self.inflight.len() < self.read_ahead
-            && self.next_chunk_idx < self.chunks.len()
+            && self.has_undispatched()
             && !self.is_cancelled()
         {
-            let chunk = self.chunks[self.next_chunk_idx];
-            self.next_chunk_idx += 1;
+            let Some(chunk) = self.next_piece() else {
+                break;
+            };
             let (slab, ranges) = self.free.pop().unwrap_or_default();
             let factory = Arc::clone(&self.factory);
             let (tx, rx) = mpsc::channel();
@@ -3172,6 +3291,10 @@ impl<'a> ParallelRawRecords<'a> {
                 return Ok(());
             }
         }
+        #[cfg(test)]
+        {
+            self.max_slab_len = self.max_slab_len.max(batch.slab.len());
+        }
         self.slab = batch.slab;
         self.ranges = batch.ranges;
         self.range_idx = 0;
@@ -3195,7 +3318,7 @@ impl<'a> ParallelRawRecords<'a> {
             if let Some(e) = self.pending_err.take() {
                 return self.fail(e);
             }
-            if self.inflight.is_empty() && self.next_chunk_idx >= self.chunks.len() {
+            if self.inflight.is_empty() && !self.has_undispatched() {
                 self.finished = true;
                 return Ok(None);
             }

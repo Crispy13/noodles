@@ -8,7 +8,11 @@ use std::{
     fmt,
     io::{self, Read},
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
-    sync::{Arc, mpsc},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     time::Duration,
 };
 
@@ -247,7 +251,14 @@ struct Bufs {
 /// Completed (or failed) batch sent back from a worker job.
 struct Done {
     bufs: Bufs,
-    result: io::Result<()>,
+    result: Result<(), BatchFailure>,
+}
+
+/// A batch whose frame `ok_frames` is the first one that failed to inflate; the frames before it
+/// were inflated and verified.
+struct BatchFailure {
+    ok_frames: usize,
+    err: io::Error,
 }
 
 /// Bookkeeping for a submitted batch.
@@ -293,7 +304,10 @@ pub(crate) mod test_hooks {
 
 /// Inflates every frame of `bufs` in parallel, each straight into its own disjoint sub-slice of
 /// `bufs.out`, verifying CRC32 (if requested) and the trailer `ISIZE`.
-fn inflate_batch(bufs: &mut Bufs, verify_crc: bool) -> io::Result<()> {
+///
+/// On failure the frames before the first failing one are still valid ([`BatchFailure`]), so the
+/// records they hold can be delivered ahead of the error.
+fn inflate_batch(bufs: &mut Bufs, verify_crc: bool) -> Result<(), BatchFailure> {
     #[cfg(test)]
     test_hooks::maybe_panic_in_inflate();
     let total = bufs.frames.last().map_or(0, |f| f.out_start + f.out_len);
@@ -311,25 +325,47 @@ fn inflate_batch(bufs: &mut Bufs, verify_crc: bool) -> io::Result<()> {
         rest = tail;
     }
 
+    // Lowest failing frame index so far: later frames need not be inflated, earlier ones always are.
+    let first_bad = AtomicUsize::new(usize::MAX);
+    let failure: Mutex<Option<(usize, io::Error)>> = Mutex::new(None);
     slices
         .into_par_iter()
         .zip(frames.par_iter())
-        .try_for_each(|(dst, f)| -> io::Result<()> {
-            let frame = &raw[f.raw_start..f.raw_start + f.raw_len];
-            let (_bt, isize) = DECOMPRESSOR.with(|d| {
-                inflate_bgzf_slice(frame, f.coffset, &mut d.borrow_mut(), dst, verify_crc)
-            })?;
-            if isize != f.out_len {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "BGZF ISIZE mismatch at offset {}: expected {}, got {isize}",
-                        f.coffset, f.out_len
-                    ),
-                ));
+        .enumerate()
+        .for_each(|(i, (dst, f))| {
+            if i > first_bad.load(Ordering::Relaxed) {
+                return;
             }
-            Ok(())
-        })
+            let frame = &raw[f.raw_start..f.raw_start + f.raw_len];
+            let res = DECOMPRESSOR
+                .with(|d| {
+                    inflate_bgzf_slice(frame, f.coffset, &mut d.borrow_mut(), dst, verify_crc)
+                })
+                .and_then(|(_bt, isize)| {
+                    if isize == f.out_len {
+                        Ok(())
+                    } else {
+                        Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "BGZF ISIZE mismatch at offset {}: expected {}, got {isize}",
+                                f.coffset, f.out_len
+                            ),
+                        ))
+                    }
+                });
+            if let Err(e) = res {
+                first_bad.fetch_min(i, Ordering::Relaxed);
+                let mut slot = failure.lock().unwrap_or_else(PoisonError::into_inner);
+                if slot.as_ref().is_none_or(|(j, _)| i < *j) {
+                    *slot = Some((i, e));
+                }
+            }
+        });
+    match failure.into_inner().unwrap_or_else(PoisonError::into_inner) {
+        None => Ok(()),
+        Some((ok_frames, err)) => Err(BatchFailure { ok_frames, err }),
+    }
 }
 
 /// Scans complete BAM records in `buf[off..]`, pushing the `(start, end)` of every record that
@@ -405,7 +441,8 @@ fn complete_partial(partial: &mut Vec<u8>, buf: &[u8], off: &mut usize) -> io::R
     let total = 4 + bs;
     if partial.len() < total {
         let take = (total - partial.len()).min(buf.len() - *off);
-        partial.reserve(total - partial.len());
+        // Bounded: a corrupt `block_size` must not reserve hundreds of MiB up front.
+        partial.reserve((total - partial.len()).min(1 << 20));
         partial.extend_from_slice(&buf[*off..*off + take]);
         *off += take;
         if partial.len() < total {
@@ -888,7 +925,7 @@ impl<R: Read> StreamReader<R> {
                     ..Bufs::default()
                 };
                 if let Err(e) = self.ingest(bufs, total, (0, 0, 0)) {
-                    return self.fail(e);
+                    self.defer_error(e)?;
                 }
                 continue;
             }
@@ -920,18 +957,40 @@ impl<R: Read> StreamReader<R> {
                 Ok(d) => d,
                 Err(e) => return self.fail(e),
             };
-            if let Err(e) = done.result {
-                return self.fail(e);
-            }
-            let total = inf.uncomp_bytes as usize;
-            if let Err(e) = self.ingest(
-                done.bufs,
-                total,
-                (inf.comp_bytes, inf.uncomp_bytes, inf.n_frames),
-            ) {
-                return self.fail(e);
+            let (total, meta, failure) = match done.result {
+                Ok(()) => (
+                    inf.uncomp_bytes as usize,
+                    (inf.comp_bytes, inf.uncomp_bytes, inf.n_frames),
+                    None,
+                ),
+                // Only the frames before the failing one are usable.
+                Err(BatchFailure { ok_frames, err }) => {
+                    let good = &done.bufs.frames[..ok_frames];
+                    let total = good.last().map_or(0, |f| f.out_start + f.out_len);
+                    (total, (0, 0, 0), Some(err))
+                }
+            };
+            let ingested = self.ingest(done.bufs, total, meta);
+            // An error inside the usable frames precedes the inflate failure in file order.
+            if let Some(e) = ingested.err().or(failure) {
+                self.defer_error(e)?;
             }
         }
+    }
+
+    /// Reports `e` once the records of the current batch that precede it have been delivered:
+    /// returns `Ok(())` if there are such records (the error is raised by a later `advance`,
+    /// nothing after it is read), else fails immediately (returning `Err(e)`).
+    fn defer_error(&mut self, e: io::Error) -> io::Result<()> {
+        if !self.has_record() {
+            return self.fail(e);
+        }
+        self.pending_err = Some(e);
+        self.read_done = true;
+        self.inflight.clear();
+        self.head_tail = None;
+        self.partial.clear();
+        Ok(())
     }
 
     /// Takes ownership of an inflated batch (`bufs.out[..total]`), completes any record carried

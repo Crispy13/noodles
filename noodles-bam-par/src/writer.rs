@@ -619,7 +619,8 @@ impl<W: Write> sam::alignment::io::Write for ParallelWriter<W> {
 
 impl<W: Write> Drop for ParallelWriter<W> {
     fn drop(&mut self) {
-        if !self.finished && !self.failed && self.inner.is_some() {
+        // While unwinding the output is incomplete: never seal it with an EOF marker.
+        if !self.finished && !self.failed && self.inner.is_some() && !std::thread::panicking() {
             let _ = self.try_finish();
         }
     }

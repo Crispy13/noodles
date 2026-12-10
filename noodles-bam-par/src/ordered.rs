@@ -74,7 +74,10 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// `init` runs lazily once per producer job (a job keeps its state for every task it picks up
 /// back-to-back). The first error from `init`, `producer` or `consumer` wins: it cancels
 /// `call_cancel` and is returned. On cancellation (`call_cancel` or `is_user_cancelled`) the
-/// consumer has seen a strict prefix of the results and `Ok(())` is returned.
+/// consumer has seen a strict prefix of the results and `Ok(())` is returned. Cancellation is
+/// latched when first observed, so `is_user_cancelled` should itself also report a cancellation
+/// that was reset again before it was polled (see `CancelWatch`): a producer cut short by it may
+/// return a partial result, which is only discarded if the cancellation is seen afterwards.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_ordered_bounded<Task, S, T, Init, Prod, Cons, CancelFn>(
     pool: Option<&rayon::ThreadPool>,
@@ -155,7 +158,19 @@ where
     let (tx, rx) = mpsc::channel::<Msg<T>>();
 
     let is_cancelled = || call_cancel.is_cancelled() || is_user_cancelled();
-    let stopped = || stop.load(Ordering::SeqCst) || is_cancelled();
+    // The first thread that observes a cancellation latches it in `stop`: a token that is reset
+    // afterwards cannot revive the run (a waiting caller would block for results that were
+    // skipped, and a result cut short by the cancellation would look complete).
+    let stopped = || {
+        if stop.load(Ordering::SeqCst) {
+            return true;
+        }
+        if is_cancelled() {
+            stop.store(true, Ordering::SeqCst);
+            return true;
+        }
+        false
+    };
     let record_err = |e: io::Error| {
         let mut slot = lock(&first_err);
         if slot.is_none() {

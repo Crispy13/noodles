@@ -184,6 +184,92 @@ pub(crate) fn plan_unindexed_range(
     Ok(chunks)
 }
 
+/// Finds record-aligned cut points inside one large chunk on demand (the pull iterators split
+/// oversized planned chunks lazily, one piece per dispatch). Owns the scratch buffers.
+pub(crate) struct PieceSplitter {
+    contig_lens: Vec<usize>,
+    decomp: Decompressor,
+    comp_scratch: Vec<u8>,
+    uncomp_scratch: Vec<u8>,
+    lookahead: Vec<u8>,
+}
+
+impl PieceSplitter {
+    pub(crate) fn new(header: &sam::Header) -> Self {
+        Self {
+            contig_lens: header
+                .reference_sequences()
+                .values()
+                .map(|rs| rs.length().get())
+                .collect(),
+            decomp: Decompressor::new(),
+            comp_scratch: vec![0u8; 2 * MAX_BGZF_BLOCK_SIZE],
+            uncomp_scratch: vec![0u8; MAX_BGZF_BLOCK_SIZE],
+            lookahead: Vec::with_capacity(LOOKAHEAD_BLOCKS * MAX_BGZF_BLOCK_SIZE),
+        }
+    }
+
+    /// Returns a record boundary `v` with `start < v < end` at roughly `piece` compressed bytes
+    /// past `start` (a few farther guesses are tried if no boundary can be proven near the first),
+    /// or `None` if the range should not be split. Reads about one BGZF block plus a short
+    /// lookahead, independent of the range size.
+    pub(crate) fn cut(
+        &mut self,
+        source: &BlockSource,
+        start: VirtualPosition,
+        end: VirtualPosition,
+        piece: u64,
+    ) -> io::Result<Option<VirtualPosition>> {
+        const ATTEMPTS: u64 = 4;
+        let file_len = source.file_len();
+        let end_c = end.compressed().min(file_len);
+        for k in 1..=ATTEMPTS {
+            let guess_c = start
+                .compressed()
+                .saturating_add(piece.max(1).saturating_mul(k));
+            if guess_c >= end_c {
+                break;
+            }
+            let search_end = (guess_c + MAX_BGZF_BLOCK_SIZE as u64 + 64).min(end_c);
+            let Some((blk_c, blk_total, blk_len)) = find_next_bgzf_block(
+                source,
+                file_len,
+                guess_c,
+                search_end,
+                true,
+                &mut self.decomp,
+                &mut self.comp_scratch,
+                &mut self.uncomp_scratch,
+            )?
+            else {
+                continue;
+            };
+            let cut = sync_bam_record_at(
+                source,
+                file_len,
+                blk_c,
+                blk_total,
+                blk_len,
+                end,
+                &self.contig_lens,
+                true,
+                None,
+                &mut self.decomp,
+                &mut self.comp_scratch,
+                &mut self.uncomp_scratch,
+                &mut self.lookahead,
+            )?;
+            if let Some(v) = cut
+                && v > start
+                && v < end
+            {
+                return Ok(Some(v));
+            }
+        }
+        Ok(None)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn find_next_bgzf_block(
     source: &BlockSource,
