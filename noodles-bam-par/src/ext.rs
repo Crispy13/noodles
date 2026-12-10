@@ -22,11 +22,17 @@ fn has_avx2() -> bool {
     *HAS_AVX2.get_or_init(|| std::is_x86_feature_detected!("avx2"))
 }
 
+/// Reference span of a raw BAM record over its *effective* CIGAR (`CG`-resolved like `htslib`,
+/// see [`effective_cigar`]). `None` means the alignment consumes no reference.
+///
+/// Normal reads stay on the original path: one header read, and for the lone-op case no CIGAR scan
+/// beyond the single word. Only records whose first stored op is `l_seq S` pay for the `CG` lookup.
 #[inline]
 pub(crate) fn alignment_span_fast_raw(raw: &[u8]) -> io::Result<Option<usize>> {
     cigar_span_fast_raw(raw, REF_CONSUMING_CIGAR_MASK)
 }
 
+/// Query span of a raw BAM record over its effective CIGAR (see [`alignment_span_fast_raw`]).
 #[inline]
 pub(crate) fn query_alignment_span_fast_raw(raw: &[u8]) -> io::Result<Option<usize>> {
     cigar_span_fast_raw(raw, QUERY_CONSUMING_CIGAR_MASK)
@@ -55,17 +61,27 @@ fn cigar_span_fast_raw(raw: &[u8], mask: u32) -> io::Result<Option<usize>> {
                 format!("invalid BAM CIGAR op code {code}"),
             ));
         }
-        if ((mask >> code) & 1) == 0 {
-            return Ok(None);
+        // A lone `l_seq S` may be a `CG` placeholder (htslib resolves any `n_cigar >= 1`).
+        if code != 4 {
+            if ((mask >> code) & 1) == 0 {
+                return Ok(None);
+            }
+            let op_len = (word >> 4) as usize;
+            return Ok((op_len > 0).then_some(op_len));
         }
-        let op_len = (word >> 4) as usize;
-        return Ok((op_len > 0).then_some(op_len));
     }
-    let cigar_end = cigar_start + n_cigar_op * 4;
+    // Early exit unless the first op is `l_seq S`; then this is the stored CIGAR slice.
+    let eff = effective_cigar(raw)?;
+    if n_cigar_op == 1 && !eff.from_cg {
+        // `l_seq S` alone: soft clips consume no reference (and, for the query mask, the clip
+        // is counted exactly like the old single-op path).
+        return cigar_span_scalar_masked(&raw[eff.off..eff.off + 4], mask);
+    }
+    let bytes = &raw[eff.off..eff.off + eff.n_ops as usize * 4];
     if mask == REF_CONSUMING_CIGAR_MASK {
-        alignment_span_fast_bytes(&raw[cigar_start..cigar_end])
+        alignment_span_fast_bytes(bytes)
     } else {
-        query_alignment_span_fast_bytes(&raw[cigar_start..cigar_end])
+        query_alignment_span_fast_bytes(bytes)
     }
 }
 
@@ -403,6 +419,68 @@ pub(crate) fn alignment_end_from_parts(
     }
 }
 
+/// `htslib`-style effective CIGAR bytes for a record seen through noodles' accessors (which do not
+/// expose the raw record).
+///
+/// `stored` is noodles' `cigar().as_bytes()`: the stored CIGAR, or, for the exact 2-op `[l_seq S, N]`
+/// layout, the `CG` payload noodles already resolved (recognised because it lies inside `aux`; it is
+/// returned unchanged). Otherwise the `CG` rules of [`effective_cigar`] are applied, which resolves
+/// layouts noodles itself leaves alone (`n_cigar_op != 2`, second op not `N`).
+///
+/// Residual difference from `htslib`: for a canonical `[l_seq S, N]` layout that noodles resolved
+/// but `htslib` would not (`tid < 0`, `pos < 0`, or a `CG` array that is not `B,I`/`B,i`), the noodles
+/// result is kept because the stored placeholder is no longer reachable from a `RecordRef`.
+#[inline]
+fn effective_cigar_bytes_from_views<'a>(
+    stored: &'a [u8],
+    l_seq: usize,
+    aux: &'a [u8],
+    mapped: impl FnOnce() -> bool,
+) -> io::Result<&'a [u8]> {
+    const CIGAR_SOFT_CLIP: u32 = 4;
+    let Some(first) = stored.first_chunk::<4>() else {
+        return Ok(stored);
+    };
+    if u32::from_le_bytes(*first) as u64 != (CIGAR_SOFT_CLIP as u64 | ((l_seq as u64) << 4)) {
+        return Ok(stored);
+    }
+    // Resolved by noodles already? (`stored` points into the aux block.)
+    let (s0, a0) = (stored.as_ptr() as usize, aux.as_ptr() as usize);
+    if s0 >= a0 && s0 < a0 + aux.len() {
+        return Ok(stored);
+    }
+    if !mapped() {
+        return Ok(stored);
+    }
+    let Some(AuxValueRef::Array {
+        subtype: b'I' | b'i',
+        count,
+        bytes,
+    }) = find_aux_raw(aux, *b"CG")?
+    else {
+        return Ok(stored);
+    };
+    if count < stored.len() / 4 || count >= 1 << 29 {
+        return Ok(stored);
+    }
+    Ok(bytes)
+}
+
+macro_rules! noodles_view_effective_cigar {
+    ($rec:expr) => {{
+        let rec = $rec;
+        effective_cigar_bytes_from_views(
+            rec.cigar().as_bytes(),
+            rec.sequence().len(),
+            rec.data().as_bytes(),
+            || {
+                matches!(rec.reference_sequence_id(), Some(Ok(_)))
+                    && matches!(rec.alignment_start(), Some(Ok(_)))
+            },
+        )
+    }};
+}
+
 /// High-performance zero-allocation extensions on [`RecordRef`].
 ///
 /// Upstream `sam::alignment::Record::alignment_end` delegates through
@@ -434,13 +512,28 @@ pub(crate) fn alignment_end_from_parts(
 pub trait RecordRefExt {
     /// Returns the reference alignment span (`M`, `D`, `N`, `=`, `X`) directly from
     /// raw CIGAR bytes without allocating `Box<dyn Cigar>`.
+    ///
+    /// The span is computed over the CIGAR that `htslib` uses (`bam_tag2cigar`): when the stored
+    /// CIGAR starts with the long-read placeholder `l_seq S` and the record is mapped
+    /// (`tid >= 0`, `pos >= 0`) with a `CG:B,I`/`CG:B,i` tag of at least `n_cigar_op` ops, the `CG`
+    /// payload is walked instead of the stored ops. This is a superset of upstream noodles
+    /// (`RecordRef::cigar()`), which resolves `CG` only for the exact two-op `[l_seq S, mN]` layout
+    /// and ignores `tid`/`pos` and the array subtype. The results differ only in rare or malformed
+    /// layouts: `n_cigar_op != 2` or a non-`N` second op (resolved here, not by noodles) and
+    /// `tid < 0`, `pos < 0` or `CG:B,S` (not resolved by `htslib`; for a [`RecordRef`] or
+    /// [`Record`] whose placeholder noodles already resolved the noodles result is kept, a
+    /// [`crate::RawRecord`] follows `htslib` exactly).
     fn alignment_span_fast(&self) -> io::Result<Option<usize>>;
 
     /// Returns the query alignment span (`M`, `I`, `S`, `=`, `X`) directly from
     /// raw CIGAR bytes without allocating `Box<dyn Cigar>`.
+    ///
+    /// Computed over the same `htslib`-resolved (`CG`) CIGAR as [`Self::alignment_span_fast`].
     fn query_alignment_span_fast(&self) -> io::Result<Option<usize>>;
 
     /// Calculates the 1-based inclusive alignment end position without heap allocation.
+    ///
+    /// Uses the same `htslib`-resolved (`CG`) CIGAR as [`Self::alignment_span_fast`].
     fn alignment_end_fast(&self) -> Option<io::Result<Position>>;
 
     /// Evaluates [`RecordFilter`] against the record's header fields.
@@ -475,17 +568,20 @@ pub trait RecordRefExt {
 impl RecordRefExt for RecordRef<'_> {
     #[inline]
     fn alignment_span_fast(&self) -> io::Result<Option<usize>> {
-        alignment_span_fast_bytes(self.cigar().as_bytes())
+        alignment_span_fast_bytes(noodles_view_effective_cigar!(self)?)
     }
 
     #[inline]
     fn query_alignment_span_fast(&self) -> io::Result<Option<usize>> {
-        query_alignment_span_fast_bytes(self.cigar().as_bytes())
+        query_alignment_span_fast_bytes(noodles_view_effective_cigar!(self)?)
     }
 
     #[inline]
     fn alignment_end_fast(&self) -> Option<io::Result<Position>> {
-        alignment_end_from_parts(self.alignment_start(), self.cigar().as_bytes())
+        match noodles_view_effective_cigar!(self) {
+            Ok(cigar) => alignment_end_from_parts(self.alignment_start(), cigar),
+            Err(e) => Some(Err(e)),
+        }
     }
 
     #[inline(always)]
@@ -539,17 +635,20 @@ impl RecordRefExt for RecordRef<'_> {
 impl RecordRefExt for Record {
     #[inline]
     fn alignment_span_fast(&self) -> io::Result<Option<usize>> {
-        alignment_span_fast_bytes(self.cigar().as_bytes())
+        alignment_span_fast_bytes(noodles_view_effective_cigar!(self)?)
     }
 
     #[inline]
     fn query_alignment_span_fast(&self) -> io::Result<Option<usize>> {
-        query_alignment_span_fast_bytes(self.cigar().as_bytes())
+        query_alignment_span_fast_bytes(noodles_view_effective_cigar!(self)?)
     }
 
     #[inline]
     fn alignment_end_fast(&self) -> Option<io::Result<Position>> {
-        alignment_end_from_parts(self.alignment_start(), self.cigar().as_bytes())
+        match noodles_view_effective_cigar!(self) {
+            Ok(cigar) => alignment_end_from_parts(self.alignment_start(), cigar),
+            Err(e) => Some(Err(e)),
+        }
     }
 
     #[inline(always)]
@@ -601,8 +700,6 @@ impl RecordRefExt for Record {
 }
 
 /// Location of the CIGAR that htslib would use for a record, see [`effective_cigar`].
-// Allowed until the pileup engines consume it: wired in stage 3.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct EffCigar {
     /// Byte offset into the record bytes (without `block_size`) of the first little-endian
@@ -635,7 +732,6 @@ fn invalid_data(msg: &'static str) -> io::Error {
 /// an `InvalidData` error (htslib would read past the buffer), and a malformed aux block reached
 /// before the `CG` tag is an error (htslib returns -1 too). Aux type `d` (not in the BAM spec) is
 /// rejected by [`find_aux_raw`].
-#[allow(dead_code)] // wired in stage 3
 #[inline]
 pub(crate) fn effective_cigar(raw: &[u8]) -> io::Result<EffCigar> {
     if raw.len() < 32 {
@@ -678,7 +774,19 @@ pub(crate) fn effective_cigar(raw: &[u8]) -> io::Result<EffCigar> {
         return Ok(stored);
     }
 
-    let l_seq = l_seq as usize;
+    effective_cigar_from_cg(raw, stored, cigar_end, l_seq as usize)
+}
+
+/// Slow half of [`effective_cigar`]: looks the `CG` tag up in the aux block. Only reached for
+/// mapped-looking records whose first stored op is `l_seq S`.
+#[inline(never)]
+fn effective_cigar_from_cg(
+    raw: &[u8],
+    stored: EffCigar,
+    cigar_end: usize,
+    l_seq: usize,
+) -> io::Result<EffCigar> {
+    let n_cigar = stored.n_ops as usize;
     let aux_off = cigar_end + l_seq.div_ceil(2) + l_seq;
     let Some(aux) = raw.get(aux_off..) else {
         return Err(invalid_data("BAM sequence/quality exceed record"));
@@ -705,7 +813,6 @@ pub(crate) fn effective_cigar(raw: &[u8]) -> io::Result<EffCigar> {
 }
 
 /// The effective CIGAR ops of `raw` as little-endian `u32` bytes (see [`effective_cigar`]).
-#[allow(dead_code)] // wired in stage 3
 #[inline]
 pub(crate) fn effective_cigar_bytes(raw: &[u8]) -> io::Result<&[u8]> {
     let c = effective_cigar(raw)?;
@@ -716,7 +823,6 @@ pub(crate) fn effective_cigar_bytes(raw: &[u8]) -> io::Result<&[u8]> {
 /// the sum of the lengths of `M`, `D`, `N`, `=` and `X` ops. Op codes above 8 contribute nothing
 /// (as in htslib), and a zero result is returned as `0` (callers must not clamp it to 1; that is
 /// `bam_endpos`, not what `bam_plp_push` uses).
-#[allow(dead_code)] // wired in stage 3
 #[inline]
 pub(crate) fn effective_ref_span(raw: &[u8]) -> io::Result<u64> {
     let bytes = effective_cigar_bytes(raw)?;

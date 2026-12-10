@@ -15663,3 +15663,1347 @@ mod admission_suite {
         assert!(nonempty > checked / 4 && widened_differs > 0);
     }
 }
+
+/// Long-CIGAR (`CG` tag) coverage: reads with more than 65,535 ops are stored as the placeholder
+/// `<l_seq>S <ref_span>N` plus a `CG:B,I`/`CG:B,i` tag, and `htslib` walks the real CIGAR. Every
+/// span / CIGAR consumer in the crate has to agree with an oracle that works from the decoded ops.
+mod cg_long_cigar {
+    use super::*;
+    use crate::ext::effective_cigar;
+    use std::collections::BTreeMap;
+
+    type Cols = BTreeMap<usize, Vec<OracleSegment>>;
+    type ColList = Vec<(usize, Vec<OracleSegment>)>;
+
+    const CHR1_LEN: usize = 2_000_000;
+    const CHR2_LEN: usize = 100_000;
+
+    fn cg_header() -> sam::Header {
+        let mut hdr_map = Map::<SamHeaderRecord>::default();
+        hdr_map
+            .other_fields_mut()
+            .insert(SORT_ORDER, COORDINATE.into());
+        sam::Header::builder()
+            .set_header(hdr_map)
+            .add_reference_sequence(
+                "chr1",
+                Map::<ReferenceSequence>::new(NonZero::new(CHR1_LEN).unwrap()),
+            )
+            .add_reference_sequence(
+                "chr2",
+                Map::<ReferenceSequence>::new(NonZero::new(CHR2_LEN).unwrap()),
+            )
+            .build()
+    }
+
+    /// How a truth record is turned into raw BAM bytes.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Layout {
+        /// Whatever noodles' encoder writes (placeholder + `CG:B,I` above 65,535 ops, else stored).
+        Native,
+        /// Native, then the `CG` array subtype is rewritten from `I` to `i`.
+        NativeSignedCg,
+        /// Real CIGAR moved into `CG:B,<sub>`, stored CIGAR replaced by the 2-op placeholder.
+        ForceCg(u8),
+        /// Like `ForceCg`, but the placeholder's `N` length is 1 instead of the reference span
+        /// (the stored CIGAR is meaningless for `htslib`, which never looks at it).
+        ForceCgShortPlaceholder(u8),
+    }
+
+    struct Entry {
+        tid: usize,
+        rec: RecordBuf,
+        layout: Layout,
+    }
+
+    struct CgData {
+        header: sam::Header,
+        /// Truth records per contig in file order (real, decoded CIGARs).
+        truth: [Vec<RecordBuf>; 2],
+        raws: Vec<Vec<u8>>,
+        /// `(tid, start, end)` of every record in file order, end from the decoded ops.
+        spans: Vec<(usize, Position, Position)>,
+        /// 1-based inclusive `(start, end)` of the named CG reads on chr1.
+        cg_spans: Vec<(String, usize, usize)>,
+    }
+
+    fn ref_span(rec: &RecordBuf) -> usize {
+        rec.cigar()
+            .as_ref()
+            .iter()
+            .filter(|op| {
+                matches!(
+                    op.kind(),
+                    Kind::Match
+                        | Kind::SequenceMatch
+                        | Kind::SequenceMismatch
+                        | Kind::Deletion
+                        | Kind::Skip
+                )
+            })
+            .map(|op| op.len())
+            .sum()
+    }
+
+    fn true_end(rec: &RecordBuf) -> usize {
+        let start = rec.alignment_start().unwrap().get();
+        start + ref_span(rec).max(1) - 1
+    }
+
+    fn rand_seq(rng: &mut TestRng, n: usize) -> Vec<u8> {
+        const B: [u8; 5] = *b"ACGTN";
+        (0..n).map(|_| B[rng.gen_range(B.len())]).collect()
+    }
+
+    /// A read whose CIGAR is `head S`, `n_ops - 2` ops cycling through `pattern`, `tail S`.
+    fn long_read(
+        rng: &mut TestRng,
+        name: &str,
+        start: usize,
+        pattern: &[(Kind, usize)],
+        n_ops: usize,
+        (head, tail): (usize, usize),
+    ) -> RecordBuf {
+        let mut ops = vec![Op::new(Kind::SoftClip, head)];
+        let mut qlen = head + tail;
+        for i in 0..n_ops - 2 {
+            let (k, l) = pattern[i % pattern.len()];
+            ops.push(Op::new(k, l));
+            if matches!(
+                k,
+                Kind::Match | Kind::SequenceMatch | Kind::SequenceMismatch | Kind::Insertion
+            ) {
+                qlen += l;
+            }
+        }
+        ops.push(Op::new(Kind::SoftClip, tail));
+        assert_eq!(ops.len(), n_ops);
+        let quals: Vec<u8> = (0..qlen).map(|_| rng.gen_range(42) as u8).collect();
+        let mut data = Data::default();
+        data.insert(Tag::EDIT_DISTANCE, Value::Int32(7));
+        RecordBuf::builder()
+            .set_name(name)
+            .set_flags(Flags::empty())
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::try_from(start).unwrap())
+            .set_mapping_quality(MappingQuality::new(60).unwrap())
+            .set_cigar(ops.into_iter().collect())
+            .set_sequence(Sequence::from(rand_seq(rng, qlen)))
+            .set_quality_scores(QualityScores::from(quals))
+            .set_data(data)
+            .build()
+    }
+
+    /// Moves the real CIGAR of `raw` into a `CG:B,<sub>` tag (appended after the existing aux) and
+    /// stores the 2-op placeholder `<l_seq>S <ref_span>N`, like minimap2 does.
+    fn to_cg_layout(raw: &[u8], sub: u8, placeholder_n: Option<u32>) -> Vec<u8> {
+        let l_name = usize::from(raw[8]);
+        let n = usize::from(u16::from_le_bytes([raw[12], raw[13]]));
+        let l_seq = u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]);
+        let cig = 32 + l_name;
+        let ops: Vec<u32> = raw[cig..cig + n * 4]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let span: u64 = ops
+            .iter()
+            .filter(|w| matches!(*w & 0xF, 0 | 2 | 3 | 7 | 8))
+            .map(|w| u64::from(w >> 4))
+            .sum();
+        let mut out = raw[..cig].to_vec();
+        out[12..14].copy_from_slice(&2u16.to_le_bytes());
+        out.extend(((l_seq << 4) | 4).to_le_bytes());
+        out.extend(((placeholder_n.unwrap_or(span as u32) << 4) | 3).to_le_bytes());
+        out.extend_from_slice(&raw[cig + n * 4..]);
+        out.extend_from_slice(b"CG");
+        out.push(b'B');
+        out.push(sub);
+        out.extend((n as u32).to_le_bytes());
+        for w in ops {
+            out.extend(w.to_le_bytes());
+        }
+        out
+    }
+
+    /// Rewrites the first `CGBI` aux header of a noodles-encoded record to `CGBi`.
+    fn patch_cg_signed(raw: &mut [u8]) {
+        let l_name = usize::from(raw[8]);
+        let n = usize::from(u16::from_le_bytes([raw[12], raw[13]]));
+        let l_seq = u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]) as usize;
+        let aux = 32 + l_name + n * 4 + l_seq.div_ceil(2) + l_seq;
+        let at = raw[aux..]
+            .windows(4)
+            .position(|w| w == b"CGBI")
+            .expect("CG:B,I present");
+        raw[aux + at + 3] = b'i';
+    }
+
+    #[allow(clippy::vec_init_then_push)]
+    fn make_data() -> io::Result<CgData> {
+        let header = cg_header();
+        let mut rng = TestRng::new(0xC0DE_0001_5EED_0002);
+        let mut entries: Vec<Entry> = Vec::new();
+
+        // (1) > 65,535 ops, noodles' own placeholder + `CG:B,I`, payload offset > 65,535.
+        entries.push(Entry {
+            tid: 0,
+            rec: long_read(
+                &mut rng,
+                "cgI_long",
+                20_001,
+                &[
+                    (Kind::Match, 2),
+                    (Kind::Insertion, 1),
+                    (Kind::Deletion, 1),
+                    (Kind::Skip, 3),
+                ],
+                70_000,
+                (5, 7),
+            ),
+            layout: Layout::Native,
+        });
+        // (2) > 65,535 ops with `CG:B,i`, `=`/`X` ops, starting inside read (1).
+        entries.push(Entry {
+            tid: 0,
+            rec: long_read(
+                &mut rng,
+                "cgi_long",
+                60_001,
+                &[
+                    (Kind::SequenceMatch, 3),
+                    (Kind::Insertion, 2),
+                    (Kind::Deletion, 2),
+                    (Kind::SequenceMismatch, 1),
+                    (Kind::Skip, 5),
+                ],
+                66_000,
+                (11, 3),
+            ),
+            layout: Layout::NativeSignedCg,
+        });
+        // (3) Few ops but a huge SEQ: the CG payload sits beyond byte 65,535 of the record.
+        entries.push(Entry {
+            tid: 0,
+            rec: long_read(
+                &mut rng,
+                "cgI_bigseq",
+                30_001,
+                &[
+                    (Kind::Match, 12_000),
+                    (Kind::Insertion, 100),
+                    (Kind::Deletion, 37),
+                    (Kind::Match, 3_000),
+                    (Kind::Skip, 500),
+                ],
+                17,
+                (5, 7),
+            ),
+            layout: Layout::ForceCg(b'I'),
+        });
+        // (4) A tiny read forced into the CG layout with `B,i`.
+        entries.push(Entry {
+            tid: 0,
+            rec: long_read(
+                &mut rng,
+                "cgi_tiny",
+                90_001,
+                &[(Kind::Match, 6), (Kind::Insertion, 2), (Kind::Deletion, 3)],
+                8,
+                (2, 3),
+            ),
+            layout: Layout::ForceCg(b'i'),
+        });
+        // (4b) Placeholder with a bogus `N` length: only the CG CIGAR defines the span.
+        entries.push(Entry {
+            tid: 0,
+            rec: long_read(
+                &mut rng,
+                "cgI_shortph",
+                100_001,
+                &[
+                    (Kind::Match, 50),
+                    (Kind::Insertion, 3),
+                    (Kind::Deletion, 4),
+                    (Kind::Skip, 20),
+                ],
+                40,
+                (4, 6),
+            ),
+            layout: Layout::ForceCgShortPlaceholder(b'I'),
+        });
+        // (5) The placeholder shape without any CG tag: the stored CIGAR stays authoritative.
+        entries.push(Entry {
+            tid: 0,
+            rec: RecordBuf::builder()
+                .set_name("cg_absent")
+                .set_flags(Flags::empty())
+                .set_reference_sequence_id(0)
+                .set_alignment_start(Position::try_from(70_001).unwrap())
+                .set_mapping_quality(MappingQuality::new(60).unwrap())
+                .set_cigar(
+                    [Op::new(Kind::SoftClip, 10), Op::new(Kind::Skip, 20)]
+                        .into_iter()
+                        .collect(),
+                )
+                .set_sequence(Sequence::from(rand_seq(&mut rng, 10)))
+                .set_quality_scores(QualityScores::from(vec![30u8; 10]))
+                .build(),
+            layout: Layout::Native,
+        });
+
+        // Normal reads: a sparse grid, plus a dense band around the tails of the long reads.
+        let tails: Vec<usize> = entries.iter().take(3).map(|e| true_end(&e.rec)).collect();
+        let mut push_normal =
+            |rng: &mut TestRng, name: String, tid: usize, pos: usize, len: usize| {
+                let rec = build_random_read(
+                    rng,
+                    &name,
+                    Some(tid),
+                    Some(Position::try_from(pos).unwrap()),
+                    None,
+                    None,
+                    len,
+                )
+                .unwrap();
+                entries.push(Entry {
+                    tid,
+                    rec,
+                    layout: Layout::Native,
+                });
+            };
+        for i in 0..260usize {
+            push_normal(&mut rng, format!("n1_{i}"), 0, 500 + i * 757, CHR1_LEN);
+        }
+        for (t, tail) in tails.into_iter().enumerate() {
+            for i in 0..60usize {
+                push_normal(
+                    &mut rng,
+                    format!("nt_{t}_{i}"),
+                    0,
+                    tail - 1_100 + i * 37,
+                    CHR1_LEN,
+                );
+            }
+        }
+        for i in 0..80usize {
+            push_normal(&mut rng, format!("n2_{i}"), 1, 100 + i * 1_100, CHR2_LEN);
+        }
+
+        entries.sort_by_key(|e| (e.tid, e.rec.alignment_start().unwrap().get()));
+
+        let mut truth: [Vec<RecordBuf>; 2] = [Vec::new(), Vec::new()];
+        let mut raws = Vec::new();
+        let mut spans = Vec::new();
+        let mut cg_spans = Vec::new();
+        for e in entries {
+            let mut raw = RawRecord::from_alignment_record(&header, &e.rec)?.into_vec();
+            match e.layout {
+                Layout::Native => {}
+                Layout::NativeSignedCg => patch_cg_signed(&mut raw),
+                Layout::ForceCg(sub) => raw = to_cg_layout(&raw, sub, None),
+                Layout::ForceCgShortPlaceholder(sub) => raw = to_cg_layout(&raw, sub, Some(1)),
+            }
+            let name = e.rec.name().unwrap().to_string();
+            let start = e.rec.alignment_start().unwrap();
+            let end = true_end(&e.rec);
+            if e.layout != Layout::Native || name.starts_with("cgI_long") {
+                cg_spans.push((name, start.get(), end));
+            }
+            spans.push((e.tid, start, Position::try_from(end).unwrap()));
+            truth[e.tid].push(e.rec);
+            raws.push(raw);
+        }
+        Ok(CgData {
+            header,
+            truth,
+            raws,
+            spans,
+            cg_spans,
+        })
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum IdxKind {
+        Bai,
+        Csi,
+    }
+
+    /// Writes the BAM with raw records and builds its index with the *decoded* true end of every
+    /// read (so the index covers the real span regardless of how noodles resolves `CG`).
+    fn write_fixture(data: &CgData, kind: IdxKind) -> io::Result<TempBamFixture> {
+        let fix = TempBamFixture::create(&data.header, &[], false)?;
+        let mut pw = ParallelWriter::builder()
+            .compression_level(1)
+            .threads(2)
+            .build_from_path(&fix.bam_path)?;
+        pw.write_header(&data.header)?;
+        for raw in &data.raws {
+            pw.write_raw_record(raw)?;
+        }
+        pw.finish()?;
+
+        let mut reader = File::open(&fix.bam_path).map(noodles_bam::io::Reader::new)?;
+        let hdr = reader.read_header()?;
+        let n_ref = hdr.reference_sequences().len();
+        let mut bai_indexer = Indexer::default();
+        let mut csi_indexer = csi::binning_index::Indexer::<
+            csi::binning_index::index::reference_sequence::index::BinnedIndex,
+        >::default();
+        let mut records: Vec<(usize, usize, usize, bgzf::VirtualPosition)> = Vec::new();
+        let mut chunk_start = reader.get_ref().virtual_position();
+        let mut rec = Record::default();
+        let mut i = 0usize;
+        while reader.read_record(&mut rec)? != 0 {
+            let chunk_end = reader.get_ref().virtual_position();
+            let (tid, start, end) = data.spans[i];
+            assert_eq!(rec.reference_sequence_id().transpose()?, Some(tid));
+            assert_eq!(rec.alignment_start().transpose()?, Some(start));
+            let ctx = Some((tid, start, end, true));
+            let chunk = Chunk::new(chunk_start, chunk_end);
+            match kind {
+                IdxKind::Bai => bai_indexer.add_record(ctx, chunk),
+                IdxKind::Csi => csi_indexer.add_record(ctx, chunk),
+            }
+            .map_err(io::Error::other)?;
+            records.push((tid, start.get(), end.get(), chunk_start));
+            chunk_start = chunk_end;
+            i += 1;
+        }
+        assert_eq!(i, data.raws.len());
+        match kind {
+            IdxKind::Bai => bai::fs::write(&fix.bai_path, &bai_indexer.build(n_ref))?,
+            IdxKind::Csi => {
+                use csi::binning_index::{
+                    ReferenceSequence as _,
+                    index::{ReferenceSequence, reference_sequence::index::BinnedIndex},
+                };
+                // htslib semantics for the per-bin `loffset`: the first offset of any read that
+                // overlaps the bin's first 16 kb window (long reads included). noodles' own
+                // `BinnedIndex::update` only looks at the read's *own* bin subtree, which drops
+                // long reads from queries that start inside a later, non-empty leaf bin.
+                let full = csi_indexer.build(n_ref);
+                let mut refs = Vec::new();
+                for (tid, f) in full.reference_sequences().iter().enumerate() {
+                    let recs: Vec<_> = records.iter().filter(|r| r.0 == tid).collect();
+                    let n_win = recs
+                        .iter()
+                        .map(|r| ((r.2 - 1) >> 14) + 1)
+                        .max()
+                        .unwrap_or(0);
+                    let mut off = vec![u64::MAX; n_win];
+                    for &&(_, s, e, cs) in &recs {
+                        for slot in &mut off[((s - 1) >> 14)..=((e - 1) >> 14)] {
+                            if *slot == u64::MAX {
+                                *slot = u64::from(cs);
+                            }
+                        }
+                    }
+                    for l in (0..n_win.saturating_sub(1)).rev() {
+                        if off[l] == u64::MAX {
+                            off[l] = off[l + 1];
+                        }
+                    }
+                    let first_bin = [0usize, 1, 9, 73, 585, 4681];
+                    let mut loffs = BinnedIndex::default();
+                    for &bin in f.bins().keys() {
+                        let lvl = (0..6).rev().find(|&l| first_bin[l] <= bin).unwrap();
+                        let bot = (bin - first_bin[lvl]) << (3 * (5 - lvl));
+                        let v = if bot < n_win { off[bot] } else { 0 };
+                        loffs.insert(bin, bgzf::VirtualPosition::from(v));
+                    }
+                    refs.push(ReferenceSequence::new(
+                        f.bins().clone(),
+                        loffs,
+                        f.metadata().cloned(),
+                    ));
+                }
+                let idx = csi::binning_index::index::Index::builder()
+                    .set_min_shift(14)
+                    .set_depth(5)
+                    .set_reference_sequences(refs)
+                    .set_unplaced_unmapped_record_count(0)
+                    .build();
+                csi::fs::write(fix.dir.join("test.bam.csi"), &idx)?;
+            }
+        }
+        Ok(fix)
+    }
+
+    fn reader_for(
+        fix: &TempBamFixture,
+        threads: usize,
+        window_bp: usize,
+        chunk_bytes: u64,
+    ) -> io::Result<ParallelReader> {
+        ParallelReader::builder(&fix.bam_path)
+            .threads(threads)
+            .filter(RecordFilter::all())
+            .plan_config(
+                PlanConfig::default()
+                    .with_target_chunk_bytes(chunk_bytes)
+                    .with_max_window_bp(window_bp),
+            )
+            .build()
+    }
+
+    fn oracle_cols(data: &CgData, tid: usize, min_q: u8) -> Cols {
+        let mut cols = build_oracle_columns(&data.truth[tid], 1, CHR1_LEN.max(CHR2_LEN));
+        if min_q > 0 {
+            for segs in cols.values_mut() {
+                segs.retain(|s| s.is_del || s.is_refskip || s.qual.is_some_and(|q| q >= min_q));
+            }
+            cols.retain(|_, s| !s.is_empty());
+        }
+        cols
+    }
+
+    fn oracle_depth(recs: &[RecordBuf], lo: usize, hi: usize) -> Vec<u32> {
+        let mut d = vec![0u32; hi - lo + 1];
+        for rec in recs {
+            let mut rp = rec.alignment_start().unwrap().get();
+            for op in rec.cigar().as_ref() {
+                match op.kind() {
+                    Kind::Match | Kind::SequenceMatch | Kind::SequenceMismatch => {
+                        for p in rp.max(lo)..(rp + op.len()).min(hi + 1) {
+                            d[p - lo] += 1;
+                        }
+                        rp += op.len();
+                    }
+                    Kind::Deletion | Kind::Skip => rp += op.len(),
+                    _ => {}
+                }
+            }
+        }
+        d
+    }
+
+    fn expect_range(cols: &Cols, lo: usize, hi: usize) -> ColList {
+        cols.range(lo..=hi).map(|(p, s)| (*p, s.clone())).collect()
+    }
+
+    #[track_caller]
+    fn assert_cols_eq(
+        got: &[(usize, Vec<OracleSegment>)],
+        exp: &[(usize, Vec<OracleSegment>)],
+        ctx: &str,
+    ) {
+        for (i, (g, e)) in got.iter().zip(exp).enumerate() {
+            assert!(
+                g == e,
+                "{ctx}: column #{i} differs\n got pos {} ({} segs): {:?}\n exp pos {} ({} segs): {:?}",
+                g.0,
+                g.1.len(),
+                g.1,
+                e.0,
+                e.1.len(),
+                e.1
+            );
+        }
+        assert_eq!(got.len(), exp.len(), "{ctx}: column count");
+    }
+
+    fn region(spec: &str) -> Region {
+        spec.parse().unwrap()
+    }
+
+    #[test]
+    fn cg_fixture_has_the_intended_layouts() -> io::Result<()> {
+        let data = make_data()?;
+        let mut seen = 0;
+        for (raw, rec) in data.raws.iter().zip(
+            data.truth[0]
+                .iter()
+                .chain(data.truth[1].iter())
+                .collect::<Vec<_>>(),
+        ) {
+            let Some(name) = rec.name().map(|n| n.to_string()) else {
+                continue;
+            };
+            let eff = effective_cigar(raw)?;
+            match name.as_str() {
+                "cgI_long" | "cgi_long" => {
+                    assert!(eff.from_cg && eff.n_ops > 65_535, "{name}: {eff:?}");
+                    assert!(eff.off > 65_535, "{name}: payload offset {}", eff.off);
+                    assert_eq!(u16::from_le_bytes([raw[12], raw[13]]), 2);
+                    seen += 1;
+                }
+                "cgI_bigseq" => {
+                    assert!(
+                        eff.from_cg && eff.n_ops == 17 && eff.off > 65_535,
+                        "{eff:?}"
+                    );
+                    seen += 1;
+                }
+                "cgi_tiny" => {
+                    assert!(eff.from_cg && eff.n_ops == 8);
+                    seen += 1;
+                }
+                "cgI_shortph" => {
+                    assert!(eff.from_cg && eff.n_ops == 40);
+                    let c = 32 + usize::from(raw[8]) + 4;
+                    assert_eq!(
+                        u32::from_le_bytes([raw[c], raw[c + 1], raw[c + 2], raw[c + 3]]),
+                        (1 << 4) | 3
+                    );
+                    seen += 1;
+                }
+                "cg_absent" => {
+                    assert!(!eff.from_cg);
+                    seen += 1;
+                }
+                _ => assert!(!eff.from_cg || name.starts_with("cg"), "{name}"),
+            }
+        }
+        assert_eq!(seen, 6);
+        // CG:B,i really is a signed array.
+        let signed = data
+            .raws
+            .iter()
+            .any(|r| effective_cigar(r).is_ok_and(|e| e.from_cg && r[e.off - 5] == b'i'));
+        assert!(signed, "no CG:B,i record in fixture");
+        Ok(())
+    }
+
+    /// `par_pileup_windows` / `_fold` / `par_pileup` over several thread counts, window sizes,
+    /// chunk sizes and `min_base_quality`, plus regions that only touch the tail of a CG read.
+    #[test]
+    fn cg_par_pileup_windows_match_decoded_oracle() -> io::Result<()> {
+        let data = make_data()?;
+        let fix = write_fixture(&data, IdxKind::Bai)?;
+        let oracle0 = oracle_cols(&data, 0, 0);
+        let oracle20 = oracle_cols(&data, 0, 20);
+        let l1_end = data.cg_spans.iter().find(|s| s.0 == "cgI_long").unwrap().2;
+        assert!(l1_end > 120_000);
+
+        let regions = [
+            (region("chr1:1-215000"), 1usize, 215_000usize),
+            (
+                region(&format!("chr1:{}-{}", l1_end - 40, l1_end + 60)),
+                l1_end - 40,
+                l1_end + 60,
+            ),
+            (
+                region(&format!("chr1:{}-{}", l1_end, l1_end)),
+                l1_end,
+                l1_end,
+            ),
+            (region("chr1:95000-100000"), 95_000, 100_000),
+        ];
+        let configs: [(usize, usize, u64, u8); 4] = [
+            (1, 1_000_000, 1 << 20, 0),
+            (2, 40_000, 1 << 16, 0),
+            (4, 7_001, 4096, 20),
+            (8, 997, 1024, 0),
+        ];
+        for (ri, (reg, lo, hi)) in regions.iter().enumerate() {
+            for &(threads, win, chunk, min_q) in &configs {
+                if ri == 0 && win < 5_000 {
+                    continue; // keep the debug runtime in check
+                }
+                let par = reader_for(&fix, threads, win, chunk)?;
+                let cfg = PileupConfig::default().with_min_base_quality(min_q);
+                let oracle = if min_q == 0 { &oracle0 } else { &oracle20 };
+                let exp = expect_range(oracle, *lo, *hi);
+                let ctx =
+                    format!("region {ri} threads {threads} win {win} chunk {chunk} minq {min_q}");
+
+                let parts = par.par_pileup_windows(
+                    Some(std::slice::from_ref(reg)),
+                    cfg,
+                    Vec::new,
+                    |acc, _t, col| {
+                        acc.push((col.pos(), collect_col_segments(&col)));
+                        Ok(())
+                    },
+                )?;
+                let got: ColList = parts.into_iter().flatten().collect();
+                assert_cols_eq(&got, &exp, &format!("par_pileup_windows {ctx}"));
+
+                let parts = par.par_pileup_windows_fold(
+                    Some(std::slice::from_ref(reg)),
+                    cfg,
+                    Vec::new,
+                    |acc: &mut ColList, _t, col| {
+                        acc.push((col.pos(), collect_col_segments(&col)));
+                        Ok(())
+                    },
+                )?;
+                let mut got: ColList = parts.into_iter().flatten().collect();
+                got.sort_by_key(|c| c.0);
+                assert_cols_eq(&got, &exp, &format!("par_pileup_windows_fold {ctx}"));
+
+                if threads == 2 || ri > 0 {
+                    let parts = par
+                        .pileup(reg)
+                        .config(cfg)
+                        .map(|col| Ok((col.pos(), collect_col_segments(&col))))?;
+                    let got: ColList = parts.into_iter().collect();
+                    assert_cols_eq(&got, &exp, &format!("pileup().map {ctx}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cg_par_pileup_sites_match_decoded_oracle() -> io::Result<()> {
+        let data = make_data()?;
+        let fix = write_fixture(&data, IdxKind::Bai)?;
+        let oracle = oracle_cols(&data, 0, 0);
+
+        let mut targets: Vec<usize> = (15_000..215_000).step_by(1_009).collect();
+        for (_, s, e) in &data.cg_spans {
+            for d in [s.saturating_sub(1), *s, s + 1, e - 1, *e, e + 1] {
+                targets.push(d);
+            }
+        }
+        targets.sort_unstable();
+        targets.dedup();
+        let mut sites: Vec<Region> = targets
+            .iter()
+            .map(|&p| {
+                let pos = Position::try_from(p).unwrap();
+                Region::new("chr1", pos..=pos)
+            })
+            .collect();
+        // A multi-base interval straddling the end of the first long read.
+        let l1_end = data.cg_spans.iter().find(|s| s.0 == "cgI_long").unwrap().2;
+        let a = Position::try_from(l1_end - 3).unwrap();
+        let b = Position::try_from(l1_end + 3).unwrap();
+        sites.push(Region::new("chr1", a..=b));
+        let mut mask = vec![false; CHR1_LEN + 2];
+        for &p in &targets {
+            mask[p] = true;
+        }
+        for flag in &mut mask[l1_end - 3..=l1_end + 3] {
+            *flag = true;
+        }
+        let exp: ColList = (1..=CHR1_LEN)
+            .filter(|&p| mask[p])
+            .filter_map(|p| oracle.get(&p).map(|s| (p, s.clone())))
+            .collect();
+        assert!(exp.len() > 100);
+
+        for &(threads, chunk, merge_gap) in &[
+            (1usize, 1u64 << 20, 1u64 << 20),
+            (4, 4096, 0),
+            (8, 1024, 64),
+        ] {
+            let par = ParallelReader::builder(&fix.bam_path)
+                .threads(threads)
+                .filter(RecordFilter::all())
+                .plan_config(
+                    PlanConfig::default()
+                        .with_target_chunk_bytes(chunk)
+                        .with_merge_gap_bytes(merge_gap),
+                )
+                .build()?;
+            let cfg = PileupConfig::default();
+            let parts = par.par_pileup_sites(&sites, cfg, Vec::new, |acc: &mut ColList, col| {
+                acc.push((col.pos(), collect_col_segments(&col)));
+                Ok(())
+            })?;
+            let got: ColList = parts.into_iter().flatten().collect();
+            assert_cols_eq(&got, &exp, &format!("par_pileup_sites threads {threads}"));
+
+            let parts =
+                par.par_pileup_sites_fold(&sites, cfg, Vec::new, |acc: &mut ColList, col| {
+                    acc.push((col.pos(), collect_col_segments(&col)));
+                    Ok(())
+                })?;
+            let mut got: ColList = parts.into_iter().flatten().collect();
+            got.sort_by_key(|c| c.0);
+            assert_cols_eq(
+                &got,
+                &exp,
+                &format!("par_pileup_sites_fold threads {threads}"),
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cg_par_depth_matches_decoded_oracle() -> io::Result<()> {
+        let data = make_data()?;
+        for kind in [IdxKind::Bai, IdxKind::Csi] {
+            let fix = write_fixture(&data, kind)?;
+            let l1_end = data.cg_spans.iter().find(|s| s.0 == "cgI_long").unwrap().2;
+            let regs: [(usize, usize); 5] = [
+                (1, 215_000),
+                (l1_end - 100, l1_end + 100),
+                (l1_end, l1_end),
+                (95_000, 99_999),
+                (l1_end + 5_000, l1_end + 6_000),
+            ];
+            for (threads, win, chunk) in [
+                (1usize, 1_000_000usize, 1u64 << 20),
+                (4, 9_001, 4096),
+                (8, 1_000, 1024),
+            ] {
+                let par = reader_for(&fix, threads, win, chunk)?;
+                for &(lo, hi) in &regs {
+                    let reg = region(&format!("chr1:{lo}-{hi}"));
+                    let exp = oracle_depth(&data.truth[0], lo, hi);
+                    assert_eq!(
+                        par.par_depth(&reg)?,
+                        exp,
+                        "par_depth {kind:?} threads {threads} win {win} [{lo},{hi}]"
+                    );
+                    let cat: Vec<u32> = par
+                        .par_depth_windows(Some(std::slice::from_ref(&reg)), |_, d| Ok(d.to_vec()))?
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                    assert_eq!(
+                        cat, exp,
+                        "par_depth_windows {kind:?} threads {threads} win {win} [{lo},{hi}]"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Same data through BAI *and* CSI readers in one `MultiBamReader`.
+    #[test]
+    fn cg_multi_bam_pileup_matches_decoded_oracle() -> io::Result<()> {
+        let data = make_data()?;
+        let fix_bai = write_fixture(&data, IdxKind::Bai)?;
+        let fix_csi = write_fixture(&data, IdxKind::Csi)?;
+        let oracle = oracle_cols(&data, 0, 0);
+        let l1_end = data.cg_spans.iter().find(|s| s.0 == "cgI_long").unwrap().2;
+
+        for &(threads, win, chunk) in &[(2usize, 30_001usize, 1u64 << 16), (4, 4_001, 4096)] {
+            let multi = MultiBamReader::new(vec![
+                reader_for(&fix_bai, threads, win, chunk)?,
+                reader_for(&fix_csi, threads, win, chunk)?,
+            ])?;
+            for (lo, hi) in [(1usize, 215_000usize), (l1_end - 30, l1_end + 30)] {
+                let reg = region(&format!("chr1:{lo}-{hi}"));
+                let exp = expect_range(&oracle, lo, hi);
+                let parts = multi.par_pileup_windows(
+                    Some(std::slice::from_ref(&reg)),
+                    PileupConfig::default(),
+                    Vec::new,
+                    |acc: &mut Vec<(usize, [Vec<OracleSegment>; 2])>, _t, col| {
+                        let s0 = collect_col_segments(&col.sample(0));
+                        let s1 = collect_col_segments(&col.sample(1));
+                        assert_eq!(col.total_depth(), s0.len() + s1.len());
+                        acc.push((col.pos(), [s0, s1]));
+                        Ok(())
+                    },
+                )?;
+                let got: Vec<_> = parts.into_iter().flatten().collect();
+                for s in 0..2 {
+                    let sample: ColList = got.iter().map(|(p, c)| (*p, c[s].clone())).collect();
+                    assert_cols_eq(
+                        &sample,
+                        &exp,
+                        &format!(
+                            "multi windows sample {s} threads {threads} win {win} [{lo},{hi}]"
+                        ),
+                    );
+                }
+            }
+
+            let mut targets: Vec<usize> = (20_000..215_000).step_by(1_511).collect();
+            targets.extend([l1_end - 1, l1_end, l1_end + 1]);
+            targets.sort_unstable();
+            let sites: Vec<Region> = targets
+                .iter()
+                .map(|&p| {
+                    let pos = Position::try_from(p).unwrap();
+                    Region::new("chr1", pos..=pos)
+                })
+                .collect();
+            let exp: ColList = targets
+                .iter()
+                .filter_map(|p| oracle.get(p).map(|s| (*p, s.clone())))
+                .collect();
+            let parts = multi.par_pileup_sites(
+                &sites,
+                PileupConfig::default(),
+                Vec::new,
+                |acc: &mut Vec<(usize, [Vec<OracleSegment>; 2])>, col| {
+                    acc.push((
+                        col.pos(),
+                        [
+                            collect_col_segments(&col.sample(0)),
+                            collect_col_segments(&col.sample(1)),
+                        ],
+                    ));
+                    Ok(())
+                },
+            )?;
+            let got: Vec<_> = parts.into_iter().flatten().collect();
+            for s in 0..2 {
+                let sample: ColList = got.iter().map(|(p, c)| (*p, c[s].clone())).collect();
+                assert_cols_eq(
+                    &sample,
+                    &exp,
+                    &format!("multi sites sample {s} threads {threads}"),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Region queries, `par_query` and window record streams must select reads by their *true*
+    /// reference span: a region touching only the tail of a CG read still returns it.
+    #[test]
+    fn cg_region_queries_use_the_resolved_span() -> io::Result<()> {
+        let data = make_data()?;
+        for kind in [IdxKind::Bai, IdxKind::Csi] {
+            let fix = write_fixture(&data, kind)?;
+            let all: Vec<(String, usize, usize)> = data.truth[0]
+                .iter()
+                .map(|r| {
+                    (
+                        r.name().unwrap().to_string(),
+                        r.alignment_start().unwrap().get(),
+                        true_end(r),
+                    )
+                })
+                .collect();
+            let overlapping = |lo: usize, hi: usize| -> Vec<String> {
+                let mut v: Vec<String> = all
+                    .iter()
+                    .filter(|(_, s, e)| *s <= hi && *e >= lo)
+                    .map(|(n, _, _)| n.clone())
+                    .collect();
+                v.sort();
+                v
+            };
+            let mut ranges: Vec<(usize, usize)> = Vec::new();
+            for (_, s, e) in &data.cg_spans {
+                ranges.extend([
+                    (*e, *e),
+                    (e - 10, e + 10),
+                    (e + 1, e + 500),
+                    (*s - 20, *s),
+                    (s + 5, s + 6),
+                ]);
+            }
+            ranges.push((110_000, 112_000));
+
+            for threads in [1usize, 4] {
+                let par = reader_for(&fix, threads, 5_000, 8192)?;
+                for &(lo, hi) in &ranges {
+                    let exp = overlapping(lo, hi);
+                    let reg = region(&format!("chr1:{lo}-{hi}"));
+
+                    let rs = par.par_fetch_regions(std::slice::from_ref(&reg), |_t, stream| {
+                        let mut v = Vec::new();
+                        stream.for_each_record(|_i, rec| {
+                            v.push(rec.name().unwrap().to_string());
+                            Ok(())
+                        })?;
+                        Ok(v)
+                    })?;
+                    let mut got: Vec<String> = rs.into_iter().flatten().collect();
+                    got.sort();
+                    assert_eq!(
+                        got, exp,
+                        "par_fetch_regions {kind:?} threads {threads} [{lo},{hi}]"
+                    );
+
+                    let mut got: Vec<String> = par.par_query_filter_map(&reg, |rec| {
+                        Ok(Some(rec.name().unwrap().to_string()))
+                    })?;
+                    got.sort();
+                    assert_eq!(
+                        got, exp,
+                        "par_query_filter_map {kind:?} threads {threads} [{lo},{hi}]"
+                    );
+
+                    // Window streams: reads overlapping each fetch interval, deduplicated by emit start.
+                    let wins = par.par_windows(Some(std::slice::from_ref(&reg)), |task, ws| {
+                        let (fs, fe) = task.fetch_range();
+                        let mut v = Vec::new();
+                        ws.for_each_record(|rec| {
+                            v.push(rec.name().unwrap().to_string());
+                            Ok(())
+                        })?;
+                        v.sort();
+                        Ok((fs, fe, v))
+                    })?;
+                    for (fs, fe, got) in wins {
+                        assert_eq!(
+                            got,
+                            overlapping(fs, fe),
+                            "par_windows {kind:?} threads {threads} fetch [{fs},{fe}] of [{lo},{hi}]"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn mk_raw(tid: i32, pos: i32, stored: &[u32], l_seq: i32, aux: &[u8]) -> Vec<u8> {
+        let name = b"r\0";
+        let mut v = Vec::new();
+        v.extend(tid.to_le_bytes());
+        v.extend(pos.to_le_bytes());
+        v.push(name.len() as u8);
+        v.push(30);
+        v.extend(0u16.to_le_bytes());
+        v.extend((stored.len() as u16).to_le_bytes());
+        v.extend(0u16.to_le_bytes());
+        v.extend(l_seq.to_le_bytes());
+        v.extend((-1i32).to_le_bytes());
+        v.extend((-1i32).to_le_bytes());
+        v.extend(0i32.to_le_bytes());
+        v.extend(name);
+        for c in stored {
+            v.extend(c.to_le_bytes());
+        }
+        let l = l_seq.max(0) as usize;
+        v.extend(vec![0x11u8; l.div_ceil(2)]);
+        v.extend(vec![30u8; l]);
+        v.extend(aux);
+        v
+    }
+
+    fn cg_tag(sub: u8, ops: &[u32]) -> Vec<u8> {
+        let mut a = vec![b'C', b'G', b'B', sub];
+        a.extend((ops.len() as u32).to_le_bytes());
+        for o in ops {
+            a.extend(o.to_le_bytes());
+        }
+        a
+    }
+
+    /// Public span APIs follow `htslib` (`bam_tag2cigar`) for every raw layout.
+    #[test]
+    fn cg_public_span_apis_are_htslib_exact_for_raw_records() -> io::Result<()> {
+        const M: u32 = 0;
+        const D: u32 = 2;
+        const N: u32 = 3;
+        const S: u32 = 4;
+        let op = |c: u32, l: u32| (l << 4) | c;
+        let real = [op(M, 10), op(D, 3), op(M, 7)]; // span 20, query 17
+        let l_seq = 17;
+        let ph = |k: u32, n: u32| [op(S, k), op(N, n)];
+
+        // The stored placeholder says 99N so a resolved CG (span 20) is distinguishable from the
+        // stored CIGAR (span 99).
+        // (stored, aux, tid, pos, expected span, expected query span, noodles agrees, label)
+        type Case = (
+            Vec<u32>,
+            Vec<u8>,
+            i32,
+            i32,
+            usize,
+            usize,
+            bool,
+            &'static str,
+        );
+        let cases: Vec<Case> = vec![
+            (
+                ph(17, 99).to_vec(),
+                cg_tag(b'I', &real),
+                0,
+                5,
+                20,
+                17,
+                true,
+                "canonical B,I",
+            ),
+            (
+                ph(17, 99).to_vec(),
+                cg_tag(b'i', &real),
+                0,
+                5,
+                20,
+                17,
+                true,
+                "canonical B,i",
+            ),
+            (
+                ph(17, 99).to_vec(),
+                cg_tag(b'S', &[0]),
+                0,
+                5,
+                99,
+                17,
+                false,
+                "B,S stays stored",
+            ),
+            (ph(17, 99).to_vec(), vec![], 0, 5, 99, 17, true, "no CG tag"),
+            (
+                ph(17, 99).to_vec(),
+                cg_tag(b'I', &real),
+                -1,
+                5,
+                99,
+                17,
+                false,
+                "tid < 0 stays stored",
+            ),
+            (
+                ph(17, 99).to_vec(),
+                cg_tag(b'I', &real),
+                0,
+                -1,
+                99,
+                17,
+                false,
+                "pos < 0 stays stored",
+            ),
+            (
+                ph(17, 99).to_vec(),
+                cg_tag(b'I', &[op(M, 17)]),
+                0,
+                5,
+                99,
+                17,
+                false,
+                "CG shorter than n_cigar",
+            ),
+            (
+                vec![op(S, 17), op(M, 4), op(N, 99)],
+                cg_tag(b'I', &real),
+                0,
+                5,
+                20,
+                17,
+                true,
+                "3-op stored, CG resolves",
+            ),
+            (
+                vec![op(S, 17), op(M, 99)],
+                cg_tag(b'I', &real),
+                0,
+                5,
+                20,
+                17,
+                true,
+                "2-op, second op not N",
+            ),
+            (
+                vec![op(S, 17)],
+                cg_tag(b'I', &real),
+                0,
+                5,
+                20,
+                17,
+                true,
+                "lone l_seq S resolves",
+            ),
+            (
+                vec![op(M, 17)],
+                cg_tag(b'I', &real),
+                0,
+                5,
+                17,
+                17,
+                true,
+                "normal 1-op ignores CG",
+            ),
+        ];
+        for (stored, aux, tid, pos, span, qspan, noodles_agrees, what) in cases {
+            let raw = mk_raw(tid, pos, &stored, l_seq, &aux);
+            let rr = RawRecord::from_raw_bytes(&raw)?;
+            assert_eq!(rr.alignment_span_fast()?, Some(span), "{what}: raw span");
+            assert_eq!(
+                rr.query_alignment_span_fast()?,
+                Some(qspan),
+                "{what}: raw qspan"
+            );
+            if pos >= 0 {
+                assert_eq!(
+                    rr.alignment_end_fast().transpose()?.map(|p| p.get()),
+                    Some(pos as usize + span),
+                    "{what}: raw end"
+                );
+            }
+            // `RecordRef` / `Record` only see noodles' accessors: identical except where noodles
+            // itself already resolved the canonical layout against `htslib`'s rules (documented).
+            if noodles_agrees {
+                let rf = rr.as_record_ref();
+                assert_eq!(rf.alignment_span_fast()?, Some(span), "{what}: ref span");
+                assert_eq!(
+                    rf.query_alignment_span_fast()?,
+                    Some(qspan),
+                    "{what}: ref qspan"
+                );
+                let owned = rr.to_bam_record()?;
+                assert_eq!(
+                    owned.alignment_span_fast()?,
+                    Some(span),
+                    "{what}: owned span"
+                );
+                assert_eq!(
+                    owned.alignment_end_fast().transpose()?,
+                    rr.alignment_end_fast().transpose()?,
+                    "{what}: owned end"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// `PileupSegment` exposes both CIGARs; the stored one is the placeholder.
+    #[test]
+    fn cg_pileup_segment_cigar_accessors() -> io::Result<()> {
+        let data = make_data()?;
+        let fix = write_fixture(&data, IdxKind::Bai)?;
+        let par = reader_for(&fix, 2, 50_000, 1 << 16)?;
+        let reg = region("chr1:20001-20010");
+        let long_truth = data.truth[0]
+            .iter()
+            .find(|r| r.name().unwrap() == "cgI_long")
+            .unwrap();
+        let mut real_bytes = Vec::new();
+        for op in long_truth.cigar().as_ref() {
+            let c = match op.kind() {
+                Kind::Match => 0u32,
+                Kind::Insertion => 1,
+                Kind::Deletion => 2,
+                Kind::Skip => 3,
+                Kind::SoftClip => 4,
+                _ => unreachable!(),
+            };
+            real_bytes.extend((((op.len() as u32) << 4) | c).to_le_bytes());
+        }
+        let seen = AtomicUsize::new(0);
+        par.par_pileup(&reg, |col| {
+            for seg in col.segments() {
+                if seg.raw_name_bytes() == b"cgI_long" {
+                    assert_eq!(seg.cigar_bytes().len(), 8, "stored placeholder");
+                    assert!(
+                        seg.effective_cigar_bytes() == real_bytes.as_slice(),
+                        "effective CIGAR is not the decoded CG CIGAR ({} vs {} bytes)",
+                        seg.effective_cigar_bytes().len(),
+                        real_bytes.len()
+                    );
+                    seen.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    assert!(seg.effective_cigar_bytes() == seg.cigar_bytes());
+                }
+            }
+            Ok(())
+        })?;
+        assert!(seen.load(Ordering::Relaxed) >= 8);
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Normal-read regression: output must be byte-identical to the pre-CG implementation.
+    // ------------------------------------------------------------------------------------------
+
+    fn fnv_update(h: &mut u64, bytes: &[u8]) {
+        for &b in bytes {
+            *h = (*h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+
+    /// Hashes every observable of every pileup column / depth / region-record of a fixture made of
+    /// normal reads only. The golden constants were produced by the implementation before the CG
+    /// changes (`git stash`-free: a worktree of the previous HEAD).
+    #[test]
+    fn cg_normal_reads_output_is_byte_identical_to_before() -> io::Result<()> {
+        let header = make_coord_sorted_header();
+        let mut rng = TestRng::new(0x6011_DE17_0000_0001);
+        let mut recs: Vec<RecordBuf> = Vec::new();
+        for i in 0..900usize {
+            let pos = Position::try_from(rng.gen_range(150_000) + 1).unwrap();
+            recs.push(build_random_read(
+                &mut rng,
+                &format!("g_{i}"),
+                Some(0),
+                Some(pos),
+                None,
+                None,
+                200_000,
+            )?);
+        }
+        // Plain long-ish reads (single op) so the 1-op fast paths are covered too.
+        for i in 0..300usize {
+            let pos = 1_000 + i * 411;
+            recs.push(
+                RecordBuf::builder()
+                    .set_name(format!("p_{i}"))
+                    .set_flags(Flags::empty())
+                    .set_reference_sequence_id(0)
+                    .set_alignment_start(Position::try_from(pos).unwrap())
+                    .set_mapping_quality(MappingQuality::new(60).unwrap())
+                    .set_cigar([Op::new(Kind::Match, 250)].into_iter().collect())
+                    .set_sequence(Sequence::from(rand_seq(&mut rng, 250)))
+                    .set_quality_scores(QualityScores::from(vec![33u8; 250]))
+                    .build(),
+            );
+        }
+        recs.sort_by_key(|r| r.alignment_start().unwrap().get());
+        let fix = TempBamFixture::create(&header, &recs, true)?;
+
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for (threads, win) in [(1usize, 1_000_000usize), (4, 3_001)] {
+            let par = reader_for(&fix, threads, win, 8192)?;
+            let reg = region("chr1:1-160000");
+            let parts = par.par_pileup_windows(
+                Some(std::slice::from_ref(&reg)),
+                PileupConfig::default(),
+                Vec::new,
+                |acc: &mut Vec<u8>, _t, col| {
+                    acc.extend((col.pos() as u64).to_le_bytes());
+                    for s in col.segments() {
+                        fnv_update_seg(acc, &s);
+                    }
+                    Ok(())
+                },
+            )?;
+            for p in parts {
+                fnv_update(&mut h, &p);
+            }
+            let depth = par.par_depth(&reg)?;
+            for d in depth {
+                fnv_update(&mut h, &d.to_le_bytes());
+            }
+            let mut names = par.par_query_filter_map(&region("chr1:50000-60000"), |r| {
+                Ok(Some((
+                    r.alignment_end_fast().transpose()?.map(|p| p.get()),
+                    r.alignment_span_fast()?,
+                )))
+            })?;
+            names.sort();
+            fnv_update(&mut h, format!("{names:?}").as_bytes());
+        }
+        eprintln!("normal-read golden hash: {h:#018x}");
+        assert_eq!(h, GOLDEN_NORMAL_HASH, "normal-read output changed");
+        Ok(())
+    }
+
+    fn fnv_update_seg(acc: &mut Vec<u8>, s: &crate::PileupSegment<'_>) {
+        acc.extend(s.raw_name_bytes());
+        acc.extend((s.query_pos().map_or(u64::MAX, |q| q as u64)).to_le_bytes());
+        acc.push(s.base().unwrap_or(0));
+        acc.push(s.qual().unwrap_or(0xFF));
+        acc.push(
+            u8::from(s.is_del())
+                | u8::from(s.is_refskip()) << 1
+                | u8::from(s.is_head()) << 2
+                | u8::from(s.is_tail()) << 3,
+        );
+        match s.indel() {
+            Indel::None => acc.push(0),
+            Indel::Insertion(n) => {
+                acc.push(1);
+                acc.extend((n as u64).to_le_bytes());
+            }
+            Indel::Deletion(n) => {
+                acc.push(2);
+                acc.extend((n as u64).to_le_bytes());
+            }
+        }
+        let mut ins = Vec::new();
+        let _ = s.write_inserted_bases(&mut ins);
+        acc.extend(ins);
+        acc.extend(s.cigar_bytes());
+    }
+
+    const GOLDEN_NORMAL_HASH: u64 = 0xb1fc_500b_8855_49e1;
+}

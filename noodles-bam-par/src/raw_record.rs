@@ -15,9 +15,9 @@ use crate::{
     aux::{AuxValueRef, find_aux_float, find_aux_int, find_aux_raw, find_aux_str},
     block_stream::validate_bam_record_bounds,
     ext::{
-        alignment_span_fast_raw, decode_bam_quality_ascii_into,
+        alignment_end_from_parts, alignment_span_fast_raw, decode_bam_quality_ascii_into,
         decode_bam_quality_ascii_string_into, decode_bam_sequence_into,
-        decode_bam_sequence_string_into, query_alignment_span_fast_raw,
+        decode_bam_sequence_string_into, effective_cigar_bytes, query_alignment_span_fast_raw,
     },
     filter::RecordFilter,
 };
@@ -299,7 +299,14 @@ impl RecordRefExt for RawRecord {
 
     #[inline]
     fn alignment_end_fast(&self) -> Option<io::Result<Position>> {
-        self.as_record_ref().alignment_end_fast()
+        if self.0.len() < 32 {
+            return self.as_record_ref().alignment_end_fast();
+        }
+        // Exact `htslib` CG resolution (the raw bytes are at hand, unlike for a `RecordRef`).
+        match effective_cigar_bytes(&self.0) {
+            Ok(cigar) => alignment_end_from_parts(self.as_record_ref().alignment_start(), cigar),
+            Err(e) => Some(Err(e)),
+        }
     }
 
     #[inline(always)]

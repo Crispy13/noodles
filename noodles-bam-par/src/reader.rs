@@ -2532,19 +2532,18 @@ pub(crate) fn accumulate_raw_depth_diff(
         return Ok(());
     }
     let cigar_start = 32 + l_read_name;
-    let cigar_bytes_len = n_cigar_op * 4;
-    let cigar_bytes = raw
-        .get(cigar_start..cigar_start + cigar_bytes_len)
+    let stored_bytes = raw
+        .get(cigar_start..cigar_start + n_cigar_op * 4)
         .ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidData, "invalid BAM CIGAR byte length")
         })?;
 
     if n_cigar_op == 1 {
         let word = u32::from_le_bytes([
-            cigar_bytes[0],
-            cigar_bytes[1],
-            cigar_bytes[2],
-            cigar_bytes[3],
+            stored_bytes[0],
+            stored_bytes[1],
+            stored_bytes[2],
+            stored_bytes[3],
         ]);
         let code = word & 0x0F;
         if code > 8 {
@@ -2553,11 +2552,23 @@ pub(crate) fn accumulate_raw_depth_diff(
                 format!("invalid BAM CIGAR op code {code}"),
             ));
         }
-        if align_start_bp <= end && matches!(code, 0 | 7 | 8) {
-            add_depth_interval_diff(depths, align_start_bp, (word >> 4) as usize, start, end);
+        // A lone `l_seq S` may be a `CG` placeholder (htslib resolves any `n_cigar >= 1`); every
+        // other single op is final and handled without touching the aux block.
+        if code != 4 {
+            if align_start_bp <= end && matches!(code, 0 | 7 | 8) {
+                add_depth_interval_diff(depths, align_start_bp, (word >> 4) as usize, start, end);
+            }
+            return Ok(());
         }
+    }
+
+    // Walk the CIGAR htslib walks: `effective_cigar` returns after one compare (the stored
+    // CIGAR) unless the first op is `l_seq S`, in which case it may return the `CG` payload.
+    let eff = crate::ext::effective_cigar(raw)?;
+    if n_cigar_op == 1 && !eff.from_cg {
         return Ok(());
     }
+    let cigar_bytes = &raw[eff.off..eff.off + eff.n_ops as usize * 4];
 
     let (chunks, remainder) = cigar_bytes.as_chunks::<4>();
     debug_assert!(remainder.is_empty());

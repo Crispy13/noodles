@@ -11,8 +11,8 @@ use crate::{
     aux::{AuxValueRef, find_aux_float, find_aux_int, find_aux_raw, find_aux_str},
     block_stream::BlockStream,
     ext::{
-        BAM_BASE_LUT, alignment_span_fast_bytes, decode_bam_sequence_into,
-        decode_bam_sequence_string_into,
+        BAM_BASE_LUT, EffCigar, alignment_span_fast_bytes, decode_bam_sequence_into,
+        decode_bam_sequence_string_into, effective_cigar,
     },
     planner::{RegionTask, TargetRegion, WindowTask},
     raw_record::RawRecord as RawRecordExt,
@@ -30,6 +30,22 @@ const SEG_INDEL_MASK: u8 = 0b11 << SEG_INDEL_SHIFT;
 const INDEL_NONE: u8 = 0;
 const INDEL_INS: u8 = 1;
 const INDEL_DEL: u8 = 2;
+
+/// Rejects records whose `SEQ`/`QUAL` sections do not fit, so the cursor's fast path can index the
+/// slab without a per-record length.
+#[inline(always)]
+fn check_record_covers_seq_qual(raw_len: usize, qual_start: usize, l_seq: usize) -> io::Result<()> {
+    if qual_start
+        .checked_add(l_seq)
+        .is_none_or(|end| end > raw_len)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "BAM sequence/quality exceed record",
+        ));
+    }
+    Ok(())
+}
 
 const SLAB_COMPACT_THRESHOLD: usize = 256 * 1024;
 const SLAB_MAX_RETAINED_CAP: usize = 16 * 1024 * 1024;
@@ -373,13 +389,30 @@ impl<'a> PileupSegment<'a> {
         i32::from_le_bytes([raw[28], raw[29], raw[30], raw[31]])
     }
 
-    /// Returns the raw little-endian BAM CIGAR op slice directly from the slab.
+    /// Returns the raw little-endian BAM CIGAR op slice exactly as stored in the record's CIGAR
+    /// field.
+    ///
+    /// For reads with more than 65,535 CIGAR ops this is the two-op placeholder (`<l_seq>S <ref_len>N`)
+    /// and the real CIGAR lives in the `CG` tag; use [`Self::effective_cigar_bytes`] to get the
+    /// CIGAR that `htslib` (and this crate's pileup/depth engines) walk.
     #[inline]
     pub fn cigar_bytes(&self) -> &'a [u8] {
         let Some(off) = self.raw_section_offsets() else {
             return &[];
         };
         off.raw.get(off.cigar_start..off.seq_start).unwrap_or(&[])
+    }
+
+    /// Returns the CIGAR that `htslib` uses (CG-resolved) as raw little-endian BAM CIGAR ops.
+    ///
+    /// Identical to [`Self::cigar_bytes`] unless the stored CIGAR is the long-read placeholder
+    /// (`<l_seq>S ...`) and the record carries a valid `CG:B,I`/`CG:B,i` tag (mapped read, array
+    /// length `>= n_cigar_op`), in which case the `CG` payload is returned, exactly like
+    /// `htslib`'s `bam_tag2cigar`. [`Self::query_pos`], [`Self::indel`], [`Self::is_head`] and
+    /// [`Self::is_tail`] are all derived from this CIGAR. Malformed records yield an empty slice.
+    #[inline]
+    pub fn effective_cigar_bytes(&self) -> &'a [u8] {
+        crate::ext::effective_cigar_bytes(self.raw_bytes()).unwrap_or(&[])
     }
 
     /// Returns the raw BAM auxiliary tag data section directly from the slab.
@@ -584,10 +617,12 @@ pub(crate) struct ActiveCursor {
     next_indel_len: u32,
     next_ref_pos: u32,
     next_query_pos: u32,
-    _pad: u32,
-    cigar_start: u16,
-    n_cigar_op: u16,
-    next_op_idx: u16,
+    /// Byte offset (inside the record) of the next unread *effective* CIGAR op. The effective
+    /// CIGAR is the stored one or the `CG` payload, which sits after SEQ/QUAL, so offsets and op
+    /// counts may exceed `u16::MAX`.
+    next_op_off: u32,
+    /// Byte offset one past the last effective CIGAR op.
+    cigar_end: u32,
     op_code: u8,
     next_indel_kind: u8,
 }
@@ -601,8 +636,8 @@ impl ActiveCursor {
         raw_bytes: &[u8],
         align_start: u32,
         align_end: u32,
-        cigar_start: u16,
-        n_cigar_op: u16,
+        cigar_start: u32,
+        cigar_end: u32,
         seq_start: u32,
         qual_start: u32,
         l_seq: u32,
@@ -622,10 +657,8 @@ impl ActiveCursor {
             next_indel_len: 0,
             next_ref_pos: align_start,
             next_query_pos: 0,
-            _pad: 0,
-            cigar_start,
-            n_cigar_op,
-            next_op_idx: 0,
+            next_op_off: cigar_start,
+            cigar_end,
             op_code: 0,
             next_indel_kind: INDEL_NONE,
         };
@@ -637,8 +670,7 @@ impl ActiveCursor {
     }
 
     #[inline(always)]
-    fn cigar_op_at(raw_bytes: &[u8], cigar_start: u16, op_idx: usize) -> (u8, u32) {
-        let off = usize::from(cigar_start) + op_idx * 4;
+    fn cigar_op_at(raw_bytes: &[u8], off: usize) -> (u8, u32) {
         let word = u32::from_le_bytes([
             raw_bytes[off],
             raw_bytes[off + 1],
@@ -649,21 +681,20 @@ impl ActiveCursor {
     }
 
     fn advance_to_pos(&mut self, raw_bytes: &[u8], target_pos: u32) -> io::Result<bool> {
-        let mut op_idx = usize::from(self.next_op_idx);
+        let mut op_off = self.next_op_off as usize;
         let mut ref_pos = self.next_ref_pos;
         let mut q_pos = self.next_query_pos;
-        let n_cigar_op = usize::from(self.n_cigar_op);
-        let cigar_start = self.cigar_start;
+        let cigar_end = self.cigar_end as usize;
 
-        while op_idx < n_cigar_op {
-            let (code, len) = Self::cigar_op_at(raw_bytes, cigar_start, op_idx);
+        while op_off < cigar_end {
+            let (code, len) = Self::cigar_op_at(raw_bytes, op_off);
             if code > 8 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("invalid BAM CIGAR op code {code}"),
                 ));
             }
-            op_idx += 1;
+            op_off += 4;
 
             match code {
                 // Reference- and query-consuming (`M`, `=`, `X`).
@@ -679,11 +710,10 @@ impl ActiveCursor {
                         self.op_ref_end = op_end;
                         self.op_query_start = q_pos;
                         self.op_code = code;
-                        self.next_op_idx = op_idx as u16;
+                        self.next_op_off = op_off as u32;
                         self.next_ref_pos = r_next;
                         self.next_query_pos = q_end;
-                        let (ik, il) =
-                            Self::peek_next_indel(raw_bytes, cigar_start, n_cigar_op, op_idx)?;
+                        let (ik, il) = Self::peek_next_indel(raw_bytes, op_off, cigar_end)?;
                         self.next_indel_kind = ik;
                         self.next_indel_len = il;
                         return Ok(true);
@@ -703,11 +733,11 @@ impl ActiveCursor {
                         self.op_ref_end = op_end;
                         self.op_query_start = q_pos;
                         self.op_code = code;
-                        self.next_op_idx = op_idx as u16;
+                        self.next_op_off = op_off as u32;
                         self.next_ref_pos = r_next;
                         self.next_query_pos = q_pos;
                         let (ik, il) = if code == 2 {
-                            Self::peek_next_indel(raw_bytes, cigar_start, n_cigar_op, op_idx)?
+                            Self::peek_next_indel(raw_bytes, op_off, cigar_end)?
                         } else {
                             (INDEL_NONE, 0)
                         };
@@ -726,7 +756,7 @@ impl ActiveCursor {
             }
         }
 
-        self.next_op_idx = op_idx as u16;
+        self.next_op_off = op_off as u32;
         self.next_ref_pos = ref_pos;
         self.next_query_pos = q_pos;
         Ok(false)
@@ -734,19 +764,18 @@ impl ActiveCursor {
 
     fn peek_next_indel(
         raw_bytes: &[u8],
-        cigar_start: u16,
-        n_cigar_op: usize,
-        mut op_idx: usize,
+        mut op_off: usize,
+        cigar_end: usize,
     ) -> io::Result<(u8, u32)> {
-        while op_idx < n_cigar_op {
-            let (code, len) = Self::cigar_op_at(raw_bytes, cigar_start, op_idx);
+        while op_off < cigar_end {
+            let (code, len) = Self::cigar_op_at(raw_bytes, op_off);
             if code > 8 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("invalid BAM CIGAR op code {code}"),
                 ));
             }
-            op_idx += 1;
+            op_off += 4;
             if len == 0 || code == 6 {
                 // Skip zero-length and Padding (`P`) ops.
                 continue;
@@ -1002,6 +1031,7 @@ impl PileupEngine {
         let cigar_start = 32 + l_read_name;
         let seq_start = cigar_start + 4;
         let qual_start = seq_start + l_seq.div_ceil(2);
+        check_record_covers_seq_qual(raw.len(), qual_start, l_seq)?;
         let raw_offset = self.append_to_slab(raw)?;
         self.active.push(ActiveCursor {
             raw_offset,
@@ -1017,16 +1047,16 @@ impl PileupEngine {
             next_indel_len: 0,
             next_ref_pos: align_end_u32.saturating_add(1),
             next_query_pos: if matches!(code, 0 | 7 | 8) { op_len } else { 0 },
-            _pad: 0,
-            cigar_start: cigar_start as u16,
-            n_cigar_op: 1,
-            next_op_idx: 1,
+            next_op_off: (cigar_start + 4) as u32,
+            cigar_end: (cigar_start + 4) as u32,
             op_code: code,
             next_indel_kind: INDEL_NONE,
         });
         Ok(())
     }
 
+    /// Pushes a read whose effective CIGAR is walked by [`ActiveCursor`]. `eff` locates that CIGAR
+    /// (the stored one or the `CG` payload); `SEQ`/`QUAL` always follow the *stored* CIGAR.
     #[allow(clippy::too_many_arguments)]
     fn push_multi_op_raw(
         &mut self,
@@ -1036,7 +1066,7 @@ impl PileupEngine {
         target_pos: usize,
         max_depth: usize,
         l_read_name: usize,
-        n_cigar_op: u16,
+        eff: EffCigar,
     ) -> io::Result<()> {
         if align_end < target_pos || !self.can_accept(target_pos, max_depth) {
             return Ok(());
@@ -1050,11 +1080,24 @@ impl PileupEngine {
         let target_pos_u32 = u32::try_from(target_pos).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidData, "BAM target position overflow")
         })?;
+        let cigar_start = u32::try_from(eff.off)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "BAM CIGAR offset overflow"))?;
 
+        let cigar_end = u32::try_from(eff.off + eff.n_ops as usize * 4).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "BAM CIGAR end offset overflow")
+        })?;
+        let n_cigar_stored = usize::from(u16::from_le_bytes([raw[12], raw[13]]));
         let l_seq = u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]) as usize;
-        let cigar_start = 32 + l_read_name;
-        let seq_start = cigar_start + usize::from(n_cigar_op) * 4;
+        let seq_start = 32 + l_read_name + n_cigar_stored * 4;
         let qual_start = seq_start + l_seq.div_ceil(2);
+        check_record_covers_seq_qual(raw.len(), qual_start, l_seq)?;
+        debug_assert!(eff.off + eff.n_ops as usize * 4 <= raw.len());
+        // The caller's end must be the htslib `bam_cigar2rlen` span of the effective CIGAR.
+        debug_assert_eq!(
+            crate::ext::effective_ref_span(raw).ok(),
+            Some((align_end - align_start + 1) as u64),
+            "pileup align_end disagrees with the effective CIGAR span"
+        );
 
         let raw_offset = self.append_to_slab(raw)?;
         let prev_slab_len = (raw_offset as usize) - 4;
@@ -1065,8 +1108,8 @@ impl PileupEngine {
             raw_bytes,
             align_start_u32,
             align_end_u32,
-            cigar_start as u16,
-            n_cigar_op,
+            cigar_start,
+            cigar_end,
             seq_start as u32,
             qual_start as u32,
             l_seq as u32,
@@ -1114,35 +1157,45 @@ impl PileupEngine {
                     format!("invalid BAM CIGAR op code {code}"),
                 ));
             }
-            if !matches!(code, 0 | 2 | 3 | 7 | 8) {
-                return Ok(());
+            // A lone `<l_seq>S` may still be a `CG` placeholder (`htslib` resolves any `n_cigar >= 1`
+            // whose first op is `l_seq S`); every other single op is final.
+            if code != 4 {
+                if !matches!(code, 0 | 2 | 3 | 7 | 8) {
+                    return Ok(());
+                }
+                let op_len = word >> 4;
+                if op_len == 0 {
+                    return Ok(());
+                }
+                let align_end =
+                    align_start
+                        .checked_add((op_len as usize) - 1)
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "alignment end position overflow",
+                            )
+                        })?;
+                return self.push_single_op_raw(
+                    raw,
+                    align_start,
+                    align_end,
+                    cur_pos.max(align_start),
+                    max_depth,
+                    l_read_name,
+                    code,
+                    op_len,
+                );
             }
-            let op_len = word >> 4;
-            if op_len == 0 {
-                return Ok(());
-            }
-            let align_end = align_start
-                .checked_add((op_len as usize) - 1)
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "alignment end position overflow",
-                    )
-                })?;
-            return self.push_single_op_raw(
-                raw,
-                align_start,
-                align_end,
-                cur_pos.max(align_start),
-                max_depth,
-                l_read_name,
-                code,
-                op_len,
-            );
         }
 
-        let cigar_end = cigar_start + usize::from(n_cigar_op) * 4;
-        let Some(span) = alignment_span_fast_bytes(&raw[cigar_start..cigar_end])? else {
+        // `effective_cigar` returns after a single header compare unless the first op is `l_seq S`.
+        let eff = effective_cigar(raw)?;
+        if n_cigar_op == 1 && !eff.from_cg {
+            return Ok(());
+        }
+        let cigar_bytes = &raw[eff.off..eff.off + eff.n_ops as usize * 4];
+        let Some(span) = alignment_span_fast_bytes(cigar_bytes)? else {
             return Ok(());
         };
         let align_end = align_start.checked_add(span - 1).ok_or_else(|| {
@@ -1158,10 +1211,11 @@ impl PileupEngine {
             cur_pos.max(align_start),
             max_depth,
             l_read_name,
-            n_cigar_op,
+            eff,
         )
     }
 
+    /// Pushes a record whose `align_end` (computed from the effective CIGAR by the caller) is known.
     #[inline]
     pub(crate) fn push_from_raw_slice(
         &mut self,
@@ -1191,23 +1245,29 @@ impl PileupEngine {
                     format!("invalid BAM CIGAR op code {code}"),
                 ));
             }
-            if !matches!(code, 0 | 2 | 3 | 7 | 8) {
-                return Ok(());
+            if code != 4 {
+                if !matches!(code, 0 | 2 | 3 | 7 | 8) {
+                    return Ok(());
+                }
+                let op_len = word >> 4;
+                if op_len == 0 {
+                    return Ok(());
+                }
+                return self.push_single_op_raw(
+                    raw,
+                    align_start,
+                    align_end,
+                    target_pos,
+                    max_depth,
+                    l_read_name,
+                    code,
+                    op_len,
+                );
             }
-            let op_len = word >> 4;
-            if op_len == 0 {
-                return Ok(());
-            }
-            return self.push_single_op_raw(
-                raw,
-                align_start,
-                align_end,
-                target_pos,
-                max_depth,
-                l_read_name,
-                code,
-                op_len,
-            );
+        }
+        let eff = effective_cigar(raw)?;
+        if n_cigar_op == 1 && !eff.from_cg {
+            return Ok(());
         }
         self.push_multi_op_raw(
             raw,
@@ -1216,7 +1276,7 @@ impl PileupEngine {
             target_pos,
             max_depth,
             l_read_name,
-            n_cigar_op,
+            eff,
         )
     }
 
@@ -1233,7 +1293,7 @@ impl PileupEngine {
             let maybe_entry = {
                 let cur = &mut self.active[read_idx];
                 if pos_u32 > cur.align_end {
-                    let framed_len = cur.raw_len as usize + 4;
+                    let framed_len = (cur.raw_len as usize) + 4;
                     self.live_bytes = self.live_bytes.saturating_sub(framed_len);
                     continue;
                 }

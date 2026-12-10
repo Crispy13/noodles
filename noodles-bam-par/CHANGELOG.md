@@ -25,6 +25,18 @@
 
 ### Fixed
 
+  * bam-par/pileup, depth, region queries: reads with more than 65,535 CIGAR ops (ONT,
+    minimap2 stores the placeholder `<l_seq>S <ref_span>N` and the real CIGAR in
+    `CG:B,I`) are now walked over the CIGAR htslib uses (`bam_tag2cigar`), everywhere a
+    span or a CIGAR walk matters: pileup columns (bases, qualities, deletions, ref-skips,
+    indels, head/tail), `par_depth*`, region/window overlap and the multi-BAM pileup.
+    Previously the pileup treated every column of such a read as a ref-skip and
+    `par_depth` reported 0. `ActiveCursor` keeps its 64 bytes; its CIGAR offset and op
+    counters are `u32`. New `PileupSegment::effective_cigar_bytes()` (the CG-resolved
+    CIGAR); `cigar_bytes()` still returns the stored one. `RecordRefExt::alignment_span_fast`,
+    `query_alignment_span_fast` and `alignment_end_fast` follow htslib's CG rules (a superset
+    of noodles' canonical two-op `[kS, mN]` resolution; see their docs for the rare layouts).
+
   * bam-par/reader, bam-par/stream_reader: a panic inside an owned pool job (a crate
     bug, or a panicking `ReadAt` source in the pull iterators) no longer aborts the
     process through Rayon's default panic handler. The job catches it, sends the
