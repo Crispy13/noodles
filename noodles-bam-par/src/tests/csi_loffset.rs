@@ -48,24 +48,24 @@ fn vp(compressed: u64) -> bgzf::VirtualPosition {
 // ---------------------------------------------------------------------------------------------
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct Scanned {
-    name: String,
-    start: usize,
-    end: usize,
+pub(super) struct Scanned {
+    pub(super) name: String,
+    pub(super) start: usize,
+    pub(super) end: usize,
 }
 
-struct Fixture {
-    records: Vec<RecordBuf>,
-    source: Arc<dyn ReadAt>,
+pub(super) struct Fixture {
+    pub(super) records: Vec<RecordBuf>,
+    pub(super) source: Arc<dyn ReadAt>,
     /// Built by `noodles-csi` (the indexer of this workspace), read back from a file.
-    noodles_csi: Arc<BamIndex>,
-    bai: Arc<BamIndex>,
+    pub(super) noodles_csi: Arc<BamIndex>,
+    pub(super) bai: Arc<BamIndex>,
     /// The noodles bins, with every `loffset` taken from the BAI linear index (spec/htslib style).
-    spec_csi: Arc<BamIndex>,
+    pub(super) spec_csi: Arc<BamIndex>,
     /// Stock `noodles-bam` linear scan of the whole file, in file order.
-    scan: Vec<Scanned>,
+    pub(super) scan: Vec<Scanned>,
     /// Naive per-base depth (`M`, `=`, `X` only), index `pos - 1`.
-    depth: Vec<u32>,
+    pub(super) depth: Vec<u32>,
 }
 
 fn read_record(rng: &mut TestRng, start: usize) -> (usize, RecordBuf) {
@@ -265,7 +265,7 @@ fn spec_style_csi(
         .build()
 }
 
-fn fixture() -> &'static Fixture {
+pub(super) fn fixture() -> &'static Fixture {
     static FIXTURE: OnceLock<Fixture> = OnceLock::new();
     FIXTURE.get_or_init(|| build_fixture().expect("build the CSI loffset fixture"))
 }

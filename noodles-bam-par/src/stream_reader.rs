@@ -34,7 +34,7 @@ use crate::{
 
 const BGZF_HEADER_MIN_LEN: usize = 18;
 
-fn read_up_to<R: Read>(reader: &mut R, dst: &mut [u8]) -> io::Result<usize> {
+pub(crate) fn read_up_to<R: Read>(reader: &mut R, dst: &mut [u8]) -> io::Result<usize> {
     let mut filled = 0usize;
     while filled < dst.len() {
         match reader.read(&mut dst[filled..]) {
@@ -49,7 +49,7 @@ fn read_up_to<R: Read>(reader: &mut R, dst: &mut [u8]) -> io::Result<usize> {
 
 /// Ensures `buf.len() >= n` (zero-filling only on growth, so recycled buffers never re-zero).
 #[inline]
-fn ensure_len(buf: &mut Vec<u8>, n: usize) {
+pub(crate) fn ensure_len(buf: &mut Vec<u8>, n: usize) {
     if buf.len() < n {
         buf.resize(n, 0);
     }
@@ -60,7 +60,7 @@ fn ensure_len(buf: &mut Vec<u8>, n: usize) {
 ///
 /// Returns `Ok(Some(frame_len))` if a block was read, or `Ok(None)` on clean EOF at a block
 /// boundary.
-fn read_bgzf_frame_into<R: Read>(
+pub(crate) fn read_bgzf_frame_into<R: Read>(
     reader: &mut R,
     dst: &mut Vec<u8>,
     base: usize,
@@ -227,46 +227,46 @@ thread_local! {
 /// Location of one raw BGZF frame inside [`Bufs::raw`] and of its inflated bytes inside
 /// [`Bufs::out`].
 #[derive(Clone, Copy, Debug)]
-struct FrameMeta {
-    raw_start: usize,
-    raw_len: usize,
-    coffset: u64,
-    out_start: usize,
+pub(crate) struct FrameMeta {
+    pub(crate) raw_start: usize,
+    pub(crate) raw_len: usize,
+    pub(crate) coffset: u64,
+    pub(crate) out_start: usize,
     /// Uncompressed size, taken from the BGZF trailer `ISIZE` (already bounds-checked).
-    out_len: usize,
+    pub(crate) out_len: usize,
 }
 
 /// Buffers that travel `reader -> worker job -> reader -> free list`.
 #[derive(Default)]
-struct Bufs {
+pub(crate) struct Bufs {
     /// Contiguous raw frames. `raw.len()` is a high-water mark; the valid prefix is `raw_len`.
-    raw: Vec<u8>,
-    raw_len: usize,
+    pub(crate) raw: Vec<u8>,
+    pub(crate) raw_len: usize,
     /// Contiguous inflated blocks. `out.len()` is a high-water mark; the valid prefix is the
     /// batch's total uncompressed size.
-    out: Vec<u8>,
-    frames: Vec<FrameMeta>,
+    pub(crate) out: Vec<u8>,
+    pub(crate) frames: Vec<FrameMeta>,
 }
 
 /// Completed (or failed) batch sent back from a worker job.
-struct Done {
-    bufs: Bufs,
-    result: Result<(), BatchFailure>,
+pub(crate) struct Done {
+    pub(crate) bufs: Bufs,
+    pub(crate) result: Result<(), BatchFailure>,
 }
 
 /// A batch whose frame `ok_frames` is the first one that failed to inflate; the frames before it
 /// were inflated and verified.
-struct BatchFailure {
-    ok_frames: usize,
-    err: io::Error,
+pub(crate) struct BatchFailure {
+    pub(crate) ok_frames: usize,
+    pub(crate) err: io::Error,
 }
 
 /// Bookkeeping for a submitted batch.
-struct InFlight {
-    rx: mpsc::Receiver<JobResult<Done>>,
-    comp_bytes: u64,
-    uncomp_bytes: u64,
-    n_frames: u64,
+pub(crate) struct InFlight {
+    pub(crate) rx: mpsc::Receiver<JobResult<Done>>,
+    pub(crate) comp_bytes: u64,
+    pub(crate) uncomp_bytes: u64,
+    pub(crate) n_frames: u64,
 }
 
 /// Fault injection for the panic-propagation tests.
@@ -302,12 +302,38 @@ pub(crate) mod test_hooks {
     }
 }
 
+/// Inflates frame `f` of `raw` into `dst` (exactly `f.out_len` bytes), verifying CRC32 (if
+/// requested) and the trailer `ISIZE`.
+fn inflate_frame(
+    raw: &[u8],
+    f: &FrameMeta,
+    dst: &mut [u8],
+    verify_crc: bool,
+) -> Result<(), io::Error> {
+    let frame = &raw[f.raw_start..f.raw_start + f.raw_len];
+    DECOMPRESSOR
+        .with(|d| inflate_bgzf_slice(frame, f.coffset, &mut d.borrow_mut(), dst, verify_crc))
+        .and_then(|(_bt, isize)| {
+            if isize == f.out_len {
+                Ok(())
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "BGZF ISIZE mismatch at offset {}: expected {}, got {isize}",
+                        f.coffset, f.out_len
+                    ),
+                ))
+            }
+        })
+}
+
 /// Inflates every frame of `bufs` in parallel, each straight into its own disjoint sub-slice of
 /// `bufs.out`, verifying CRC32 (if requested) and the trailer `ISIZE`.
 ///
 /// On failure the frames before the first failing one are still valid ([`BatchFailure`]), so the
 /// records they hold can be delivered ahead of the error.
-fn inflate_batch(bufs: &mut Bufs, verify_crc: bool) -> Result<(), BatchFailure> {
+pub(crate) fn inflate_batch(bufs: &mut Bufs, verify_crc: bool) -> Result<(), BatchFailure> {
     #[cfg(test)]
     test_hooks::maybe_panic_in_inflate();
     let total = bufs.frames.last().map_or(0, |f| f.out_start + f.out_len);
@@ -336,25 +362,7 @@ fn inflate_batch(bufs: &mut Bufs, verify_crc: bool) -> Result<(), BatchFailure> 
             if i > first_bad.load(Ordering::Relaxed) {
                 return;
             }
-            let frame = &raw[f.raw_start..f.raw_start + f.raw_len];
-            let res = DECOMPRESSOR
-                .with(|d| {
-                    inflate_bgzf_slice(frame, f.coffset, &mut d.borrow_mut(), dst, verify_crc)
-                })
-                .and_then(|(_bt, isize)| {
-                    if isize == f.out_len {
-                        Ok(())
-                    } else {
-                        Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!(
-                                "BGZF ISIZE mismatch at offset {}: expected {}, got {isize}",
-                                f.coffset, f.out_len
-                            ),
-                        ))
-                    }
-                });
-            if let Err(e) = res {
+            if let Err(e) = inflate_frame(raw, f, dst, verify_crc) {
                 first_bad.fetch_min(i, Ordering::Relaxed);
                 let mut slot = failure.lock().unwrap_or_else(PoisonError::into_inner);
                 if slot.as_ref().is_none_or(|(j, _)| i < *j) {
@@ -366,6 +374,18 @@ fn inflate_batch(bufs: &mut Bufs, verify_crc: bool) -> Result<(), BatchFailure> 
         None => Ok(()),
         Some((ok_frames, err)) => Err(BatchFailure { ok_frames, err }),
     }
+}
+
+/// [`inflate_batch`] on the calling thread, without the pool (for a batch of a frame or two).
+pub(crate) fn inflate_batch_inline(bufs: &mut Bufs, verify_crc: bool) -> Result<(), BatchFailure> {
+    let total = bufs.frames.last().map_or(0, |f| f.out_start + f.out_len);
+    ensure_len(&mut bufs.out, total);
+    let raw: &[u8] = &bufs.raw[..bufs.raw_len];
+    for (i, f) in bufs.frames.iter().enumerate() {
+        let dst = &mut bufs.out[f.out_start..f.out_start + f.out_len];
+        inflate_frame(raw, f, dst, verify_crc).map_err(|err| BatchFailure { ok_frames: i, err })?;
+    }
+    Ok(())
 }
 
 /// Scans complete BAM records in `buf[off..]`, pushing the `(start, end)` of every record that

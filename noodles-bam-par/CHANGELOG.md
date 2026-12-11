@@ -2,6 +2,45 @@
 
 ## 0.1.0 - Unreleased
 
+### Added
+
+  * bam-par/io: the `io` module has `Reader`, `IndexedReader` and `Writer` with the methods
+    of `noodles_bam::io`, plus `parallel()` on the readers of a `File`. They inflate and
+    deflate on a thread pool and return the same records. With `use noodles_bam_par as bam;`
+    in place of `use noodles_bam as bam;`, `bam::io::Reader::new(file)`,
+    `bam::io::indexed_reader::Builder` and `bam::io::Writer::new(sink)` compile and give the
+    same results. The crate root now also re-exports `Record`, `RecordRef`, `Index`, `bai`,
+    `fs`, `index` and `record` from `noodles_bam`.
+
+  * bam-par/bgzf: `bgzf::Reader` is a BGZF reader that implements `Read`, `BufRead`, `Seek`
+    (inherent `seek`, `seek_by_uncompressed_position` and the `noodles_bgzf` traits). Its
+    `virtual_position()` is the same as that of `noodles_bgzf::io::Reader` after every read.
+    It works over a plain `Read` such as a pipe, and `Seek` is only needed to seek.
+    `bgzf::Builder` sets the thread count or the pool, the CRC check and the read-ahead.
+    Read-ahead starts small after opening and after each seek, grows with use, and is dropped
+    on seek or drop. A region query tells it the end of each chunk, which is only a hint.
+    `IndexedReader::query` plans chunks with the planner of this crate, so a query over a CSI
+    built by `noodles-csi` no longer loses reads (stock `query` does).
+
+  * bam-par/io: differences from stock `noodles-bam`.
+    A file that ends inside a BGZF block header (1 to 17 bytes) is an `UnexpectedEof` error;
+    stock reads it as a clean end. Random bytes are `InvalidData` (stock: `InvalidData` or
+    `UnexpectedEof`). After a read error the BGZF reader reports the end of the data until the
+    next seek (stock: it may keep returning errors). `seek_with_index` with a `SeekFrom` that
+    is not `Start` returns `Unsupported` (stock panics). `io::Writer<W>` is generic over the
+    sink `W` (stock: over the BGZF writer); `get_ref`, `get_mut` and `into_inner` return the
+    `ParallelWriter<W>`, and `into_inner().finish()` returns the sink. `Writer::finish` of the
+    `sam::alignment::io::Write` trait seals the file (stock: no-op). A writer that failed is
+    never sealed with an EOF marker on drop.
+    `io::writer::Builder::build_from_path` returns a `Writer<File>` without a `BufWriter`.
+    The `io` builders have no thread setting: build a `bgzf::Reader` with `bgzf::Builder` and
+    use `Reader::from`, or call them inside `ThreadPool::install`. `Reader::query` takes any
+    `BinningIndex` (no `'static` bound), so it plans the chunks of that index and does not
+    repair a CSI from `noodles-csi`. `parallel()` is Unix only (`Unsupported` elsewhere,
+    because reading by position moves the file offset there), and `Unsupported` for an
+    `IndexedReader` that holds an index other than a BAI, a CSI or a `noodles_bam::Index`.
+    `bgzf::Builder::build_from_reader` returns an `io::Result`.
+
 ### Changed
 
   * bam-par/planner: with the default `target_chunk_bytes` and more than one thread, a region

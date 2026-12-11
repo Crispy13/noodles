@@ -522,9 +522,47 @@ struct ContigCache<'a> {
     last: Option<(&'a [u8], usize, usize)>,
 }
 
+/// A borrowed BAI or CSI: what [`query_index_ref`] needs, without owning (or cloning) the index.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum IndexRef<'a> {
+    Bai(&'a bai::Index),
+    Csi(&'a csi::Index),
+}
+
+impl<'a> From<&'a BamIndex> for IndexRef<'a> {
+    #[inline]
+    fn from(index: &'a BamIndex) -> Self {
+        match index {
+            BamIndex::Bai(i) => Self::Bai(i),
+            BamIndex::Csi(i) => Self::Csi(i),
+        }
+    }
+}
+
+impl IndexRef<'_> {
+    /// The index's own `query` (what stock `noodles` runs).
+    fn query(self, ref_id: usize, interval: Interval) -> io::Result<Vec<Chunk>> {
+        match self {
+            Self::Bai(i) => i.query(ref_id, interval),
+            Self::Csi(i) => i.query(ref_id, interval),
+        }
+    }
+}
+
 #[inline]
 pub(crate) fn query_index_fast(
     index: &BamIndex,
+    ref_id: usize,
+    start: Position,
+    end: Position,
+    exclude_unmapped: bool,
+) -> io::Result<Vec<Chunk>> {
+    query_index_ref(index.into(), ref_id, start, end, exclude_unmapped)
+}
+
+/// [`query_index_fast`] over a borrowed BAI or CSI.
+pub(crate) fn query_index_ref(
+    index: IndexRef<'_>,
     ref_id: usize,
     start: Position,
     end: Position,
@@ -538,8 +576,8 @@ pub(crate) fn query_index_fast(
     }
 
     let (min_shift, depth) = match index {
-        BamIndex::Bai(_) => (BAI_LINEAR_SHIFT as u8, 5u8),
-        BamIndex::Csi(csi_idx) => (csi_idx.min_shift(), csi_idx.depth()),
+        IndexRef::Bai(_) => (BAI_LINEAR_SHIFT as u8, 5u8),
+        IndexRef::Csi(csi_idx) => (csi_idx.min_shift(), csi_idx.depth()),
     };
 
     let total_shift = u32::from(min_shift) + 3 * u32::from(depth);
@@ -670,7 +708,7 @@ pub(crate) fn query_index_fast(
 
     let mut out = Vec::new();
     match index {
-        BamIndex::Bai(bai_idx) => {
+        IndexRef::Bai(bai_idx) => {
             let rs = bai_idx.reference_sequences().get(ref_id).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -710,7 +748,7 @@ pub(crate) fn query_index_fast(
                 &mut out,
             );
         }
-        BamIndex::Csi(csi_idx) => {
+        IndexRef::Csi(csi_idx) => {
             let rs = csi_idx.reference_sequences().get(ref_id).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,

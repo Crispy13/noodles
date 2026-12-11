@@ -49,6 +49,8 @@ use crate::{
 
 enum ReaderInput {
     Path(PathBuf),
+    /// An open file, read by position only (it never moves the file offset on Unix).
+    File(Arc<File>),
     Source(Arc<dyn ReadAt>),
 }
 
@@ -56,6 +58,7 @@ impl fmt::Debug for ReaderInput {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Path(path) => f.debug_tuple("Path").field(path).finish(),
+            Self::File(_) => f.debug_tuple("File").finish_non_exhaustive(),
             Self::Source(src) => f
                 .debug_struct("Source")
                 .field("len", &src.len())
@@ -100,6 +103,15 @@ impl ParallelReaderBuilder {
             cancel_token: None,
             progress: None,
         }
+    }
+
+    /// Creates a builder from an open file. The file is read by position, so on Unix the shared
+    /// file offset of `file` (and of every handle cloned from it) never moves. No index is
+    /// discovered, as there is no path: supply [`Self::index`] or [`Self::allow_unindexed`].
+    pub(crate) fn from_file(file: Arc<File>) -> Self {
+        let mut builder = Self::new(PathBuf::new());
+        builder.input = ReaderInput::File(file);
+        builder
     }
 
     /// Creates a builder from a pluggable [`ReadAt`] source (supply `.index(...)` for region queries
@@ -247,6 +259,17 @@ impl ParallelReaderBuilder {
                 };
                 let source = BlockSource::open(file, file_len, self.io_mode)?;
                 (source, file_len, header, header_end, Some(path))
+            }
+            ReaderInput::File(file) => {
+                let file_len = file.metadata()?.len();
+                let source = BlockSource::open(file, file_len, self.io_mode)?;
+                let (header, header_end) = {
+                    let mut bam_reader = bam::io::Reader::new(ReadAtCursor::new(source.clone()));
+                    let header = bam_reader.read_header()?;
+                    let header_end = bam_reader.get_ref().virtual_position();
+                    (header, header_end)
+                };
+                (source, file_len, header, header_end, None)
             }
             ReaderInput::Source(reader) => {
                 let source = BlockSource::from_custom(reader);

@@ -278,9 +278,11 @@
 
 mod admission;
 pub mod aux;
+pub mod bgzf;
 pub mod block_stream;
 pub mod ext;
 pub mod filter;
+pub mod io;
 pub mod multi;
 pub mod ordered;
 mod passthrough;
@@ -297,6 +299,8 @@ pub mod writer;
 mod tests;
 
 pub use noodles_bam as bam;
+// What `use noodles_bam_par as bam;` needs next to `io`: the types and modules of `noodles_bam`.
+pub use noodles_bam::{Index, Record, RecordRef, bai, fs, index, record};
 
 pub use self::{
     aux::{AuxValueRef, find_aux_float, find_aux_int, find_aux_raw, find_aux_str},

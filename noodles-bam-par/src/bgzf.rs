@@ -1,0 +1,988 @@
+//! A BGZF reader that inflates blocks on a thread pool.
+//!
+//! [`Reader`] is a drop-in for [`noodles_bgzf::io::Reader`]. It reads the compressed frames in
+//! order on the calling thread and inflates (and checks the CRC32 of) the next blocks in the
+//! background, so it works for any [`std::io::Read`], also a pipe. With a seekable source it
+//! can be searched by virtual position, which is what region queries need.
+//!
+//! Plug it into [`noodles_bam::io::Reader`] with `From`, or use [`crate::io::Reader`], which
+//! does that for you.
+//!
+//! # Examples
+//!
+//! ```
+//! use std::io::{Read, Write};
+//!
+//! use noodles_bam_par::bgzf;
+//! use noodles_bgzf as stock;
+//!
+//! let mut writer = stock::io::Writer::new(Vec::new());
+//! writer.write_all(b"noodles")?;
+//! let data = writer.finish()?;
+//!
+//! let mut reader = bgzf::Reader::new(&data[..]);
+//! let mut buf = Vec::new();
+//! reader.read_to_end(&mut buf)?;
+//! assert_eq!(buf, b"noodles");
+//! # Ok::<_, std::io::Error>(())
+//! ```
+
+use std::{
+    collections::VecDeque,
+    fmt,
+    fs::File,
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
+    mem,
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+    path::Path,
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+};
+
+use noodles_bgzf::{self as bgzf, VirtualPosition, gzi};
+use noodles_csi::binning_index::index::reference_sequence::bin::Chunk;
+
+use crate::stream_reader::{
+    Bufs, Done, FrameMeta, InFlight, JobResult, inflate_batch, inflate_batch_inline,
+    read_bgzf_frame_into, spawn_catching, wait_pool_job,
+};
+
+/// The largest `ISIZE` of a BGZF block.
+const MAX_BLOCK_ISIZE: usize = 65_536;
+/// Compressed bytes per batch just after opening or seeking.
+const INIT_BATCH_BYTES: usize = 64 * 1024;
+/// The most compressed bytes in one batch.
+const MAX_BATCH_BYTES: usize = 512 * 1024;
+/// The least compressed bytes in one batch when the end of the range is known.
+const MIN_HINT_BATCH_BYTES: usize = 32 * 1024;
+/// The most inflated bytes in one batch (bounds the memory of tiny, highly compressed blocks).
+const MAX_BATCH_OUT_BYTES: usize = 4 * 1024 * 1024;
+/// Buffer of the compressed input, so that a frame needs one `read` call, not two.
+const INPUT_BUF_BYTES: usize = 64 * 1024;
+/// A known range up to this many compressed bytes is inflated on the calling thread.
+const INLINE_SPAN_BYTES: u64 = 128 * 1024;
+/// The deepest read-ahead, in batches.
+const MAX_DEPTH_CAP: usize = 16;
+
+/// The chunk ends of the latest region query, shared with the index that produced them.
+///
+/// A seek to the start of one of them tells the reader how far it may read ahead.
+#[derive(Debug, Default)]
+pub(crate) struct Hints {
+    chunks: Mutex<Vec<Chunk>>,
+}
+
+impl Hints {
+    pub(crate) fn set(&self, chunks: Vec<Chunk>) {
+        *self.chunks.lock().unwrap_or_else(PoisonError::into_inner) = chunks;
+    }
+
+    /// The end of the chunk that starts at `start`, if there is one.
+    fn end_of(&self, start: VirtualPosition) -> Option<VirtualPosition> {
+        let chunks = self.chunks.lock().unwrap_or_else(PoisonError::into_inner);
+        chunks
+            .binary_search_by_key(&start, |c| c.start())
+            .ok()
+            .map(|i| chunks[i].end())
+    }
+}
+
+/// A BGZF reader builder.
+///
+/// # Examples
+///
+/// ```
+/// use noodles_bam_par::bgzf;
+///
+/// let reader = bgzf::Builder::default()
+///     .threads(2)
+///     .verify_crc(true)
+///     .build_from_reader(std::io::empty())?;
+/// # Ok::<_, std::io::Error>(())
+/// ```
+#[derive(Clone, Debug)]
+pub struct Builder {
+    threads: Option<usize>,
+    thread_pool: Option<Arc<rayon::ThreadPool>>,
+    verify_crc: bool,
+    read_ahead_batches: Option<usize>,
+}
+
+impl Default for Builder {
+    fn default() -> Self {
+        Self {
+            threads: None,
+            thread_pool: None,
+            verify_crc: true,
+            read_ahead_batches: None,
+        }
+    }
+}
+
+impl Builder {
+    /// Creates a private thread pool with `threads` workers for this reader.
+    ///
+    /// Without `threads` or [`Self::thread_pool`] the reader uses the current Rayon pool, which
+    /// is the global pool unless the reader is used inside `ThreadPool::install`.
+    pub fn threads(mut self, threads: usize) -> Self {
+        self.threads = Some(threads.max(1));
+        self.thread_pool = None;
+        self
+    }
+
+    /// Uses a shared thread pool.
+    ///
+    /// The reader may be used from a worker of this pool: it then runs pool jobs while it
+    /// waits, instead of blocking.
+    pub fn thread_pool(mut self, pool: Arc<rayon::ThreadPool>) -> Self {
+        self.thread_pool = Some(pool);
+        self.threads = None;
+        self
+    }
+
+    /// Turns the CRC32 check of every block on or off (default: on).
+    pub fn verify_crc(mut self, verify: bool) -> Self {
+        self.verify_crc = verify;
+        self
+    }
+
+    /// Sets the most batches of blocks that are read, inflated or waiting ahead of the caller.
+    ///
+    /// The default is the thread count of the pool plus two (at least 2, at most 16). Each batch
+    /// holds at most 512 KiB of compressed data. The reader starts with one small batch after
+    /// opening and after every seek, and grows to this limit as the data is used.
+    pub fn read_ahead_batches(mut self, n: usize) -> Self {
+        self.read_ahead_batches = Some(n.max(1));
+        self
+    }
+
+    /// Builds a reader of the file at `src`.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::bgzf;
+    /// let reader = bgzf::Builder::default().build_from_path("example.gz")?;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of opening the file or of creating the thread pool.
+    pub fn build_from_path<P>(self, src: P) -> io::Result<Reader<File>>
+    where
+        P: AsRef<Path>,
+    {
+        let file = File::open(src)?;
+        self.build_from_reader(file)
+    }
+
+    /// Builds a reader of `reader`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the private thread pool cannot be created.
+    pub fn build_from_reader<R>(self, reader: R) -> io::Result<Reader<R>>
+    where
+        R: Read,
+    {
+        let pool = match self.thread_pool {
+            Some(pool) => Some(pool),
+            None => match self.threads {
+                Some(n) => Some(Arc::new(
+                    rayon::ThreadPoolBuilder::new()
+                        .num_threads(n)
+                        .build()
+                        .map_err(|e| io::Error::other(format!("rayon thread pool error: {e}")))?,
+                )),
+                None => None,
+            },
+        };
+        let n_threads = pool
+            .as_deref()
+            .map_or_else(
+                rayon::current_num_threads,
+                rayon::ThreadPool::current_num_threads,
+            )
+            .max(1);
+        let max_depth = self
+            .read_ahead_batches
+            .unwrap_or_else(|| (n_threads + 2).clamp(2, MAX_DEPTH_CAP));
+
+        Ok(Reader {
+            inner: BufReader::with_capacity(INPUT_BUF_BYTES, reader),
+            pipe: Pipeline::new(pool, self.verify_crc, max_depth),
+        })
+    }
+}
+
+/// A BGZF reader.
+///
+/// The reader implements [`std::io::Read`], [`std::io::BufRead`] and the BGZF traits
+/// ([`noodles_bgzf::io::Read`], [`noodles_bgzf::io::BufRead`] and, for a seekable source,
+/// [`noodles_bgzf::io::Seek`]), like [`noodles_bgzf::io::Reader`]. It returns the same bytes and
+/// the same [virtual positions](Reader::virtual_position).
+///
+/// The calling thread reads the compressed blocks in order. The blocks are inflated and
+/// checked in groups on a Rayon pool (the current one, or the one set with [`Builder`]), while
+/// the caller uses the data before. The read-ahead is small after opening and after a seek, and
+/// grows as the data is used. It never grows beyond a few MiB per pool thread.
+///
+/// [`BufRead::fill_buf`] returns at most the rest of one block, so virtual positions stay exact.
+///
+/// The compressed source is read through a buffer, and it is read ahead of the caller:
+/// [`Reader::get_mut`] and [`Reader::into_inner`] give a source at an unspecified position.
+///
+/// # Errors
+///
+/// The data before a damaged block is delivered first, then the error (`InvalidData` for a bad
+/// header, size or CRC32, `UnexpectedEof` for a truncated block). A file that ends inside the
+/// header of a block is an error here, where `noodles_bgzf::io::Reader` reports a clean end. After
+/// an error the reader reports the end of the data (it does not repeat the error) until the
+/// next seek.
+///
+/// A panic in a pool job is raised again by the call that waits for it.
+///
+/// # Examples
+///
+/// ```
+/// use std::io::{Read, Write};
+///
+/// use noodles_bam_par::bgzf;
+/// use noodles_bgzf as stock;
+///
+/// let mut writer = stock::io::Writer::new(Vec::new());
+/// writer.write_all(b"noodles")?;
+/// let data = writer.finish()?;
+///
+/// let mut reader = bgzf::Reader::new(&data[..]);
+/// let mut buf = Vec::new();
+/// reader.read_to_end(&mut buf)?;
+/// assert_eq!(buf, b"noodles");
+/// # Ok::<_, std::io::Error>(())
+/// ```
+pub struct Reader<R> {
+    inner: BufReader<R>,
+    pipe: Pipeline,
+}
+
+impl<R> fmt::Debug for Reader<R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Reader")
+            .field("position", &(self.pipe.blk_pos + self.pipe.blk_size))
+            .field("verify_crc", &self.pipe.verify_crc)
+            .field("max_depth", &self.pipe.max_depth)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<R> Reader<R> {
+    /// Returns a reference to the underlying reader.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use std::io;
+    /// use noodles_bam_par::bgzf;
+    /// let reader = bgzf::Reader::new(io::empty());
+    /// let _inner = reader.get_ref();
+    /// ```
+    pub fn get_ref(&self) -> &R {
+        self.inner.get_ref()
+    }
+
+    /// Returns a mutable reference to the underlying reader.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use std::io;
+    /// use noodles_bam_par::bgzf;
+    /// let mut reader = bgzf::Reader::new(io::empty());
+    /// let _inner = reader.get_mut();
+    /// ```
+    pub fn get_mut(&mut self) -> &mut R {
+        // The caller may change the source: a seek must read the block again.
+        self.pipe.same_block_ok = false;
+        self.inner.get_mut()
+    }
+
+    /// Unwraps and returns the underlying reader.
+    ///
+    /// Compressed bytes that were read ahead are lost.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use std::io;
+    /// use noodles_bam_par::bgzf;
+    /// let reader = bgzf::Reader::new(io::empty());
+    /// let _inner = reader.into_inner();
+    /// ```
+    pub fn into_inner(self) -> R {
+        self.inner.into_inner()
+    }
+
+    /// The chunk ends that a region query handed to this reader.
+    pub(crate) fn hints(&self) -> Arc<Hints> {
+        Arc::clone(&self.pipe.hints)
+    }
+
+    /// The pool, if the reader has its own (or a shared) one.
+    pub(crate) fn pool(&self) -> Option<&Arc<rayon::ThreadPool>> {
+        self.pipe.pool.as_ref()
+    }
+
+    /// Whether the CRC32 of every block is checked.
+    pub(crate) fn verifies_crc(&self) -> bool {
+        self.pipe.verify_crc
+    }
+}
+
+impl<R> Reader<R>
+where
+    R: Read,
+{
+    /// Creates a BGZF reader.
+    ///
+    /// It uses the current Rayon pool and checks the CRC32 of every block. Use [`Builder`] for
+    /// other settings.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use std::io;
+    /// use noodles_bam_par::bgzf;
+    /// let reader = bgzf::Reader::new(io::empty());
+    /// ```
+    pub fn new(inner: R) -> Self {
+        Self {
+            inner: BufReader::with_capacity(INPUT_BUF_BYTES, inner),
+            pipe: Pipeline::new(
+                None,
+                true,
+                (rayon::current_num_threads() + 2).clamp(2, MAX_DEPTH_CAP),
+            ),
+        }
+    }
+
+    /// Returns the current position of the stream.
+    ///
+    /// This is the compressed offset of the end of the block read last, like
+    /// [`noodles_bgzf::io::Reader::position`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use std::io;
+    /// use noodles_bam_par::bgzf;
+    /// let reader = bgzf::Reader::new(io::empty());
+    /// assert_eq!(reader.position(), 0);
+    /// ```
+    pub fn position(&self) -> u64 {
+        self.pipe.blk_pos + self.pipe.blk_size
+    }
+
+    /// Returns the current virtual position of the stream.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use std::io;
+    /// use noodles_bam_par::bgzf;
+    /// use noodles_bgzf::VirtualPosition;
+    /// let reader = bgzf::Reader::new(io::empty());
+    /// assert_eq!(reader.virtual_position(), VirtualPosition::from(0));
+    /// ```
+    pub fn virtual_position(&self) -> VirtualPosition {
+        self.pipe.virtual_position()
+    }
+}
+
+impl<R> Reader<R>
+where
+    R: Read + Seek,
+{
+    /// Seeks the stream to the given virtual position.
+    ///
+    /// The block at the compressed position is read and inflated now, and the cursor moves to the
+    /// uncompressed position, like [`noodles_bgzf::io::Reader::seek`]. Read-ahead that was
+    /// queued before is dropped.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use std::io;
+    /// use noodles_bam_par::bgzf;
+    /// use noodles_bgzf::VirtualPosition;
+    /// let mut reader = bgzf::Reader::new(io::Cursor::new(Vec::new()));
+    /// reader.seek(VirtualPosition::MIN)?;
+    /// # Ok::<(), io::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The error of seeking the source, of reading the block (see [`Reader`]), or
+    /// `InvalidInput` if the uncompressed position is past the end of the block.
+    pub fn seek(&mut self, pos: VirtualPosition) -> io::Result<VirtualPosition> {
+        let (cpos, upos) = pos.into();
+
+        // Seeking inside the block that is loaded (region queries do this for every chunk of a
+        // small region) needs no new read: the block is the same bytes.
+        if self.pipe.same_block_ok
+            && !self.pipe.failed
+            && self.pipe.blk_size != 0
+            && self.pipe.blk_pos == cpos
+        {
+            if usize::from(upos) <= self.pipe.data_len {
+                self.pipe.cursor = usize::from(upos);
+                return Ok(pos);
+            }
+            // As after the read of the block: the cursor is at its start.
+            self.pipe.cursor = 0;
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+
+        let hint = self.pipe.hints.end_of(pos);
+        self.pipe.restart(cpos, hint);
+
+        if let Err(e) = self.inner.seek(SeekFrom::Start(cpos)) {
+            self.pipe.failed = true;
+            return Err(e);
+        }
+
+        if let Err(e) = self.pipe.load_next_block(&mut self.inner) {
+            self.pipe.blk_pos = cpos;
+            return Err(e);
+        }
+
+        if usize::from(upos) <= self.pipe.data_len {
+            self.pipe.cursor = usize::from(upos);
+            Ok(pos)
+        } else {
+            Err(io::Error::from(io::ErrorKind::InvalidInput))
+        }
+    }
+
+    /// Seeks the stream to the given uncompressed position.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use std::io;
+    /// use noodles_bam_par::bgzf;
+    /// use noodles_bgzf::gzi;
+    ///
+    /// let mut reader = bgzf::Reader::new(io::Cursor::new(Vec::new()));
+    ///
+    /// let index = gzi::Index::default();
+    /// reader.seek_by_uncompressed_position(&index, 0)?;
+    /// # Ok::<_, io::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Reader::seek`], or the error of the index lookup.
+    pub fn seek_by_uncompressed_position(
+        &mut self,
+        index: &gzi::Index,
+        pos: u64,
+    ) -> io::Result<u64> {
+        let virtual_position = index.query(pos)?;
+        self.seek(virtual_position)?;
+        Ok(pos)
+    }
+}
+
+impl<R> Read for Reader<R>
+where
+    R: Read,
+{
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let Self { inner, pipe } = self;
+        if pipe.cursor >= pipe.data_len {
+            pipe.load_next_block(inner)?;
+        }
+        let src = pipe.available();
+        let n = src.len().min(buf.len());
+        buf[..n].copy_from_slice(&src[..n]);
+        pipe.cursor += n;
+        Ok(n)
+    }
+
+    fn read_exact(&mut self, mut buf: &mut [u8]) -> io::Result<()> {
+        let Self { inner, pipe } = self;
+        loop {
+            let src = pipe.available();
+            if buf.len() <= src.len() {
+                buf.copy_from_slice(&src[..buf.len()]);
+                pipe.cursor += buf.len();
+                return Ok(());
+            }
+            let n = src.len();
+            buf[..n].copy_from_slice(src);
+            buf = &mut buf[n..];
+            pipe.cursor += n;
+            if !pipe.load_next_block(inner)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "failed to fill whole buffer",
+                ));
+            }
+        }
+    }
+}
+
+impl<R> BufRead for Reader<R>
+where
+    R: Read,
+{
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        let Self { inner, pipe } = self;
+        if pipe.cursor >= pipe.data_len {
+            pipe.load_next_block(inner)?;
+        }
+        Ok(pipe.available())
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.pipe.cursor = (self.pipe.cursor + amt).min(self.pipe.data_len);
+    }
+}
+
+impl<R> bgzf::io::Read for Reader<R>
+where
+    R: Read,
+{
+    fn virtual_position(&self) -> VirtualPosition {
+        self.pipe.virtual_position()
+    }
+}
+
+impl<R> bgzf::io::BufRead for Reader<R> where R: Read {}
+
+impl<R> bgzf::io::Seek for Reader<R>
+where
+    R: Read + Seek,
+{
+    fn seek_to_virtual_position(&mut self, pos: VirtualPosition) -> io::Result<VirtualPosition> {
+        self.seek(pos)
+    }
+
+    /// Seeks to an uncompressed position with a GZI index.
+    ///
+    /// Only [`SeekFrom::Start`] is supported. `noodles_bgzf::io::Reader` panics for the other
+    /// variants; this returns `Unsupported`.
+    fn seek_with_index(&mut self, index: &gzi::Index, pos: SeekFrom) -> io::Result<u64> {
+        match pos {
+            SeekFrom::Start(pos) => self.seek_by_uncompressed_position(index, pos),
+            _ => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "only SeekFrom::Start is supported",
+            )),
+        }
+    }
+}
+
+/// Everything of a reader that does not depend on the source type.
+struct Pipeline {
+    pool: Option<Arc<rayon::ThreadPool>>,
+    verify_crc: bool,
+    max_depth: usize,
+    hints: Arc<Hints>,
+
+    /// Compressed offset of the next frame to read from the source.
+    next_c: u64,
+    /// No frame is left to read: end of data, or a frame error (in `pending_err`).
+    source_done: bool,
+    /// The error of reading a frame, with the offset of that frame. It follows every batch that
+    /// was submitted before it.
+    pending_err: Option<(u64, io::Error)>,
+    /// Compressed offset (exclusive) where read-ahead stops: the end of a known range.
+    limit: u64,
+
+    /// Read-ahead: compressed bytes per batch and batches in flight, both grow with use.
+    batch_bytes: usize,
+    depth: usize,
+    popped: usize,
+
+    /// A `Mutex` that is only used through `get_mut`: it keeps the reader `Sync` where `R` is.
+    inflight: Mutex<VecDeque<InFlight>>,
+    /// Set when the queued jobs are stale (a seek, a failure, the drop of the reader).
+    stop: Arc<AtomicBool>,
+    free: Vec<Bufs>,
+
+    /// The batch being consumed, the number of its frames that are usable, the next frame to
+    /// load, and the error that follows the usable frames.
+    cur: Bufs,
+    cur_ok: usize,
+    cur_next: usize,
+    cur_err: Option<(u64, io::Error)>,
+
+    /// The block being consumed, like `noodles_bgzf`'s `Block`: its compressed offset and size
+    /// (0 at the end of the data), and its data `cur.out[data_off..data_off + data_len]` with a
+    /// cursor into it.
+    blk_pos: u64,
+    blk_size: u64,
+    data_off: usize,
+    data_len: usize,
+    cursor: usize,
+
+    /// After an error: the reader reports the end of the data until the next seek.
+    failed: bool,
+    /// The known range is small: its batches are inflated on the calling thread, which costs
+    /// less than handing them to the pool.
+    inline: bool,
+    /// The loaded block can be reused by a seek to its own start (cleared by `get_mut`).
+    same_block_ok: bool,
+}
+
+impl Drop for Pipeline {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Pipeline {
+    fn new(pool: Option<Arc<rayon::ThreadPool>>, verify_crc: bool, max_depth: usize) -> Self {
+        Self {
+            pool,
+            verify_crc,
+            max_depth,
+            hints: Arc::default(),
+            next_c: 0,
+            source_done: false,
+            pending_err: None,
+            limit: u64::MAX,
+            batch_bytes: INIT_BATCH_BYTES,
+            depth: 1,
+            popped: 0,
+            inflight: Mutex::new(VecDeque::new()),
+            stop: Arc::new(AtomicBool::new(false)),
+            free: Vec::new(),
+            cur: Bufs::default(),
+            cur_ok: 0,
+            cur_next: 0,
+            cur_err: None,
+            blk_pos: 0,
+            blk_size: 0,
+            data_off: 0,
+            data_len: 0,
+            cursor: 0,
+            failed: false,
+            same_block_ok: true,
+            inline: false,
+        }
+    }
+
+    fn queue(&mut self) -> &mut VecDeque<InFlight> {
+        self.inflight
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn virtual_position(&self) -> VirtualPosition {
+        let (c, u) = if self.cursor < self.data_len {
+            (self.blk_pos, self.cursor as u16)
+        } else {
+            (self.blk_pos + self.blk_size, 0)
+        };
+        VirtualPosition::new(c, u).unwrap_or(VirtualPosition::MAX)
+    }
+
+    /// The unread rest of the current block.
+    #[inline]
+    fn available(&self) -> &[u8] {
+        &self.cur.out[self.data_off + self.cursor..self.data_off + self.data_len]
+    }
+
+    /// Drops queued work: its jobs are told to stop and their results are never looked at.
+    fn cancel_queued(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.stop = Arc::new(AtomicBool::new(false));
+        self.queue().clear();
+    }
+
+    /// Sets the pipeline up to read from the compressed offset `cpos`, with an optional known
+    /// end of the range to read.
+    fn restart(&mut self, cpos: u64, range_end: Option<VirtualPosition>) {
+        self.cancel_queued();
+        let old = mem::take(&mut self.cur);
+        self.recycle(old);
+        self.cur_ok = 0;
+        self.cur_next = 0;
+        self.cur_err = None;
+        self.pending_err = None;
+        self.source_done = false;
+        self.failed = false;
+        self.same_block_ok = true;
+        self.inline = false;
+        self.next_c = cpos;
+        self.blk_pos = cpos;
+        self.blk_size = 0;
+        self.data_off = 0;
+        self.data_len = 0;
+        self.cursor = 0;
+        self.popped = 0;
+        self.limit = u64::MAX;
+        self.batch_bytes = INIT_BATCH_BYTES;
+        self.depth = 1;
+
+        if let Some(end) = range_end {
+            // The range end is known: read ahead at full depth at once, but not past the end.
+            // A frame at the end offset is only needed if the range reaches into it.
+            let end_c = end.compressed() + u64::from(end.uncompressed() > 0);
+            if end_c > cpos {
+                self.limit = end_c;
+                self.inline = end_c - cpos <= INLINE_SPAN_BYTES;
+                self.depth = self.max_depth;
+                let span = usize::try_from(end_c - cpos).unwrap_or(usize::MAX);
+                self.batch_bytes =
+                    (span / (2 * self.max_depth)).clamp(MIN_HINT_BATCH_BYTES, MAX_BATCH_BYTES);
+            }
+        }
+    }
+
+    fn recycle(&mut self, bufs: Bufs) {
+        if bufs.raw.capacity() != 0 && self.free.len() < self.max_depth + 2 {
+            self.free.push(bufs);
+        }
+    }
+
+    /// Ends the reader's use of its data for good (until the next seek).
+    fn poison(&mut self) {
+        self.cancel_queued();
+        self.failed = true;
+        self.source_done = true;
+        self.pending_err = None;
+        self.cur_err = None;
+        self.cur_ok = 0;
+        self.cur_next = 0;
+        self.data_off = 0;
+        self.data_len = 0;
+        self.cursor = 0;
+        self.blk_pos += self.blk_size;
+        self.blk_size = 0;
+    }
+
+    /// Fails at the frame at compressed offset `at`: the position is that offset, and the reader
+    /// reports the end of the data from now on. Returns the error for the caller to return.
+    fn fail_at(&mut self, at: u64, e: io::Error) -> io::Error {
+        self.poison();
+        self.blk_pos = at;
+        e
+    }
+
+    /// Moves to the next block that has data, like `noodles_bgzf`'s `read_nonempty_block`: empty
+    /// blocks are skipped. Returns `Ok(false)` at the end of the data.
+    fn load_next_block<R: Read>(&mut self, inner: &mut BufReader<R>) -> io::Result<bool> {
+        if self.failed {
+            return Ok(false);
+        }
+        loop {
+            while self.cur_next < self.cur_ok {
+                let f = self.cur.frames[self.cur_next];
+                self.cur_next += 1;
+                self.blk_pos = f.coffset;
+                self.blk_size = f.raw_len as u64;
+                self.data_off = f.out_start;
+                self.data_len = f.out_len;
+                self.cursor = 0;
+                if f.out_len > 0 {
+                    return Ok(true);
+                }
+            }
+            if let Some((at, e)) = self.cur_err.take() {
+                return Err(self.fail_at(at, e));
+            }
+            if !self.next_batch(inner)? {
+                self.blk_pos += self.blk_size;
+                self.blk_size = 0;
+                self.data_off = 0;
+                self.data_len = 0;
+                self.cursor = 0;
+                return Ok(false);
+            }
+        }
+    }
+
+    /// Takes the next inflated batch as the current one. Returns `Ok(false)` if there is none.
+    fn next_batch<R: Read>(&mut self, inner: &mut BufReader<R>) -> io::Result<bool> {
+        let old = mem::take(&mut self.cur);
+        self.recycle(old);
+        self.cur_ok = 0;
+        self.cur_next = 0;
+
+        loop {
+            self.fill_inflight(inner);
+            let Some(inf) = self.queue().pop_front() else {
+                if self.limit != u64::MAX && !self.source_done {
+                    // The range end was only a hint, and the caller reads on.
+                    self.limit = u64::MAX;
+                    self.inline = false;
+                    continue;
+                }
+                if let Some((at, e)) = self.pending_err.take() {
+                    return Err(self.fail_at(at, e));
+                }
+                return Ok(false);
+            };
+
+            // Read-ahead grows once the caller has used a few batches.
+            self.popped += 1;
+            if self.popped > 2 {
+                self.batch_bytes = (self.batch_bytes * 2).min(MAX_BATCH_BYTES);
+                self.depth = (self.depth * 2).min(self.max_depth);
+            }
+            // Refill before waiting, so that reading and inflating overlap.
+            self.fill_inflight(inner);
+
+            let done = match self.wait(&inf) {
+                Ok(d) => d,
+                Err(e) => {
+                    let at = self.blk_pos + self.blk_size;
+                    return Err(self.fail_at(at, e));
+                }
+            };
+            let Done { bufs, result } = done;
+            match result {
+                Ok(()) => self.cur_ok = bufs.frames.len(),
+                Err(failure) => {
+                    // Only the frames before the failing one are usable; nothing after it may
+                    // be delivered.
+                    self.cur_ok = failure.ok_frames;
+                    let at = bufs.frames[failure.ok_frames].coffset;
+                    self.cancel_queued();
+                    self.source_done = true;
+                    self.pending_err = None;
+                    self.cur_err = Some((at, failure.err));
+                }
+            }
+            self.cur = bufs;
+            return Ok(true);
+        }
+    }
+
+    /// Waits for the batch behind `inf`. A panic of the job is raised again here, after the
+    /// reader was poisoned.
+    fn wait(&mut self, inf: &InFlight) -> io::Result<Done> {
+        match wait_pool_job(self.pool.as_deref(), &inf.rx) {
+            Some(Ok(done)) => Ok(done),
+            Some(Err(payload)) => {
+                self.poison();
+                resume_unwind(payload)
+            }
+            None => Err(io::Error::other(
+                "BGZF inflate worker terminated unexpectedly",
+            )),
+        }
+    }
+
+    /// Reads frames and submits batches until `depth` batches are in flight.
+    ///
+    /// A panic of the source's `read` is raised again after the reader was poisoned (the frame
+    /// stream cannot be resumed).
+    fn fill_inflight<R: Read>(&mut self, inner: &mut BufReader<R>) {
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| self.fill_inflight_inner(inner))) {
+            self.poison();
+            resume_unwind(payload);
+        }
+    }
+
+    fn fill_inflight_inner<R: Read>(&mut self, inner: &mut BufReader<R>) {
+        while self.queue().len() < self.depth && !self.source_done && self.next_c < self.limit {
+            let mut bufs = self.free.pop().unwrap_or_default();
+            bufs.raw_len = 0;
+            bufs.frames.clear();
+            let mut out_total = 0usize;
+
+            while bufs.raw_len < self.batch_bytes
+                && out_total < MAX_BATCH_OUT_BYTES
+                && self.next_c < self.limit
+            {
+                let coffset = self.next_c;
+                match read_bgzf_frame_into(inner, &mut bufs.raw, bufs.raw_len, coffset) {
+                    Ok(Some(flen)) => {
+                        let start = bufs.raw_len;
+                        let t = &bufs.raw[start + flen - 4..start + flen];
+                        let isize = u32::from_le_bytes([t[0], t[1], t[2], t[3]]) as usize;
+                        if isize > MAX_BLOCK_ISIZE {
+                            self.pending_err = Some((
+                                coffset,
+                                io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!("invalid BGZF ISIZE {isize} at offset {coffset}"),
+                                ),
+                            ));
+                            self.source_done = true;
+                            break;
+                        }
+                        bufs.frames.push(FrameMeta {
+                            raw_start: start,
+                            raw_len: flen,
+                            coffset,
+                            out_start: out_total,
+                            out_len: isize,
+                        });
+                        bufs.raw_len += flen;
+                        out_total += isize;
+                        self.next_c += flen as u64;
+                    }
+                    Ok(None) => {
+                        self.source_done = true;
+                        break;
+                    }
+                    Err(e) => {
+                        self.pending_err = Some((coffset, e));
+                        self.source_done = true;
+                        break;
+                    }
+                }
+            }
+
+            if bufs.frames.is_empty() {
+                self.free.push(bufs);
+                break;
+            }
+
+            let (tx, rx) = mpsc::channel::<JobResult<Done>>();
+            let verify_crc = self.verify_crc;
+            if self.inline {
+                let result = inflate_batch_inline(&mut bufs, verify_crc);
+                let (comp_bytes, n_frames) = (bufs.raw_len as u64, bufs.frames.len() as u64);
+                let _ = tx.send(Ok(Done { bufs, result }));
+                self.queue().push_back(InFlight {
+                    rx,
+                    comp_bytes,
+                    uncomp_bytes: out_total as u64,
+                    n_frames,
+                });
+                continue;
+            }
+            let stop = Arc::clone(&self.stop);
+            let comp_bytes = bufs.raw_len as u64;
+            let n_frames = bufs.frames.len() as u64;
+            // A panic in the job is carried back through the channel and raised again by `wait`.
+            spawn_catching(self.pool.as_deref(), tx, move || {
+                let mut bufs = bufs;
+                if stop.load(Ordering::Relaxed) {
+                    return Done {
+                        bufs,
+                        result: Ok(()),
+                    };
+                }
+                let result = inflate_batch(&mut bufs, verify_crc);
+                Done { bufs, result }
+            });
+            self.queue().push_back(InFlight {
+                rx,
+                comp_bytes,
+                uncomp_bytes: out_total as u64,
+                n_frames,
+            });
+        }
+    }
+}

@@ -21466,3 +21466,5 @@ mod csi_loffset;
 mod cycle7_batch_b;
 mod cycle7_batch_c;
 mod cycle8_batch_a;
+mod cycle8_bgzf;
+mod cycle8_io;

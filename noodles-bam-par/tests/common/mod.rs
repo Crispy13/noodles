@@ -304,3 +304,41 @@ pub fn stock_read_all_count(path: &std::path::Path) -> io::Result<usize> {
     }
     Ok(count)
 }
+
+/// The BAM bytes of `header` and `records`, written with stock `noodles-bam`.
+pub fn stock_bam_bytes(header: &sam::Header, records: &[RecordBuf]) -> io::Result<Vec<u8>> {
+    let mut writer = Writer::new(Vec::new());
+    writer.write_header(header)?;
+    for rec in records {
+        writer.write_alignment_record(header, rec)?;
+    }
+    writer.into_inner().finish()
+}
+
+/// A BAI or CSI of `raw_bam`, built with the indexer of this workspace.
+pub fn stock_index_of(raw_bam: &[u8], format: IndexFormat) -> io::Result<noodles_bam::Index> {
+    let mut reader = noodles_bam::io::Reader::new(Cursor::new(raw_bam));
+    let hdr = reader.read_header()?;
+    let mut indexer = BamIndexer::builder()
+        .set_format(format)
+        .build()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let mut chunk_start = reader.get_ref().virtual_position();
+    let mut record = Record::default();
+    while reader.read_record(&mut record)? != 0 {
+        let chunk_end = reader.get_ref().virtual_position();
+        let ctx = match (
+            record.reference_sequence_id().transpose()?,
+            record.alignment_start().transpose()?,
+            record.alignment_end().transpose()?,
+        ) {
+            (Some(id), Some(s), Some(e)) => Some((id, s, e, !record.flags().is_unmapped())),
+            _ => None,
+        };
+        indexer
+            .add_record(ctx, Chunk::new(chunk_start, chunk_end))
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        chunk_start = chunk_end;
+    }
+    Ok(indexer.build(hdr.reference_sequences().len()))
+}
