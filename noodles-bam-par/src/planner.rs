@@ -723,6 +723,18 @@ pub(crate) fn query_index_fast(
             }
             let linear = rs.index();
             let mut min_off = linear.min_offset(min_shift, depth, start);
+            // `noodles-csi` stores for every bin the smallest chunk start of the records placed in
+            // the bin's own subtree. The CSI spec (and htslib) store the first record that
+            // OVERLAPS the bin's first window, which also covers a read that starts in an earlier
+            // leaf and lives in an ancestor bin. With a noodles-style value such a read lies
+            // before `min_off` and would be cut. `MIN` is always correct (the bin list already
+            // restricts the chunks), so only trust `min_off` when the index shows it was built the
+            // spec way.
+            if min_off > VirtualPosition::MIN
+                && !csi_offsets_cover_overlaps(rs, depth, beg0 >> min_shift)
+            {
+                min_off = VirtualPosition::MIN;
+            }
             // htslib (and other writers) derive the per-bin linear offsets from MAPPED reads only,
             // so a placed-unmapped read that precedes the first mapped read of its window lies
             // before `min_off`. Like the BAI branch, back off to the nearest earlier window with a
@@ -763,6 +775,87 @@ pub(crate) fn query_index_fast(
     }
 
     Ok(merge_bgzf_chunks(out, 0))
+}
+
+/// Most leaves [`csi_offsets_cover_overlaps`] looks at near the query.
+const CSI_LOFFSET_PROBE_LEAVES: usize = 64;
+/// Most bins, and of them most leaves, [`csi_offsets_cover_overlaps`] looks at in the whole
+/// contig when the leaves near the query show nothing.
+const CSI_LOFFSET_SCAN_BINS: usize = 256;
+const CSI_LOFFSET_SCAN_LEAVES: usize = 64;
+
+/// Whether the per-bin `loffset`s of `rs` follow the CSI spec: the offset of the first record that
+/// overlaps the bin's first window, not merely the first record placed in the bin's subtree.
+///
+/// Evidence is a leaf bin that is present with chunks and whose `loffset` is strictly smaller than
+/// the smallest chunk start of that same leaf: a read from an earlier leaf reaches into it. htslib
+/// indexes have this for any leaf entered from the left. `noodles-csi` never produces it, because
+/// a leaf that is still present only holds its own records (`optimize` moves small bins into their
+/// parents, never the other way round), so its `loffset` equals its smallest chunk start. A zero
+/// `loffset` is no evidence (the noodles writer writes zero for a missing one).
+///
+/// Looks at no more than [`CSI_LOFFSET_PROBE_LEAVES`] leaves, `first_leaf` first and then
+/// alternating outwards, and stops at the first evidence. Where there are no bins near the query
+/// (a coverage gap) it then looks at the leaves among the first [`CSI_LOFFSET_SCAN_BINS`] bins of
+/// the contig (at most [`CSI_LOFFSET_SCAN_LEAVES`] of them): one tool built the whole index, so
+/// evidence anywhere is enough. `false` costs nothing but reading a few more blocks, see
+/// `query_index_fast`.
+pub(crate) fn csi_offsets_cover_overlaps(
+    rs: &csi::binning_index::index::ReferenceSequence<
+        csi::binning_index::index::reference_sequence::index::BinnedIndex,
+    >,
+    depth: u8,
+    first_leaf: usize,
+) -> bool {
+    let (Some(leaf_base), Some(leaf_count)) = (
+        csi_leaf_first_bin(depth),
+        1usize.checked_shl(u32::from(depth) * 3),
+    ) else {
+        return false;
+    };
+    let bins = rs.bins();
+    let index = rs.index();
+    if bins.is_empty() || index.is_empty() {
+        return false;
+    }
+    let first_leaf = first_leaf.min(leaf_count - 1);
+    let shows_spec_offsets = |id: usize| {
+        let (Some(bin), Some(&loffset)) = (bins.get(&id), index.get(&id)) else {
+            return false;
+        };
+        loffset > VirtualPosition::MIN
+            && bin
+                .chunks()
+                .iter()
+                .map(|c| c.start())
+                .min()
+                .is_some_and(|s| loffset < s)
+    };
+
+    let mut probed = 0usize;
+    let mut step = 0usize;
+    while probed < CSI_LOFFSET_PROBE_LEAVES {
+        let lo = first_leaf.checked_sub(step);
+        let hi = first_leaf.checked_add(step).filter(|&h| h < leaf_count);
+        if lo.is_none() && hi.is_none() {
+            break;
+        }
+        for leaf in [hi, lo.filter(|_| step > 0)].into_iter().flatten() {
+            if probed == CSI_LOFFSET_PROBE_LEAVES {
+                break;
+            }
+            probed += 1;
+            if shows_spec_offsets(leaf_base + leaf) {
+                return true;
+            }
+        }
+        step += 1;
+    }
+    bins.keys()
+        .take(CSI_LOFFSET_SCAN_BINS)
+        .filter(|&&id| id >= leaf_base && id - leaf_base < leaf_count)
+        .take(CSI_LOFFSET_SCAN_LEAVES)
+        .any(|&id| shows_spec_offsets(id))
 }
 
 #[inline]
@@ -834,6 +927,40 @@ fn schedule_tasks_hybrid<T>(
         .count()
 }
 
+/// Slack, in compressed bytes, that [`tile_compressed_span`] allows between the span of a CSI
+/// tile's chunks and the bytes they hold.
+const CSI_SPAN_SLACK_BYTES: u64 = 1 << 20;
+
+/// Compressed `(min, effective end)` of a tile's chunks (sorted, non-empty), used to order and
+/// merge tiles.
+///
+/// BAI chunks all start at or after the window's linear offset, so the span and the bytes of the
+/// chunks agree. A CSI whose `loffset`s do not cover overlapping reads (every `noodles-csi` one,
+/// see `csi_offsets_cover_overlaps`) is queried from `VirtualPosition::MIN`, and a chunk of a high
+/// bin can then lie far before the region. Such a chunk is real work but says nothing about where
+/// the tile sits, so the start is not allowed to be more than the chunk bytes plus a slack before
+/// the end. Spans that already agree with the bytes (and every BAI) are unchanged.
+pub(crate) fn tile_compressed_span(
+    index: &BamIndex,
+    ref_id: usize,
+    end: Position,
+    chunks: &[Chunk],
+) -> Option<(u64, u64)> {
+    let min_c = chunks.iter().map(|c| c.start().compressed()).min()?;
+    let max_c = chunks
+        .iter()
+        .map(|c| c.end().compressed())
+        .max()
+        .unwrap_or(min_c);
+    let eff_end_c = effective_compressed_end(index, ref_id, end, min_c, max_c);
+    if matches!(index, BamIndex::Bai(_)) {
+        return Some((min_c, eff_end_c));
+    }
+    let bytes = sum_chunk_comp_bytes(chunks);
+    let min_c = min_c.max(eff_end_c.saturating_sub(bytes.saturating_add(CSI_SPAN_SLACK_BYTES)));
+    Some((min_c, eff_end_c))
+}
+
 #[inline]
 fn make_raw_tile_from_chunks(
     index: &BamIndex,
@@ -859,17 +986,7 @@ fn make_raw_tile_from_chunks(
         }
         return None;
     }
-    let min_c = bgzf_chunks
-        .iter()
-        .map(|c| c.start().compressed())
-        .min()
-        .unwrap_or(0);
-    let max_c = bgzf_chunks
-        .iter()
-        .map(|c| c.end().compressed())
-        .max()
-        .unwrap_or(min_c);
-    let eff_end_c = effective_compressed_end(index, ref_id, end, min_c, max_c);
+    let (min_c, eff_end_c) = tile_compressed_span(index, ref_id, end, &bgzf_chunks)?;
     Some(RawTile {
         ref_id,
         start,
@@ -882,12 +999,14 @@ fn make_raw_tile_from_chunks(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_tiles_for_single(
     index: &BamIndex,
     ref_id: usize,
     bounds: (Position, Position),
     original_index: usize,
     target_bytes: u64,
+    pts: Option<BinPoints>,
     exclude_unmapped: bool,
     out: &mut Vec<RawTile>,
 ) -> io::Result<()> {
@@ -914,7 +1033,7 @@ fn build_tiles_for_single(
         return Ok(());
     }
     let sub_intervals =
-        split_interval_by_index_bytes(index, ref_id, start, end, target_bytes, None, 0)?;
+        split_interval_by_index_bytes(index, ref_id, start, end, target_bytes, None, 0, pts)?;
     for (sub_idx, (sub_start, sub_end)) in sub_intervals.into_iter().enumerate() {
         let chunks = query_index_fast(index, ref_id, sub_start, sub_end, exclude_unmapped)?;
         let dedup_start = if sub_idx > 0 { Some(sub_start) } else { None };
@@ -941,7 +1060,7 @@ fn build_tiles_for_single(
 fn coalesce_raw_tiles(
     mut tiles: Vec<RawTile>,
     cfg: PlanConfig,
-    target_bytes: u64,
+    split_target_bytes: u64,
     min_parallel_tasks: Option<usize>,
 ) -> (Vec<RegionTask>, usize, SiteQueries) {
     tiles.sort_by(|a, b| {
@@ -977,16 +1096,15 @@ fn coalesce_raw_tiles(
         }
     }
 
-    let eff_target = match min_parallel_tasks {
-        Some(min_tasks)
-            if min_tasks > 1
-                && cfg.target_chunk_bytes == PlanConfig::default().target_chunk_bytes
-                && total_est_bytes > 0 =>
-        {
-            target_bytes.min((total_est_bytes / min_tasks as u64).max(512 * 1024))
-        }
-        _ => target_bytes,
-    };
+    // Never merge past the target the tiles were split at, or the pieces of one split region
+    // would be glued back together.
+    let eff_target = adaptive_target_bytes(
+        &cfg,
+        total_est_bytes,
+        min_parallel_tasks,
+        MIN_COALESCE_TARGET_BYTES,
+    )
+    .min(split_target_bytes);
 
     let mut tasks = Vec::new();
     let mut task_queries: SiteQueries = Vec::new();
@@ -1149,7 +1267,47 @@ enum TileWork {
         start: Position,
         end: Position,
         original_index: usize,
+        /// Leaf points of the interval, if [`plan_split_target`] already collected them.
+        pts: Option<BinPoints>,
     },
+}
+
+/// Chooses the byte target at which the multi-leaf intervals of `work` are split (see
+/// [`adaptive_target_bytes`]) and keeps the leaf points it had to read, so splitting does not
+/// read them again. Without adaptive sizing (explicit target, one thread, no multi-leaf
+/// interval) nothing is read and the configured target is returned.
+fn plan_split_target(
+    index: &BamIndex,
+    cfg: &PlanConfig,
+    work: &mut [TileWork],
+    min_parallel_tasks: Option<usize>,
+) -> u64 {
+    if !adaptive_target_allowed(cfg, min_parallel_tasks) {
+        return cfg.target_chunk_bytes.max(1);
+    }
+    let collect = |item: &mut TileWork| -> u64 {
+        match item {
+            TileWork::MultiBin {
+                ref_id,
+                start,
+                end,
+                pts,
+                ..
+            } => {
+                let (_, p) = collect_bin_compressed_points(index, *ref_id, start.get(), end.get());
+                let bytes = points_comp_bytes(&p);
+                *pts = Some(p);
+                bytes
+            }
+            TileWork::SingleBinGroup { .. } => 0,
+        }
+    };
+    let total: u64 = if work.len() >= 64 {
+        work.par_iter_mut().map(collect).sum()
+    } else {
+        work.iter_mut().map(collect).sum()
+    };
+    adaptive_target_bytes(cfg, total, min_parallel_tasks, MIN_ADAPTIVE_TARGET_BYTES)
 }
 
 fn build_tile_work_items(
@@ -1210,6 +1368,7 @@ fn build_tile_work_items(
                 start,
                 end,
                 original_index: orig_idx,
+                pts: None,
             });
             i += 1;
         }
@@ -1334,9 +1493,9 @@ pub(crate) fn plan_regions_with_filter(
             .then_with(|| a.3.cmp(&b.3))
     });
 
-    let target_bytes = cfg.target_chunk_bytes.max(1);
     let shift = index_shift(index);
-    let work = build_tile_work_items(&resolved, shift);
+    let mut work = build_tile_work_items(&resolved, shift);
+    let target_bytes = plan_split_target(index, &cfg, &mut work, min_parallel_tasks);
 
     let run_item = |item: TileWork| -> io::Result<Vec<RawTile>> {
         match item {
@@ -1359,6 +1518,7 @@ pub(crate) fn plan_regions_with_filter(
                 start,
                 end,
                 original_index,
+                pts,
             } => {
                 let mut local = Vec::new();
                 build_tiles_for_single(
@@ -1367,6 +1527,7 @@ pub(crate) fn plan_regions_with_filter(
                     (start, end),
                     original_index,
                     target_bytes,
+                    pts,
                     exclude_unmapped,
                     &mut local,
                 )?;
@@ -1484,9 +1645,9 @@ fn plan_sites_impl(
         merged.push((ref_id, start, end, 0));
     }
 
-    let target_bytes = cfg.target_chunk_bytes.max(1);
     let shift = index_shift(index);
-    let work = build_tile_work_items(&merged, shift);
+    let mut work = build_tile_work_items(&merged, shift);
+    let target_bytes = plan_split_target(index, &cfg, &mut work, min_parallel_tasks);
 
     let run_item = |item: TileWork| -> io::Result<Vec<RawTile>> {
         match item {
@@ -1505,7 +1666,11 @@ fn plan_sites_impl(
                 include_empty,
             ),
             TileWork::MultiBin {
-                ref_id, start, end, ..
+                ref_id,
+                start,
+                end,
+                pts,
+                ..
             } => {
                 let subs = split_interval_by_index_bytes(
                     index,
@@ -1515,6 +1680,7 @@ fn plan_sites_impl(
                     target_bytes,
                     None,
                     split_offset_bp,
+                    pts,
                 )?;
                 let mut local = Vec::with_capacity(subs.len());
                 for (s, e) in subs {
@@ -1574,7 +1740,7 @@ pub fn plan_windows(
     regions: Option<&[Region]>,
     cfg: PlanConfig,
 ) -> io::Result<Vec<WindowTask>> {
-    plan_windows_all(header, index, regions, cfg, false, false).map(|(windows, _)| windows)
+    plan_windows_all(header, index, regions, cfg, false, false, None).map(|(windows, _)| windows)
 }
 
 pub(crate) fn plan_windows_all(
@@ -1584,6 +1750,7 @@ pub(crate) fn plan_windows_all(
     cfg: PlanConfig,
     include_empty: bool,
     exclude_unmapped: bool,
+    min_parallel_tasks: Option<usize>,
 ) -> io::Result<(Vec<WindowTask>, usize)> {
     plan_windows_all_snapped(
         header,
@@ -1592,6 +1759,7 @@ pub(crate) fn plan_windows_all(
         cfg,
         include_empty,
         exclude_unmapped,
+        min_parallel_tasks,
         0,
     )
 }
@@ -1613,6 +1781,7 @@ pub(crate) fn plan_windows_for_pileup(
     cfg: PlanConfig,
     include_empty: bool,
     exclude_unmapped: bool,
+    min_parallel_tasks: Option<usize>,
 ) -> io::Result<(Vec<WindowTask>, usize)> {
     plan_windows_all_snapped(
         header,
@@ -1621,10 +1790,12 @@ pub(crate) fn plan_windows_for_pileup(
         cfg,
         include_empty,
         exclude_unmapped,
+        min_parallel_tasks,
         PILEUP_SPLIT_OFFSET_BP,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_windows_all_snapped(
     header: &sam::Header,
     index: &BamIndex,
@@ -1632,6 +1803,7 @@ fn plan_windows_all_snapped(
     cfg: PlanConfig,
     include_empty: bool,
     exclude_unmapped: bool,
+    min_parallel_tasks: Option<usize>,
     split_offset_bp: usize,
 ) -> io::Result<(Vec<WindowTask>, usize)> {
     let mut resolved: Vec<(usize, Position, Position, usize)> = match regions {
@@ -1673,8 +1845,43 @@ fn plan_windows_all_snapped(
         merged_spans.push((ref_id, start, end, contig_len));
     }
 
-    let target_bytes = cfg.target_chunk_bytes.max(1);
     let shift = index_shift(index);
+    let one_window = |span_start: Position, span_end: Position| {
+        cfg.max_window_bp.is_none()
+            && ((span_start.get().saturating_sub(1)) >> shift)
+                == ((span_end.get().saturating_sub(1)) >> shift)
+    };
+    // Leaf points of the spans that get split, read once for the byte estimate and the split.
+    let mut span_points: Vec<Option<BinPoints>> = vec![None; merged_spans.len()];
+    let target_bytes = if adaptive_target_allowed(&cfg, min_parallel_tasks) {
+        let collect =
+            |(span, slot): (&(usize, Position, Position, usize), &mut Option<BinPoints>)| {
+                let &(ref_id, start, end, _) = span;
+                if one_window(start, end) {
+                    return 0;
+                }
+                let (_, pts) = collect_bin_compressed_points(index, ref_id, start.get(), end.get());
+                let bytes = points_comp_bytes(&pts);
+                *slot = Some(pts);
+                bytes
+            };
+        let total: u64 = if merged_spans.len() >= 64 {
+            merged_spans
+                .par_iter()
+                .zip(span_points.par_iter_mut())
+                .map(collect)
+                .sum()
+        } else {
+            merged_spans
+                .iter()
+                .zip(span_points.iter_mut())
+                .map(collect)
+                .sum()
+        };
+        adaptive_target_bytes(&cfg, total, min_parallel_tasks, MIN_ADAPTIVE_TARGET_BYTES)
+    } else {
+        cfg.target_chunk_bytes.max(1)
+    };
     let build_one_window = |ref_id: usize,
                             emit_start: Position,
                             emit_end: Position,
@@ -1713,17 +1920,12 @@ fn plan_windows_all_snapped(
         }))
     };
 
-    let build_span_windows = |(ref_id, span_start, span_end, contig_len): (
-        usize,
-        Position,
-        Position,
-        usize,
+    let build_span_windows = |((ref_id, span_start, span_end, contig_len), pts): (
+        (usize, Position, Position, usize),
+        Option<BinPoints>,
     )|
      -> io::Result<Vec<WindowTask>> {
-        if cfg.max_window_bp.is_none()
-            && ((span_start.get().saturating_sub(1)) >> shift)
-                == ((span_end.get().saturating_sub(1)) >> shift)
-        {
+        if one_window(span_start, span_end) {
             return match build_one_window(ref_id, span_start, span_end, contig_len)? {
                 Some(w) => Ok(vec![w]),
                 None => Ok(Vec::new()),
@@ -1738,6 +1940,7 @@ fn plan_windows_all_snapped(
             target_bytes,
             cfg.max_window_bp,
             split_offset_bp,
+            pts,
         )? {
             if let Some(w) = build_one_window(ref_id, emit_start, emit_end, contig_len)? {
                 local.push(w);
@@ -1748,14 +1951,14 @@ fn plan_windows_all_snapped(
 
     let mut windows: Vec<WindowTask> = if merged_spans.len() >= 64 {
         let per_span = merged_spans
-            .par_iter()
-            .copied()
+            .into_par_iter()
+            .zip(span_points)
             .map(build_span_windows)
             .collect::<io::Result<Vec<_>>>()?;
         per_span.into_iter().flatten().collect()
     } else {
         let mut out = Vec::with_capacity(merged_spans.len());
-        for span in merged_spans {
+        for span in merged_spans.into_iter().zip(span_points) {
             out.extend(build_span_windows(span)?);
         }
         out
@@ -1951,6 +2154,59 @@ pub(crate) fn push_capped_range(
     Ok(())
 }
 
+/// Per-leaf compressed offsets of an interval, as returned by [`collect_bin_compressed_points`].
+pub(crate) type BinPoints = Vec<(usize, u64)>;
+
+/// Smallest split target the adaptive rule may choose.
+///
+/// Below this a tile is dominated by per-task overhead (checking out a stream, one index query,
+/// a BGZF seek and a cold decompression start), so more tasks stop paying off.
+pub(crate) const MIN_ADAPTIVE_TARGET_BYTES: u64 = 256 * 1024;
+
+/// Floor used when merging small tiles of region lists (see `coalesce_raw_tiles`): coarser than
+/// [`MIN_ADAPTIVE_TARGET_BYTES`] because lists of many regions already offer parallelism.
+pub(crate) const MIN_COALESCE_TARGET_BYTES: u64 = 512 * 1024;
+
+/// Whether `cfg` and the thread-derived task count allow shrinking the chunk target. Only the
+/// default target counts as "not set by the user", and a single thread has nothing to balance.
+#[inline]
+pub(crate) fn adaptive_target_allowed(cfg: &PlanConfig, min_parallel_tasks: Option<usize>) -> bool {
+    min_parallel_tasks.is_some_and(|m| m > 1)
+        && cfg.target_chunk_bytes == PlanConfig::default().target_chunk_bytes
+}
+
+/// The chunk target for splitting (and merging) `total_bytes` of compressed data so that about
+/// `min_parallel_tasks` tasks exist: `target.min((total / min_tasks).max(floor))`. Unchanged
+/// when [`adaptive_target_allowed`] is false or `total_bytes` is 0. Input of at least
+/// `min_parallel_tasks * target` bytes keeps the configured target.
+#[inline]
+pub(crate) fn adaptive_target_bytes(
+    cfg: &PlanConfig,
+    total_bytes: u64,
+    min_parallel_tasks: Option<usize>,
+    floor_bytes: u64,
+) -> u64 {
+    let target = cfg.target_chunk_bytes.max(1);
+    match min_parallel_tasks {
+        Some(min_tasks) if adaptive_target_allowed(cfg, min_parallel_tasks) && total_bytes > 0 => {
+            target.min((total_bytes / min_tasks as u64).max(floor_bytes))
+        }
+        _ => target,
+    }
+}
+
+/// Compressed bytes spanned by an interval's leaf points.
+#[inline]
+pub(crate) fn points_comp_bytes(pts: &[(usize, u64)]) -> u64 {
+    match (pts.first(), pts.last()) {
+        (Some(&(_, first)), Some(&(_, last))) => last.saturating_sub(first),
+        _ => 0,
+    }
+}
+
+/// Splits `start..=end` into pieces of about `target_bytes` compressed bytes. `pts` are the
+/// interval's [`collect_bin_compressed_points`] if the caller already has them.
+#[allow(clippy::too_many_arguments)]
 fn split_interval_by_index_bytes(
     index: &BamIndex,
     ref_id: usize,
@@ -1959,6 +2215,7 @@ fn split_interval_by_index_bytes(
     target_bytes: u64,
     max_window_bp: Option<usize>,
     split_offset_bp: usize,
+    pts: Option<BinPoints>,
 ) -> io::Result<Vec<(Position, Position)>> {
     let start_bp = start.get();
     let end_bp = end.get();
@@ -1969,7 +2226,10 @@ fn split_interval_by_index_bytes(
         return Ok(vec![(start, end)]);
     }
 
-    let (_, pts) = collect_bin_compressed_points(index, ref_id, start_bp, end_bp);
+    let pts = match pts {
+        Some(pts) => pts,
+        None => collect_bin_compressed_points(index, ref_id, start_bp, end_bp).1,
+    };
     if pts.is_empty() {
         let mut out = Vec::new();
         push_capped_range(&mut out, start_bp, end_bp, max_window_bp)?;

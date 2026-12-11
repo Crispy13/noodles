@@ -4,6 +4,19 @@
 
 ### Changed
 
+  * bam-par/planner: with the default `target_chunk_bytes` and more than one thread, a region
+    that is split (one region, a few large ones, or the windows of `par_windows*`,
+    `par_depth*` and the pileup APIs, also in `MultiBamReader`) now uses the chunk target
+    `4 MiB.min((compressed bytes of the region / (2 x threads)).max(256 KiB))` for splitting
+    and for merging, instead of always splitting at 4 MiB. A 1 Mbp query on 12 threads is no
+    longer cut into one or two tasks. Input of at least `2 x threads x 4 MiB` keeps the old
+    plan, as do an explicit target, one thread, regions inside one index leaf, and the free
+    functions `plan_regions`, `plan_windows` and `plan_regions_for_sites` (they have no thread
+    count). `ParallelReader::plan_*` show the new plan. Records, order, depth and pileup columns
+    are unchanged; only the number of per-task and per-window parts returned by `par_*` calls
+    (`par_query_fold`, `par_windows`, `par_depth_windows`, `pileup(..).windows`, ...) can grow.
+    `MultiBamReader` also stops adapting its site-task target for a single thread.
+
   * bam-par/pileup: `PileupConfig::min_base_quality` treats a missing quality (`0xFF`, a
     record without `QUAL`) as passing every threshold, like `record.qual()[qpos] >= min`
     with `rust-htslib` (neither `htslib` nor `noodles` filter by base quality). Before, such
@@ -162,6 +175,17 @@
     (was 32) and releases spill buffers larger than 1 MiB.
 
 ### Fixed
+
+  * bam-par/planner: regions, windows, `par_depth` and the pileup APIs no longer lose reads
+    over a CSI built by `noodles-csi`. That crate stores, per bin, the first record of the
+    bin's own subtree, not the first record that overlaps the bin's first window. A read that
+    starts in an earlier leaf and sits in a higher bin was before that offset and was cut off at
+    every window or region start inside the leaf it reaches into. Now the offsets of a CSI are
+    used only when a leaf near the query, or one of the first leaf bins of the contig, shows
+    spec-style (htslib) offsets; else the chunks of the ancestor bins are read from their
+    start, which makes tiny queries over a noodles-built CSI about 1.6x slower. BAI and
+    htslib-built CSI plans and chunks are unchanged. Tiles of a CSI also no
+    longer span from an early chunk of a high bin when they are ordered and merged.
 
   * bam-par/pileup: a cancelled pileup no longer emits columns built from the reads read
     before the cancellation. After a `CancelToken` fired, the end-of-stream flush of window

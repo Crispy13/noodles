@@ -7,7 +7,7 @@
 
 ## Index (upstream)
 
-- **`noodles-csi` `BinnedIndex` sets each bin's `loffset` from the bin's own subtree**, not from the first overlapping record (CSI spec, htslib). Queries on noodles-built CSIs can miss long reads that sit in higher bins. Confirmed with real htslib: `fetch` over a noodles-built CSI loses reads in 78 of 400 random windows that a htslib-built BAI/CSI returns, and the pileup APIs inherit the loss. Report upstream; it cannot be fixed in this crate (htslib-built CSIs and noodles-built BAIs are fine).
+- **`noodles-csi` `BinnedIndex` sets each bin's `loffset` from the bin's own subtree**, not from the first record overlapping the bin's first window (CSI spec, htslib). Its own `query` is still affected: it can miss long reads that sit in higher bins (confirmed with real htslib: 78 of 400 random windows lost). This crate works around it: `query_index_fast` ignores the `loffset`s of a CSI that shows no spec-style `loffset` in the leaves near the query or among the first leaf bins of the contig (`csi_offsets_cover_overlaps`) and reads the chunks of the ancestor bins from their start. That costs extra blocks on deep data; a spec-style (htslib) CSI or a BAI avoids it. Still report upstream.
 
 ## Pileup
 

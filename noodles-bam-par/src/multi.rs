@@ -4,7 +4,7 @@ use std::{
     collections::HashMap,
     io,
     ops::ControlFlow,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
 use bstr::{BStr, BString};
@@ -14,7 +14,7 @@ use noodles_csi::binning_index::index::reference_sequence::bin::Chunk;
 use rayon::prelude::*;
 
 use crate::{
-    RawRecord,
+    PlanConfig, RawRecord,
     admission::{Admission, Complete, Verdict},
     block_stream::BlockStream,
     ordered::run_ordered_bounded,
@@ -23,13 +23,39 @@ use crate::{
         normalize_intervals, read_ref_span, return_local_pileup_engine,
     },
     planner::{
-        PILEUP_SPLIT_OFFSET_BP, collect_bin_compressed_points, effective_compressed_end,
-        index_shift, leaf_end, leaf_floor, merge_bgzf_chunks, pos_or_err, push_capped_range,
-        query_index_fast, resolve_regions_parallel, sum_chunk_comp_bytes,
+        MIN_ADAPTIVE_TARGET_BYTES, MIN_COALESCE_TARGET_BYTES, PILEUP_SPLIT_OFFSET_BP,
+        adaptive_target_allowed, adaptive_target_bytes, collect_bin_compressed_points,
+        effective_compressed_end, index_shift, leaf_end, leaf_floor, merge_bgzf_chunks, pos_or_err,
+        push_capped_range, query_index_fast, resolve_regions_parallel, sum_chunk_comp_bytes,
+        tile_compressed_span,
     },
     progress::{CancelToken, CancelWatch},
     reader::{ParallelReader, chunk_readahead_hint, parse_raw_ref_and_pos},
 };
+
+/// Joint `(common_bin_idx, bam_i, coffset)` index events of an interval across all BAMs.
+type Events = Vec<(usize, usize, u64)>;
+
+/// A contig's per-BAM reference ids plus a 1-based inclusive interval to split.
+type SplitItem<'a> = (&'a [Option<usize>], Position, Position);
+
+/// One merged span of `plan_windows_in_order_impl`: contig id and name, bounds, contig length.
+type MergedSpan = (usize, BString, Position, Position, usize);
+
+/// Compressed bytes spanned by `events`, summed over BAMs (events are sorted by bin, and offsets
+/// grow with the bin within one BAM).
+fn events_comp_bytes(events: &[(usize, usize, u64)]) -> u64 {
+    let mut range: Vec<Option<(u64, u64)>> = Vec::new();
+    for &(_, bam_i, coff) in events {
+        if range.len() <= bam_i {
+            range.resize(bam_i + 1, None);
+        }
+        let (lo, hi) = range[bam_i].get_or_insert((coff, coff));
+        *lo = (*lo).min(coff);
+        *hi = (*hi).max(coff);
+    }
+    range.iter().flatten().map(|&(lo, hi)| hi - lo).sum()
+}
 
 /// Per-BAM slice of chunks and resolved reference sequence ID for one [`MultiWindowTask`].
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -271,6 +297,82 @@ impl MultiBamReader {
         self.plan_windows_in_order_impl(regions, include_empty, PILEUP_SPLIT_OFFSET_BP)
     }
 
+    /// Task count the planner aims for (`2 x threads`), `None` for a single thread.
+    fn adaptive_min_tasks(&self) -> Option<usize> {
+        let threads = self.worker_count(usize::MAX);
+        (threads > 1).then_some(threads.saturating_mul(2))
+    }
+
+    /// Joint `(common_bin_idx, bam_i, coffset)` events of `start..=end` across all BAMs, sorted
+    /// and deduplicated per bin and BAM.
+    fn collect_events(
+        &self,
+        per_bam_tids: &[Option<usize>],
+        common_shift: usize,
+        start: Position,
+        end: Position,
+    ) -> Events {
+        let mut events: Events = Vec::new();
+        for (bam_i, (reader, &tid_opt)) in self.readers.iter().zip(per_bam_tids).enumerate() {
+            let Some(tid) = tid_opt else { continue };
+            let Some(idx) = reader.index_arc() else {
+                continue;
+            };
+            let (shift, pts) = collect_bin_compressed_points(idx, tid, start.get(), end.get());
+            let shift_diff = common_shift.saturating_sub(shift);
+            for (bin_idx, coff) in pts {
+                events.push((bin_idx >> shift_diff, bam_i, coff));
+            }
+        }
+        events.sort_unstable();
+        events.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+        events
+    }
+
+    /// Chooses the byte target at which the multi-leaf `items` are split (see
+    /// [`adaptive_target_bytes`]; bytes are summed over all BAMs) and returns the events it had to
+    /// collect so splitting does not collect them again. Collection stops once the input is known
+    /// to be large enough to keep the configured target, so large inputs pay nothing extra.
+    fn plan_split_target(
+        &self,
+        cfg: &PlanConfig,
+        common_shift: usize,
+        items: &[Option<SplitItem<'_>>],
+    ) -> (u64, Vec<Option<Events>>) {
+        let target_bytes = cfg.target_chunk_bytes.max(1);
+        let min_tasks = self.adaptive_min_tasks();
+        let Some(tasks) = min_tasks.filter(|_| adaptive_target_allowed(cfg, min_tasks)) else {
+            return (target_bytes, vec![None; items.len()]);
+        };
+        let enough = (tasks as u64).saturating_mul(target_bytes);
+        let total = AtomicU64::new(0);
+        let collect = |item: &Option<SplitItem<'_>>| -> Option<Events> {
+            let (tids, start, end) = (*item)?;
+            if total.load(Ordering::Relaxed) >= enough {
+                return None;
+            }
+            let events = self.collect_events(tids, common_shift, start, end);
+            total.fetch_add(events_comp_bytes(&events), Ordering::Relaxed);
+            Some(events)
+        };
+        let run = || items.par_iter().map(collect).collect::<Vec<_>>();
+        let collected = if items.len() >= 64 || (items.len() >= 2 && self.readers.len() >= 2) {
+            match self.readers.iter().find_map(ParallelReader::pool_ref) {
+                Some(pool) => pool.install(run),
+                None => run(),
+            }
+        } else {
+            items.iter().map(collect).collect()
+        };
+        let target = adaptive_target_bytes(
+            cfg,
+            total.load(Ordering::Relaxed),
+            min_tasks,
+            MIN_ADAPTIVE_TARGET_BYTES,
+        );
+        (target, collected)
+    }
+
     fn plan_windows_in_order_impl(
         &self,
         regions: Option<&[Region]>,
@@ -279,7 +381,6 @@ impl MultiBamReader {
     ) -> io::Result<Vec<MultiWindowTask>> {
         let primary = &self.readers[0];
         let cfg = primary.plan_config();
-        let target_bytes = cfg.target_chunk_bytes.max(1);
 
         let mut resolved: Vec<(usize, Position, Position, usize)> = match regions {
             Some(regs) => resolve_regions_parallel(
@@ -309,8 +410,7 @@ impl MultiBamReader {
                 .then_with(|| a.2.cmp(&b.2))
         });
         let ref_seqs = primary.header().reference_sequences();
-        let mut merged_spans: Vec<(usize, BString, Position, Position, usize)> =
-            Vec::with_capacity(resolved.len());
+        let mut merged_spans: Vec<MergedSpan> = Vec::with_capacity(resolved.len());
         for (ref_id, start, end, contig_len) in resolved {
             if let Some(last) = merged_spans.last_mut()
                 && last.0 == ref_id
@@ -336,39 +436,42 @@ impl MultiBamReader {
             .unwrap_or(14);
         let common_window = 1usize << common_shift;
 
-        let build_span_windows = |span: &(usize, BString, Position, Position, usize)|
-         -> io::Result<Vec<MultiWindowTask>> {
-            let (_primary_tid, contig_name, span_start, span_end, contig_len) =
-                (&span.0, &span.1, span.2, span.3, span.4);
-            let per_bam_tids: Vec<Option<usize>> = self
-                .readers
-                .iter()
-                .map(|r| {
-                    r.header()
-                        .reference_sequences()
-                        .get_index_of(contig_name.as_slice())
-                })
-                .collect();
+        let per_span_tids: Vec<Vec<Option<usize>>> = merged_spans
+            .iter()
+            .map(|span| {
+                self.readers
+                    .iter()
+                    .map(|r| {
+                        r.header()
+                            .reference_sequences()
+                            .get_index_of(span.1.as_slice())
+                    })
+                    .collect()
+            })
+            .collect();
+        let split_items: Vec<_> = merged_spans
+            .iter()
+            .zip(&per_span_tids)
+            .map(|(span, tids)| Some((tids.as_slice(), span.2, span.3)))
+            .collect();
+        let (target_bytes, span_events) = self.plan_split_target(&cfg, common_shift, &split_items);
+        drop(split_items);
+        let span_inputs: Vec<_> = merged_spans
+            .iter()
+            .zip(&per_span_tids)
+            .zip(span_events)
+            .collect();
 
-            // Gather normalized `(common_bin_idx, bam_i, coffset)` entries across all BAMs.
-            let mut events: Vec<(usize, usize, u64)> = Vec::new();
-            for (bam_i, (reader, &tid_opt)) in
-                self.readers.iter().zip(per_bam_tids.iter()).enumerate()
-            {
-                let Some(tid) = tid_opt else { continue };
-                let Some(idx) = reader.index_arc() else {
-                    continue;
-                };
-                let (shift, pts) =
-                    collect_bin_compressed_points(idx, tid, span_start.get(), span_end.get());
-                let shift_diff = common_shift.saturating_sub(shift);
-                for (bin_idx, coff) in pts {
-                    let norm_bin = bin_idx >> shift_diff;
-                    events.push((norm_bin, bam_i, coff));
-                }
-            }
-            events.sort_unstable();
-            events.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+        let build_span_windows = |((span, per_bam_tids), events): (
+            (&MergedSpan, &Vec<Option<usize>>),
+            Option<Events>,
+        )|
+         -> io::Result<Vec<MultiWindowTask>> {
+            let (contig_name, span_start, span_end, contig_len) = (&span.1, span.2, span.3, span.4);
+            let events = match events {
+                Some(events) => events,
+                None => self.collect_events(per_bam_tids, common_shift, span_start, span_end),
+            };
 
             let emit_ranges = split_multi_by_joint_bytes(
                 &events,
@@ -444,8 +547,8 @@ impl MultiBamReader {
         let mut windows: Vec<MultiWindowTask> =
             if merged_spans.len() >= 64 || (merged_spans.len() >= 2 && self.readers.len() >= 2) {
                 let run = || {
-                    merged_spans
-                        .par_iter()
+                    span_inputs
+                        .into_par_iter()
                         .map(build_span_windows)
                         .collect::<io::Result<Vec<_>>>()
                 };
@@ -456,7 +559,7 @@ impl MultiBamReader {
                 per_span.into_iter().flatten().collect()
             } else {
                 let mut out = Vec::with_capacity(merged_spans.len());
-                for span in &merged_spans {
+                for span in span_inputs {
                     out.extend(build_span_windows(span)?);
                 }
                 out
@@ -958,7 +1061,6 @@ impl MultiBamReader {
     ) -> io::Result<Vec<MultiSiteTask>> {
         let primary = &self.readers[0];
         let cfg = primary.plan_config();
-        let target_bytes = cfg.target_chunk_bytes.max(1);
 
         let mut resolved: Vec<(usize, Position, Position)> =
             resolve_regions_parallel(primary.header(), sites, |ref_id, s, e, _, _| (ref_id, s, e))?;
@@ -1115,13 +1217,11 @@ impl MultiBamReader {
                         query_end,
                         reader.excludes_unmapped(),
                     )?;
-                    if let (Some(first), Some(last)) = (chunks.first(), chunks.last()) {
+                    if let Some((min_c, eff_end)) =
+                        tile_compressed_span(idx, tid, query_end, &chunks)
+                    {
                         any_chunks = true;
                         let raw_sum = sum_chunk_comp_bytes(&chunks);
-                        let min_c = first.start().compressed();
-                        let raw_max_c = last.end().compressed();
-                        let eff_end =
-                            effective_compressed_end(idx, tid, query_end, min_c, raw_max_c);
                         est_bytes += eff_end.saturating_sub(min_c).max(1).min(raw_sum);
                         per_bam_ranges.push(Some((min_c, eff_end)));
                     } else {
@@ -1148,74 +1248,90 @@ impl MultiBamReader {
             Ok(())
         };
 
-        let build_work_item = |item: MultiSiteWork| -> io::Result<Vec<RawMultiTile>> {
-            let mut local_tiles = Vec::new();
-            match item {
-                MultiSiteWork::SingleBinGroup {
-                    contig_idx,
-                    min_start,
-                    max_end,
-                    targets,
-                } => {
-                    if let Some(cap) = cfg.max_targets_per_task.filter(|&c| targets.len() > c) {
-                        for slice in targets.chunks(cap) {
-                            let qs = pos_or_err(slice.first().map(|t| t.0).unwrap_or(1))?;
-                            let qe = pos_or_err(slice.iter().map(|t| t.1).max().unwrap_or(1))?;
-                            push_raw_tile(&mut local_tiles, contig_idx, qs, qe, slice.to_vec())?;
-                        }
-                    } else {
-                        push_raw_tile(&mut local_tiles, contig_idx, min_start, max_end, targets)?;
-                    }
-                }
+        let split_items: Vec<_> = work
+            .iter()
+            .map(|item| match item {
                 MultiSiteWork::MultiBin {
                     contig_idx,
-                    start: s0,
-                    end: e0,
-                } => {
-                    let meta = &contig_meta[contig_idx];
-                    let mut events: Vec<(usize, usize, u64)> = Vec::new();
-                    for (bam_i, (reader, &tid_opt)) in self
-                        .readers
-                        .iter()
-                        .zip(meta.per_bam_tids.iter())
-                        .enumerate()
-                    {
-                        let Some(tid) = tid_opt else { continue };
-                        let Some(idx) = reader.index_arc() else {
-                            continue;
-                        };
-                        let (shift, pts) =
-                            collect_bin_compressed_points(idx, tid, s0.get(), e0.get());
-                        let shift_diff = common_shift.saturating_sub(shift);
-                        for (bin_idx, coff) in pts {
-                            events.push((bin_idx >> shift_diff, bam_i, coff));
+                    start,
+                    end,
+                } => Some((
+                    contig_meta[*contig_idx].per_bam_tids.as_slice(),
+                    *start,
+                    *end,
+                )),
+                MultiSiteWork::SingleBinGroup { .. } => None,
+            })
+            .collect();
+        let (target_bytes, work_events) = self.plan_split_target(&cfg, common_shift, &split_items);
+        drop(split_items);
+        let work: Vec<_> = work.into_iter().zip(work_events).collect();
+
+        let build_work_item =
+            |(item, events): (MultiSiteWork, Option<Events>)| -> io::Result<Vec<RawMultiTile>> {
+                let mut local_tiles = Vec::new();
+                match item {
+                    MultiSiteWork::SingleBinGroup {
+                        contig_idx,
+                        min_start,
+                        max_end,
+                        targets,
+                    } => {
+                        if let Some(cap) = cfg.max_targets_per_task.filter(|&c| targets.len() > c) {
+                            for slice in targets.chunks(cap) {
+                                let qs = pos_or_err(slice.first().map(|t| t.0).unwrap_or(1))?;
+                                let qe = pos_or_err(slice.iter().map(|t| t.1).max().unwrap_or(1))?;
+                                push_raw_tile(
+                                    &mut local_tiles,
+                                    contig_idx,
+                                    qs,
+                                    qe,
+                                    slice.to_vec(),
+                                )?;
+                            }
+                        } else {
+                            push_raw_tile(
+                                &mut local_tiles,
+                                contig_idx,
+                                min_start,
+                                max_end,
+                                targets,
+                            )?;
                         }
                     }
-                    events.sort_unstable();
-                    events.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
-                    let subs = split_multi_by_joint_bytes(
-                        &events,
-                        num_bams,
-                        s0,
-                        e0,
-                        common_window,
-                        target_bytes,
-                        None,
-                        PILEUP_SPLIT_OFFSET_BP,
-                    )?;
-                    for (ss, se) in subs {
-                        push_raw_tile(
-                            &mut local_tiles,
-                            contig_idx,
-                            ss,
-                            se,
-                            vec![(ss.get(), se.get())],
+                    MultiSiteWork::MultiBin {
+                        contig_idx,
+                        start: s0,
+                        end: e0,
+                    } => {
+                        let meta = &contig_meta[contig_idx];
+                        let events = match events {
+                            Some(events) => events,
+                            None => self.collect_events(&meta.per_bam_tids, common_shift, s0, e0),
+                        };
+                        let subs = split_multi_by_joint_bytes(
+                            &events,
+                            num_bams,
+                            s0,
+                            e0,
+                            common_window,
+                            target_bytes,
+                            None,
+                            PILEUP_SPLIT_OFFSET_BP,
                         )?;
+                        for (ss, se) in subs {
+                            push_raw_tile(
+                                &mut local_tiles,
+                                contig_idx,
+                                ss,
+                                se,
+                                vec![(ss.get(), se.get())],
+                            )?;
+                        }
                     }
                 }
-            }
-            Ok(local_tiles)
-        };
+                Ok(local_tiles)
+            };
 
         let raw_tiles: Vec<RawMultiTile> = if work.len() >= 64 || (work.len() >= 2 && num_bams >= 2)
         {
@@ -1241,17 +1357,15 @@ impl MultiBamReader {
             return Ok(Vec::new());
         }
 
+        // Never merge past the target the tiles were split at (see `coalesce_raw_tiles`).
         let total_est_bytes: u64 = raw_tiles.iter().map(|t| t.est_bytes).sum();
-        let default_target = crate::PlanConfig::default().target_chunk_bytes;
-        let adaptive_tasks = self.worker_count(usize::MAX).saturating_mul(2);
-        let eff_target = if adaptive_tasks > 1
-            && cfg.target_chunk_bytes == default_target
-            && total_est_bytes > 0
-        {
-            target_bytes.min((total_est_bytes / adaptive_tasks as u64).max(512 * 1024))
-        } else {
-            target_bytes
-        };
+        let eff_target = adaptive_target_bytes(
+            &cfg,
+            total_est_bytes,
+            self.adaptive_min_tasks(),
+            MIN_COALESCE_TARGET_BYTES,
+        )
+        .min(target_bytes);
 
         let mut tasks: Vec<MultiSiteTask> = Vec::new();
         let mut cur_contig: Option<usize> = None;

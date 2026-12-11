@@ -612,6 +612,7 @@ impl ParallelReader {
                 self.plan_config,
                 !self.pileup_config.skip_empty,
                 self.excludes_unmapped(),
+                self.adaptive_min_tasks(),
             )
         })?;
         Ok(windows)
@@ -1055,6 +1056,7 @@ impl ParallelReader {
                 self.plan_config,
                 false,
                 self.excludes_unmapped(),
+                self.adaptive_min_tasks(),
             )
         })?;
         if windows.is_empty() {
@@ -1281,6 +1283,7 @@ impl ParallelReader {
                 self.plan_config,
                 !config.skip_empty,
                 self.excludes_unmapped(),
+                self.adaptive_min_tasks(),
             )
         })?;
         let call_cancel = CancelToken::new();
@@ -1338,6 +1341,7 @@ impl ParallelReader {
                 self.plan_config,
                 !config.skip_empty,
                 self.excludes_unmapped(),
+                self.adaptive_min_tasks(),
             )
         })?;
         let call_cancel = CancelToken::new();
@@ -2114,6 +2118,7 @@ impl ParallelReader {
                 self.plan_config,
                 false,
                 self.excludes_unmapped(),
+                self.adaptive_min_tasks(),
             )
         })?;
         let call_cancel = CancelToken::new();
@@ -2168,6 +2173,7 @@ impl ParallelReader {
                 self.plan_config,
                 false,
                 self.excludes_unmapped(),
+                self.adaptive_min_tasks(),
             )
         })?;
         windows.sort_unstable_by_key(|w| w.window_index);

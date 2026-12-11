@@ -18834,9 +18834,16 @@ mod pileup_admission_windows {
                 w
             };
             let plain = genomic(plan_windows(reader.header(), &scn.idx[idx], None, plan).unwrap());
-            let (snapped, _) =
-                plan_windows_for_pileup(reader.header(), &scn.idx[idx], None, plan, false, false)
-                    .unwrap();
+            let (snapped, _) = plan_windows_for_pileup(
+                reader.header(),
+                &scn.idx[idx],
+                None,
+                plan,
+                false,
+                false,
+                None,
+            )
+            .unwrap();
             let snapped = genomic(snapped);
             assert_eq!(plain.len(), snapped.len(), "same number of windows");
             for (p, q) in plain.iter().zip(&snapped) {
@@ -18880,6 +18887,7 @@ mod pileup_admission_windows {
                 plan,
                 false,
                 false,
+                None,
             )
             .unwrap();
             let first = w.iter().map(|t| t.emit_range().0).min().unwrap();
@@ -21454,5 +21462,7 @@ mod cycle7_batch_a {
     }
 }
 
+mod csi_loffset;
 mod cycle7_batch_b;
 mod cycle7_batch_c;
+mod cycle8_batch_a;
