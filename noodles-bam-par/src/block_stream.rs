@@ -1795,6 +1795,9 @@ impl BlockStream {
             }
             // Slide remaining tail forward and pread only `[win_end..]` to eliminate duplicate I/O.
             self.comp_buf.copy_within(buf_off..self.comp_valid, 0);
+            // The window no longer matches `comp_file_pos`: should a read below fail or unwind,
+            // this buffer returns to the thread-local pool and must not look valid.
+            self.comp_valid = 0;
             let need = block_total
                 .unwrap_or(MAX_BGZF_BLOCK_SIZE)
                 .max(desired)
@@ -1823,6 +1826,9 @@ impl BlockStream {
             return Ok(());
         }
 
+        // The read below overwrites the window: if it fails or unwinds part-way, the buffer must
+        // not look valid (see above).
+        self.comp_valid = 0;
         let mut filled = self
             .source
             .read_window(coffset, &mut self.comp_buf[..desired])?;

@@ -39,11 +39,11 @@ struct Scanned {
     end: usize,
 }
 
-struct Big {
+pub(super) struct Big {
     records: Vec<RecordBuf>,
-    source: Arc<dyn ReadAt>,
-    bai: Arc<BamIndex>,
-    csi: Arc<BamIndex>,
+    pub(super) source: Arc<dyn ReadAt>,
+    pub(super) bai: Arc<BamIndex>,
+    pub(super) csi: Arc<BamIndex>,
     file_len: u64,
     /// Stock `noodles-bam` linear scan of the whole file, in file order.
     scan: Vec<Scanned>,
@@ -144,7 +144,7 @@ fn build_big() -> io::Result<Big> {
     })
 }
 
-fn big() -> &'static Big {
+pub(super) fn big() -> &'static Big {
     static BIG: OnceLock<Big> = OnceLock::new();
     BIG.get_or_init(|| build_big().expect("build the cycle 8 batch A fixture"))
 }

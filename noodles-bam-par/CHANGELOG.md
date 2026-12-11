@@ -4,6 +4,40 @@
 
 ### Added
 
+  * bam-par/query: `ParallelReader::query(&region)?` returns a `Query` with `records()`,
+    `raw_records()`, `read_record(&mut record)` and `par_records()`. It returns the records of
+    stock `noodles_bam::io::Reader::query`, in the same order, limited by the filter of the
+    reader. It takes `&self`, so queries can run at the same time, and it reads in parallel
+    ahead of the consumer with bounded memory. A region that is one small task (up to 128 KiB
+    compressed) is read on the calling thread, without the pool. `read_record` returns the
+    block size and 0 at the end, as in `noodles-bam`. A region of a whole reference sequence
+    (no start and no end) also returns the records that have the reference sequence but no
+    position, as stock does; `par_query`, `par_fetch_regions` and the other region closures
+    still skip them.
+
+  * bam-par/par_records: `ParallelReader::par_records()` and `Query::par_records()` return a
+    `ParRecords`, a rayon `ParallelIterator` over `io::Result<bam::Record>` for work that costs
+    more than reading a record. It runs on the pool of the reader, `collect` keeps file order,
+    and `any`, `find_any`, `try_for_each` and an error stop the reading early. It cannot fail
+    up front: an error while planning is the first item. A cancelled token gives `Interrupted`
+    items, never a short result without an error.
+
+  * bam-par/records: `ParallelReader::records()` is `bam_records()` without the `?`: an error
+    while setting up is the first item. `ParallelReader::query_unmapped()` returns the records
+    of stock `query_unmapped` (it starts at the last position of the index and keeps every
+    record flagged unmapped, also one that has a position), limited by the filter of the reader.
+    `par_unmapped` still returns only the records without a reference sequence.
+
+  * bam-par/reader: the pipeline behind `ParallelRawRecords` takes file chunks or region tasks
+    as jobs. A region task, or a chunk, larger than 8 MiB compressed is cut into pieces when it
+    is dispatched. A scan that stops is told from a cancelled one by the stream, not by its
+    return value, because a region scan also stops at the end of its region. A region job
+    sends its records in parts (the first after about 64 KiB of record bytes, then doubling up
+    to 1 MiB) while it is the job the consumer waits for, so a query of a few hundred kbp
+    returns its first record before the whole front task is inflated; a file chunk still sends
+    one message. The order, error, cancellation and panic behaviour is unchanged, and a job's
+    parts together hold no more than its one buffer did.
+
   * bam-par/io: the `io` module has `Reader`, `IndexedReader` and `Writer` with the methods
     of `noodles_bam::io`, plus `parallel()` on the readers of a `File`. They inflate and
     deflate on a thread pool and return the same records. With `use noodles_bam_par as bam;`
@@ -214,6 +248,13 @@
     (was 32) and releases spill buffers larger than 1 MiB.
 
 ### Fixed
+
+  * bam-par/block_stream: a read of the source that failed (or panicked) while the compressed
+    window of a stream was being refilled left the thread-local stream buffers claiming a
+    window they no longer held. The next read of the same file on that thread (a retry after a
+    transient I/O error, or the next query after a panic in a `ReadAt`) could take shifted bytes
+    for the first block and fail with a bogus `InvalidData` error such as "BGZF ISIZE ...
+    exceeds 64 KiB limit". The window is now marked empty before it is overwritten.
 
   * bam-par/planner: regions, windows, `par_depth` and the pileup APIs no longer lose reads
     over a CSI built by `noodles-csi`. That crate stores, per bin, the first record of the

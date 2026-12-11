@@ -63,7 +63,7 @@ const MAX_BATCH_OUT_BYTES: usize = 4 * 1024 * 1024;
 /// Buffer of the compressed input, so that a frame needs one `read` call, not two.
 const INPUT_BUF_BYTES: usize = 64 * 1024;
 /// A known range up to this many compressed bytes is inflated on the calling thread.
-const INLINE_SPAN_BYTES: u64 = 128 * 1024;
+pub(crate) const INLINE_SPAN_BYTES: u64 = 128 * 1024;
 /// The deepest read-ahead, in batches.
 const MAX_DEPTH_CAP: usize = 16;
 
