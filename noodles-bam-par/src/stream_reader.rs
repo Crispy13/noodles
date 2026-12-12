@@ -546,6 +546,25 @@ pub(crate) fn wait_pool_job<T>(
 }
 
 /// Builder for configuring a [`StreamReader`].
+///
+/// # Examples
+///
+/// ```
+/// use noodles_bam_par::{RecordFilter, StreamReader};
+/// # use noodles_bam_par::ParallelWriter;
+/// # let header = noodles_sam::Header::default();
+/// # let mut writer = ParallelWriter::new(Vec::new());
+/// # writer.write_header(&header)?;
+/// # let bytes = writer.finish()?;
+///
+/// let stream = StreamReader::builder()
+///     .filter(RecordFilter::mapped_primary())
+///     .threads(2)
+///     .read_ahead_batches(4)
+///     .build(&bytes[..])?; // any `std::io::Read`
+/// assert!(stream.header().reference_sequences().is_empty());
+/// # Ok::<_, std::io::Error>(())
+/// ```
 #[must_use = "a builder does nothing until it is built"]
 #[derive(Clone, Debug)]
 pub struct StreamReaderBuilder {
@@ -567,6 +586,15 @@ impl Default for StreamReaderBuilder {
 
 impl StreamReaderBuilder {
     /// Creates a [`StreamReaderBuilder`] with CRC32 verification enabled (`true`).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use noodles_bam_par::StreamReaderBuilder;
+    ///
+    /// let builder = StreamReaderBuilder::new(); // the same as `StreamReader::builder()`
+    /// # let _ = builder;
+    /// ```
     pub fn new() -> Self {
         Self {
             verify_crc: true,
@@ -581,12 +609,35 @@ impl StreamReaderBuilder {
     }
 
     /// Enables or disables BGZF CRC32 verification (default: `true`).
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::StreamReader;
+    ///
+    /// // The default is `true`.
+    /// let stream = StreamReader::builder().verify_crc(false).build(std::io::stdin().lock())?;
+    /// # let _ = stream;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn verify_crc(mut self, verify: bool) -> Self {
         self.verify_crc = verify;
         self
     }
 
     /// Sets the 32-byte raw header [`RecordFilter`] pushed into batch decoding.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::{RecordFilter, StreamReader};
+    ///
+    /// let stream = StreamReader::builder()
+    ///     .filter(RecordFilter::mapped_primary().min_mapq(20))
+    ///     .build(std::io::stdin().lock())?;
+    /// # let _ = stream;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn filter(mut self, filter: RecordFilter) -> Self {
         self.filter = filter;
         self
@@ -594,6 +645,16 @@ impl StreamReaderBuilder {
 
     /// Sets how many raw BGZF blocks are packaged into each parallel decompression batch
     /// (defaults to `max(pool_threads * 4, 16)`).
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::StreamReader;
+    ///
+    /// let stream = StreamReader::builder().batch_blocks(64).build(std::io::stdin().lock())?;
+    /// # let _ = stream;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn batch_blocks(mut self, batch_blocks: usize) -> Self {
         self.batch_blocks = Some(batch_blocks.max(1));
         self
@@ -604,12 +665,32 @@ impl StreamReaderBuilder {
     ///
     /// Larger values overlap more stream I/O, inflation and consumer work at the cost of
     /// `read_ahead + 1` batches of buffer memory.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::StreamReader;
+    ///
+    /// let stream = StreamReader::builder().read_ahead_batches(6).build(std::io::stdin().lock())?;
+    /// # let _ = stream;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn read_ahead_batches(mut self, n: usize) -> Self {
         self.read_ahead = Some(n.max(1));
         self
     }
 
     /// Creates a private Rayon thread pool with `threads` workers for this reader.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::StreamReader;
+    ///
+    /// let stream = StreamReader::builder().threads(4).build(std::io::stdin().lock())?;
+    /// # let _ = stream;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn threads(mut self, threads: usize) -> Self {
         self.threads = Some(threads.max(1));
         self.thread_pool = None;
@@ -617,6 +698,18 @@ impl StreamReaderBuilder {
     }
 
     /// Attaches a caller-managed shared [`rayon::ThreadPool`] to this reader.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::sync::Arc;
+    /// use noodles_bam_par::{StreamReader, rayon::ThreadPoolBuilder};
+    ///
+    /// let pool = Arc::new(ThreadPoolBuilder::new().num_threads(4).build().unwrap());
+    /// let stream = StreamReader::builder().thread_pool(pool).build(std::io::stdin().lock())?;
+    /// # let _ = stream;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn thread_pool(mut self, pool: Arc<rayon::ThreadPool>) -> Self {
         self.thread_pool = Some(pool);
         self.threads = None;
@@ -632,18 +725,57 @@ impl StreamReaderBuilder {
     /// hides damage: before that clean end is reported, the empty blocks still in flight (the
     /// BGZF EOF block) are inflated and CRC32-checked, and a failure is returned as the error of
     /// that call.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::{CancelToken, StreamReader};
+    ///
+    /// let token = CancelToken::new();
+    /// let mut stream = StreamReader::builder()
+    ///     .cancel_token(token.clone())
+    ///     .build(std::io::stdin().lock())?;
+    ///
+    /// // Call `token.cancel()` from another thread; the next read returns `Interrupted`.
+    /// stream.for_each_record(|_rec| Ok(()))?;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn cancel_token(mut self, token: CancelToken) -> Self {
         self.cancel_token = Some(token);
         self
     }
 
     /// Attaches a shared [`Progress`] counter.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::{Progress, StreamReader};
+    ///
+    /// let progress = Progress::new();
+    /// let mut stream = StreamReader::builder()
+    ///     .progress(progress.clone())
+    ///     .build(std::io::stdin().lock())?;
+    /// stream.for_each_record(|_rec| Ok(()))?;
+    /// println!("{} records", progress.snapshot().records_passed);
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn progress(mut self, progress: Arc<Progress>) -> Self {
         self.progress = Some(progress);
         self
     }
 
     /// Reads the BAM header from `reader` and constructs a pipelined [`StreamReader`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::StreamReader;
+    ///
+    /// let stream = StreamReader::builder().threads(2).build(std::io::stdin().lock())?;
+    /// println!("{} reference sequences", stream.header().reference_sequences().len());
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn build<R: Read>(self, mut reader: R) -> io::Result<StreamReader<R>> {
         let mut adapter = HeaderBlockAdapter::new(&mut reader, self.verify_crc);
         let mut bam_reader = bam::io::Reader::from(&mut adapter);
@@ -729,6 +861,44 @@ impl StreamReaderBuilder {
 /// It is safe to drive a `StreamReader` from inside a worker thread of its own pool (for example
 /// within `pool.install`): the reader then keeps executing pool work while waiting instead of
 /// blocking. Dropping a `StreamReader` never waits for in-flight batches.
+///
+/// # Examples
+///
+/// A BAM from `stdin`, a pipe or a socket (any `std::io::Read`), with no index and no seek:
+///
+/// ```no_run
+/// use noodles_bam_par::StreamReader;
+///
+/// let mut stream = StreamReader::new(std::io::stdin().lock())?;
+/// let mut n = 0u64;
+/// stream.for_each_record(|_rec| {
+///     n += 1;
+///     Ok(())
+/// })?;
+/// # Ok::<_, std::io::Error>(())
+/// ```
+///
+/// The same on bytes in memory, which runs as a test:
+///
+/// ```
+/// use noodles_bam_par::{ParallelWriter, StreamReader};
+/// use noodles_sam as sam;
+///
+/// let header = sam::Header::default();
+/// let mut writer = ParallelWriter::new(Vec::new());
+/// writer.write_header(&header)?;
+/// writer.write_record(&header, &noodles_bam::Record::default())?;
+/// let bytes = writer.finish()?;
+///
+/// let mut stream = StreamReader::new(&bytes[..])?;
+/// let mut n = 0;
+/// stream.for_each_record(|_rec| {
+///     n += 1;
+///     Ok(())
+/// })?;
+/// assert_eq!(n, 1);
+/// # Ok::<_, std::io::Error>(())
+/// ```
 pub struct StreamReader<R: Read> {
     inner: R,
     header: sam::Header,
@@ -779,6 +949,8 @@ impl<R: Read> fmt::Debug for StreamReader<R> {
 
 impl StreamReader<std::io::Empty> {
     /// Returns a [`StreamReaderBuilder`] for custom CRC32, filter, thread pool, and batch sizing.
+    ///
+    /// See the example on [`StreamReaderBuilder`].
     pub fn builder() -> StreamReaderBuilder {
         StreamReaderBuilder::new()
     }
@@ -787,17 +959,49 @@ impl StreamReader<std::io::Empty> {
 impl<R: Read> StreamReader<R> {
     /// Wraps any [`std::io::Read`] BAM stream, reads its header, and enables parallel batch inflate
     /// with CRC32 verification enabled (`true`).
+    ///
+    /// See the example on [`StreamReader`].
     pub fn new(reader: R) -> io::Result<Self> {
         StreamReaderBuilder::new().build(reader)
     }
 
     /// Returns the parsed SAM header.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use noodles_bam_par::{ParallelWriter, StreamReader};
+    /// use noodles_sam as sam;
+    ///
+    /// let mut writer = ParallelWriter::new(Vec::new());
+    /// writer.write_header(&sam::Header::default())?;
+    /// let bytes = writer.finish()?;
+    ///
+    /// let stream = StreamReader::new(&bytes[..])?;
+    /// assert!(stream.header().reference_sequences().is_empty());
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     #[inline]
     pub fn header(&self) -> &sam::Header {
         &self.header
     }
 
     /// Consumes the reader and returns the underlying stream.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use noodles_bam_par::{ParallelWriter, StreamReader};
+    /// use noodles_sam as sam;
+    ///
+    /// let mut writer = ParallelWriter::new(Vec::new());
+    /// writer.write_header(&sam::Header::default())?;
+    /// let bytes = writer.finish()?;
+    ///
+    /// let stream = StreamReader::new(&bytes[..])?;
+    /// let _source: &[u8] = stream.into_inner(); // the `Read` that was given to `new`
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     #[inline]
     pub fn into_inner(self) -> R {
         self.inner
@@ -1146,6 +1350,28 @@ impl<R: Read> StreamReader<R> {
 
     /// Streams every matching record in strict file order, passing both raw validated BAM bytes
     /// (for 1-copy [`RawRecord`] or zero-decode forwarding) and zero-copy [`RecordRef`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use noodles_bam_par::{ParallelWriter, RawRecord, StreamReader};
+    /// use noodles_sam as sam;
+    ///
+    /// let header = sam::Header::default();
+    /// let mut writer = ParallelWriter::new(Vec::new());
+    /// writer.write_header(&header)?;
+    /// writer.write_record(&header, &noodles_bam::Record::default())?;
+    /// let bytes = writer.finish()?;
+    ///
+    /// let mut stream = StreamReader::new(&bytes[..])?;
+    /// let mut copies = Vec::new();
+    /// stream.for_each_raw_record(|raw, _rec| {
+    ///     copies.push(RawRecord::from_raw_bytes(raw)?); // one copy, of the bytes
+    ///     Ok(())
+    /// })?;
+    /// assert_eq!(copies.len(), 1);
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn for_each_raw_record<F>(&mut self, mut f: F) -> io::Result<()>
     where
         F: FnMut(&[u8], RecordRef<'_>) -> io::Result<()>,
@@ -1178,6 +1404,8 @@ impl<R: Read> StreamReader<R> {
     }
 
     /// Streams every matching [`RecordRef`] in strict file order.
+    ///
+    /// See the example on [`StreamReader`].
     pub fn for_each_record<F>(&mut self, mut f: F) -> io::Result<()>
     where
         F: FnMut(RecordRef<'_>) -> io::Result<()>,
@@ -1230,6 +1458,28 @@ impl<R: Read> StreamReader<R> {
     /// [`CancelToken::reset`] reading continues with the record that was next. A cancel after the
     /// last record was delivered is a clean end (0), unless the empty blocks that follow it (the
     /// EOF block) are damaged: that error is returned once instead.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use noodles_bam_par::{ParallelWriter, RawRecord, StreamReader};
+    /// use noodles_sam as sam;
+    ///
+    /// let header = sam::Header::default();
+    /// let mut writer = ParallelWriter::new(Vec::new());
+    /// writer.write_header(&header)?;
+    /// writer.write_record(&header, &noodles_bam::Record::default())?;
+    /// let bytes = writer.finish()?;
+    ///
+    /// let mut stream = StreamReader::new(&bytes[..])?;
+    /// let mut record = RawRecord::default(); // reused
+    /// let mut n = 0;
+    /// while stream.read_raw_record(&mut record)? != 0 {
+    ///     n += 1;
+    /// }
+    /// assert_eq!(n, 1);
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn read_raw_record(&mut self, dst: &mut RawRecord) -> io::Result<usize> {
         let Some(slice) = self.next_validated_slice()? else {
             return Ok(0);
@@ -1245,6 +1495,28 @@ impl<R: Read> StreamReader<R> {
     /// # Errors
     ///
     /// The same as [`Self::read_raw_record`], and a record that cannot be decoded.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use noodles_bam_par::{ParallelWriter, StreamReader, bam};
+    /// use noodles_sam as sam;
+    ///
+    /// let header = sam::Header::default();
+    /// let mut writer = ParallelWriter::new(Vec::new());
+    /// writer.write_header(&header)?;
+    /// writer.write_record(&header, &bam::Record::default())?;
+    /// let bytes = writer.finish()?;
+    ///
+    /// let mut stream = StreamReader::new(&bytes[..])?;
+    /// let mut record = bam::Record::default(); // reused, as with `noodles_bam::io::Reader::read_record`
+    /// let mut n = 0;
+    /// while stream.read_record(&mut record)? != 0 {
+    ///     n += 1;
+    /// }
+    /// assert_eq!(n, 1);
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn read_record(&mut self, dst: &mut Record) -> io::Result<usize> {
         if !self.record_ready()? {
             return Ok(0);
@@ -1298,6 +1570,28 @@ impl<R: Read> StreamReader<R> {
     }
 
     /// Returns a pull-based iterator over owned [`RawRecord`]s.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use noodles_bam_par::{ParallelWriter, StreamReader};
+    /// use noodles_sam as sam;
+    ///
+    /// let header = sam::Header::default();
+    /// let mut writer = ParallelWriter::new(Vec::new());
+    /// writer.write_header(&header)?;
+    /// writer.write_record(&header, &noodles_bam::Record::default())?;
+    /// let bytes = writer.finish()?;
+    ///
+    /// let mut stream = StreamReader::new(&bytes[..])?;
+    /// let mut n = 0;
+    /// for result in stream.raw_records() {
+    ///     let _record = result?; // a `RawRecord`
+    ///     n += 1;
+    /// }
+    /// assert_eq!(n, 1);
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn raw_records(&mut self) -> StreamRawRecords<'_, R> {
         StreamRawRecords {
             reader: self,
@@ -1306,6 +1600,24 @@ impl<R: Read> StreamReader<R> {
     }
 
     /// Returns a pull-based iterator over owned [`noodles_bam::Record`]s.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use noodles_bam_par::{ParallelWriter, StreamReader};
+    /// use noodles_sam as sam;
+    ///
+    /// let header = sam::Header::default();
+    /// let mut writer = ParallelWriter::new(Vec::new());
+    /// writer.write_header(&header)?;
+    /// writer.write_record(&header, &noodles_bam::Record::default())?;
+    /// let bytes = writer.finish()?;
+    ///
+    /// let mut stream = StreamReader::new(&bytes[..])?;
+    /// let records = stream.records().collect::<Result<Vec<_>, _>>()?;
+    /// assert_eq!(records.len(), 1);
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn records(&mut self) -> StreamBamRecords<'_, R> {
         StreamBamRecords {
             reader: self,
@@ -1319,6 +1631,8 @@ impl<R: Read> StreamReader<R> {
 /// If the reader's [`CancelToken`] is cancelled, the iterator yields an
 /// [`io::ErrorKind::Interrupted`] error once and then ends for good; a new iterator after
 /// [`CancelToken::reset`] continues with the next record.
+///
+/// See [`StreamReader::raw_records`].
 #[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct StreamRawRecords<'a, R: Read> {
     reader: &'a mut StreamReader<R>,
@@ -1358,6 +1672,8 @@ impl<R: Read> Iterator for StreamRawRecords<'_, R> {
 /// If the reader's [`CancelToken`] is cancelled, the iterator yields an
 /// [`io::ErrorKind::Interrupted`] error once and then ends for good; a new iterator after
 /// [`CancelToken::reset`] continues with the next record.
+///
+/// See [`StreamReader::records`].
 #[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct StreamBamRecords<'a, R: Read> {
     reader: &'a mut StreamReader<R>,

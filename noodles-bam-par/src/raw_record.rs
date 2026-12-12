@@ -128,12 +128,38 @@ impl RawRecord {
     }
 
     /// Validates and clones raw BAM record bytes into an owned [`RawRecord`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use noodles_bam_par::RawRecord;
+    ///
+    /// let bytes = RawRecord::default().into_vec();
+    /// let record = RawRecord::from_raw_bytes(&bytes)?;
+    /// assert_eq!(record.as_bytes(), &bytes[..]);
+    ///
+    /// assert!(RawRecord::from_raw_bytes(&bytes[..10]).is_err()); // shorter than the fixed fields
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn from_raw_bytes(bytes: &[u8]) -> io::Result<Self> {
         validate_bam_record_bounds(bytes)?;
         Ok(Self(bytes.to_vec()))
     }
 
     /// Encodes any [`noodles_sam::alignment::Record`] into a validated [`RawRecord`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use noodles_bam_par::RawRecord;
+    /// use noodles_sam as sam;
+    ///
+    /// let header = sam::Header::default();
+    /// let source = noodles_bam::Record::default();
+    /// let record = RawRecord::from_alignment_record(&header, &source)?;
+    /// assert_eq!(record.to_bam_record()?, source);
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn from_alignment_record(
         header: &sam::Header,
         record: &dyn sam::alignment::Record,
@@ -162,6 +188,18 @@ impl RawRecord {
     }
 
     /// Reuses an existing buffer to store a copy of validated raw BAM record bytes.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use noodles_bam_par::RawRecord;
+    ///
+    /// let bytes = RawRecord::default().into_vec();
+    /// let mut record = RawRecord::default();
+    /// record.copy_from_slice(&bytes)?; // reuses the buffer of `record`
+    /// assert_eq!(record.as_bytes(), &bytes[..]);
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn copy_from_slice(&mut self, bytes: &[u8]) -> io::Result<()> {
         validate_bam_record_bounds(bytes)?;
         self.copy_from_validated_slice(bytes);
@@ -185,28 +223,69 @@ impl RawRecord {
     }
 
     /// Returns the raw BAM binary payload (`refID..aux`).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use noodles_bam_par::RawRecord;
+    ///
+    /// let record = RawRecord::default();
+    /// assert_eq!(record.as_bytes().len(), 34); // 32 fixed bytes and the name `*\0`
+    /// ```
     #[inline(always)]
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
     }
 
     /// Borrows this owned record as a zero-copy [`RecordRef`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use noodles_bam_par::RawRecord;
+    ///
+    /// let record = RawRecord::default();
+    /// assert!(record.as_record_ref().flags().is_unmapped());
+    /// ```
     #[inline]
     pub fn as_record_ref(&self) -> RecordRef<'_> {
         RecordRef::new(&self.0).unwrap_or_else(Self::fallback_record_ref)
     }
 
     /// Decodes this raw record into an existing [`noodles_bam::Record`], reusing its buffer.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use noodles_bam_par::{RawRecord, bam};
+    ///
+    /// let raw = RawRecord::default();
+    /// let mut record = bam::Record::default(); // reuse one `record` for many raw records
+    /// raw.read_into_bam_record(&mut record)?;
+    /// assert!(record.flags().is_unmapped());
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn read_into_bam_record(&self, dst: &mut Record) -> io::Result<()> {
         raw_bytes_into_bam_record(&self.0, dst)
     }
 
     /// Converts into an owned [`noodles_bam::Record`] via single binary framing read (no field decode/re-encode).
+    ///
+    /// See the example on [`RawRecord`].
     pub fn to_bam_record(&self) -> io::Result<Record> {
         raw_bytes_to_bam_record_owned(&self.0)
     }
 
     /// Consumes this wrapper and returns the inner binary vector.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use noodles_bam_par::RawRecord;
+    ///
+    /// let bytes: Vec<u8> = RawRecord::default().into_vec();
+    /// assert_eq!(bytes.len(), 34);
+    /// ```
     pub fn into_vec(self) -> Vec<u8> {
         self.0
     }

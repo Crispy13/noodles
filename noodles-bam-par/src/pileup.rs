@@ -100,6 +100,24 @@ fn decode_bam_base_at(raw_bytes: &[u8], seq_start: usize, idx: usize) -> u8 {
 /// Configuration for [`ParallelReader::pileup`](crate::ParallelReader::pileup),
 /// [`ParallelReader::par_pileup_with`](crate::ParallelReader::par_pileup_with), and
 /// [`ParallelReader::par_pileup_windows`](crate::ParallelReader::par_pileup_windows).
+///
+/// # Examples
+///
+/// ```
+/// use noodles_bam_par::PileupConfig;
+///
+/// let config = PileupConfig::default(); // 8_000, 0, true
+/// assert_eq!((config.max_depth, config.min_base_quality, config.skip_empty), (8_000, 0, true));
+///
+/// let config = PileupConfig::default()
+///     .with_max_depth(250)
+///     .with_min_base_quality(20)
+///     .with_skip_empty(false);
+/// assert_eq!((config.max_depth, config.min_base_quality, config.skip_empty), (250, 20, false));
+/// ```
+///
+/// Pass it to [`ParallelReaderBuilder::pileup_config`](crate::ParallelReaderBuilder::pileup_config)
+/// or to the `par_pileup_*` methods.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PileupConfig {
     /// `htslib`'s `bam_plp_set_maxcnt` (default: `8_000`, matching `samtools`/`pysam`), reproduced
@@ -126,7 +144,8 @@ pub struct PileupConfig {
     ///   different positions is not truncated); `max_depth` bounds how many reads are admitted per
     ///   start position, as in `samtools mpileup -d`;
     /// * `max_depth == 0` keeps only the first read at each start position (and, like `htslib`,
-    ///   nothing at `tid 0 / pos 0`);
+    ///   nothing at `tid 0 / pos 0`). This is not the `0` of `samtools mpileup -d 0`, which means
+    ///   unlimited; here unlimited is `usize::MAX`;
     /// * `max_depth >= i32::MAX` (including `usize::MAX`) means unlimited;
     /// * reads with the `UNMAPPED` flag are skipped before admission, even if they are placed, so
     ///   they never count and never appear in a column;
@@ -161,6 +180,8 @@ impl Default for PileupConfig {
 
 impl PileupConfig {
     /// Returns a copy with `max_depth` set.
+    ///
+    /// See the example on [`PileupConfig`].
     #[inline]
     pub const fn with_max_depth(mut self, max_depth: usize) -> Self {
         self.max_depth = max_depth;
@@ -168,6 +189,8 @@ impl PileupConfig {
     }
 
     /// Returns a copy with `min_base_quality` set.
+    ///
+    /// See the example on [`PileupConfig`].
     #[inline]
     pub const fn with_min_base_quality(mut self, min_base_quality: u8) -> Self {
         self.min_base_quality = min_base_quality;
@@ -175,6 +198,8 @@ impl PileupConfig {
     }
 
     /// Returns a copy with `skip_empty` set.
+    ///
+    /// See the example on [`PileupConfig`].
     #[inline]
     pub const fn with_skip_empty(mut self, skip_empty: bool) -> Self {
         self.skip_empty = skip_empty;
@@ -186,6 +211,20 @@ impl PileupConfig {
 /// (`bam_pileup1_t::indel`): the length is never zero, a zero-length `I`/`D` op is no indel. For
 /// the other effects of zero-length CIGAR ops (a zero-length `M`/`D`/`N` takes the next column
 /// with its own type) the pileup mirrors `htslib`'s `resolve_cigar2` exactly.
+///
+/// # Examples
+///
+/// ```
+/// use noodles_bam_par::Indel;
+///
+/// // What `PileupSegment::indel` returns, for a column followed by an insertion of 2 bases:
+/// let indel = Indel::Insertion(2);
+/// match indel {
+///     Indel::None => {}
+///     Indel::Insertion(n) => assert_eq!(n, 2),
+///     Indel::Deletion(_) => unreachable!(),
+/// }
+/// ```
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Indel {
     /// No indel immediately follows this column.
@@ -197,6 +236,28 @@ pub enum Indel {
 }
 
 /// Read-only view of all reads covering one reference position.
+///
+/// # Examples
+///
+/// ```no_run
+/// use noodles_bam_par::ParallelReader;
+///
+/// let reader = ParallelReader::open("sample.bam")?;
+/// let region = "chr20:1000-2000".parse()?;
+///
+/// let columns = reader.pileup(&region).map(|col| {
+///     let tid = col.reference_sequence_id(); // index in the header
+///     let pos = col.position(); // 1-based `Position`; `col.pos()` is the `usize`
+///     let depth = col.depth(); // reads, with deletions and ref-skips
+///     let aligned = col.aligned_depth(); // reads with a base here
+///     let first = col.get(0).map(|segment| segment.base());
+///     Ok((tid, pos, depth, aligned, first, col.is_empty()))
+/// })?;
+/// # let _ = columns;
+/// # Ok::<_, Box<dyn std::error::Error>>(())
+/// ```
+///
+/// The column is only valid inside the closure; copy what you need.
 pub struct PileupColumn<'a> {
     reference_sequence_id: usize,
     position: Position,
@@ -226,30 +287,44 @@ impl<'a> PileupColumn<'a> {
     }
 
     /// Returns the reference sequence ID (`tid`) in the BAM header.
+    ///
+    /// See the example on [`PileupColumn`].
     #[inline]
     pub fn reference_sequence_id(&self) -> usize {
         self.reference_sequence_id
     }
 
     /// Returns the 1-based genomic [`Position`] of this column.
+    ///
+    /// See the example on [`PileupColumn`].
     #[inline]
     pub fn position(&self) -> Position {
         self.position
     }
 
     /// Returns the 1-based genomic coordinate of this column (`position().get()`).
+    ///
+    /// See the example on [`PileupColumn`].
     #[inline]
     pub fn pos(&self) -> usize {
         self.position.get()
     }
 
     /// Returns total active segments at this position (including deletions/ref-skips, matching `pysam`).
+    ///
+    /// See the example on [`PileupColumn`].
     #[inline]
     pub fn depth(&self) -> usize {
         self.entries.len()
     }
 
-    /// Returns the number of aligned base segments (`!is_del && !is_refskip`, matching `par_depth`).
+    /// Returns the number of aligned base segments (`!is_del && !is_refskip`).
+    ///
+    /// It equals what [`ParallelReader::par_depth`](crate::ParallelReader::par_depth) returns for
+    /// this position only if no read is dropped by [`PileupConfig::max_depth`] and
+    /// [`PileupConfig::min_base_quality`] is `0`, because `par_depth` applies neither.
+    ///
+    /// See the example on [`PileupColumn`].
     #[inline]
     pub fn aligned_depth(&self) -> usize {
         self.entries
@@ -259,12 +334,16 @@ impl<'a> PileupColumn<'a> {
     }
 
     /// Returns `true` if no segments cover this column.
+    ///
+    /// See the example on [`PileupColumn`].
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
     /// Iterates over all [`PileupSegment`] entries at this position in genomic/file order.
+    ///
+    /// See the example on [`PileupColumn`] and [`PileupSegment`].
     #[inline]
     pub fn segments(&self) -> PileupSegments<'a> {
         PileupSegments {
@@ -274,6 +353,8 @@ impl<'a> PileupColumn<'a> {
     }
 
     /// Returns the `index`-th [`PileupSegment`], if in bounds.
+    ///
+    /// See the example on [`PileupColumn`].
     #[inline]
     pub fn get(&self, index: usize) -> Option<PileupSegment<'a>> {
         self.entries.get(index).map(|entry| PileupSegment {
@@ -284,6 +365,24 @@ impl<'a> PileupColumn<'a> {
 }
 
 /// Exact-size iterator over [`PileupSegment`]s in a [`PileupColumn`].
+///
+/// # Examples
+///
+/// ```no_run
+/// use noodles_bam_par::ParallelReader;
+///
+/// let reader = ParallelReader::open("sample.bam")?;
+/// let region = "chr20:1000-2000".parse()?;
+///
+/// reader.pileup(&region).for_each(|col| {
+///     let segments = col.segments(); // exact size, and double ended
+///     assert_eq!(segments.len(), col.depth());
+///     let last = col.segments().next_back();
+///     # let _ = last;
+///     Ok(())
+/// })?;
+/// # Ok::<_, Box<dyn std::error::Error>>(())
+/// ```
 pub struct PileupSegments<'a> {
     slab: &'a [u8],
     entries: std::slice::Iter<'a, SegmentEntry>,
@@ -338,6 +437,67 @@ struct RawSectionOffsets<'a> {
 }
 
 /// Single read overlapping a [`PileupColumn`].
+///
+/// # Examples
+///
+/// The base, its quality, deletions and indels of one read at a column:
+///
+/// ```no_run
+/// use noodles_bam_par::{Indel, ParallelReader};
+///
+/// let reader = ParallelReader::open("sample.bam")?;
+/// let region = "chr20:1000-2000".parse()?;
+///
+/// reader.pileup(&region).for_each(|col| {
+///     let mut inserted = Vec::new();
+///     for segment in col.segments() {
+///         if segment.is_del() || segment.is_refskip() {
+///             continue; // no base: `base()` and `qual()` are `None`
+///         }
+///         let _base = segment.base(); // `Some(b'A')`, ...
+///         let _qual = segment.qual(); // Phred, `None` if missing
+///         let _read_offset = segment.query_pos(); // 0-based position in the read
+///         let _edges = (segment.is_head(), segment.is_tail());
+///
+///         // An indel that follows this column, as htslib reports it.
+///         match segment.indel() {
+///             Indel::Insertion(_len) => {
+///                 inserted.clear();
+///                 segment.write_inserted_bases(&mut inserted);
+///             }
+///             Indel::Deletion(_len) => {}
+///             Indel::None => {}
+///         }
+///     }
+///     Ok(())
+/// })?;
+/// # Ok::<_, Box<dyn std::error::Error>>(())
+/// ```
+///
+/// The fields of the read, without copying it:
+///
+/// ```no_run
+/// use noodles_bam_par::ParallelReader;
+///
+/// let reader = ParallelReader::open("sample.bam")?;
+/// let region = "chr20:1000-2000".parse()?;
+///
+/// reader.pileup(&region).for_each(|col| {
+///     let mut sequence = Vec::new();
+///     for segment in col.segments() {
+///         let _flags = segment.flags();
+///         let _mapq = segment.mapping_quality();
+///         let _start = segment.alignment_start();
+///         let _name = segment.raw_name_bytes();
+///         let _nm = segment.aux_int(*b"NM")?; // aux tags: `aux_str`, `aux_float`, `aux_raw`
+///         segment.decode_sequence_into(&mut sequence); // the whole read, to a reused buffer
+///         let _record = segment.record(); // a `RecordRef` for everything else
+///         let _copy = segment.to_raw_record(); // an owned copy that outlives the closure
+///     }
+///     Ok(())
+/// })?;
+/// # Ok::<_, Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Clone, Copy)]
 pub struct PileupSegment<'a> {
     slab: &'a [u8],
@@ -352,18 +512,24 @@ impl fmt::Debug for PileupSegment<'_> {
 
 impl<'a> PileupSegment<'a> {
     /// Returns the raw zero-copy [`RecordRef`] view for this read.
+    ///
+    /// See the example on [`PileupSegment`].
     #[inline]
     pub fn record(&self) -> RecordRef<'a> {
         RecordRef::new(self.raw_bytes()).unwrap_or_else(RawRecordExt::fallback_record_ref)
     }
 
     /// Returns the raw BAM binary record bytes (`refID..aux`) directly from the pileup slab.
+    ///
+    /// See the example on [`PileupSegment`].
     #[inline(always)]
     pub fn raw_bytes(&self) -> &'a [u8] {
         slab_slice(self.slab, self.entry.raw_offset)
     }
 
     /// Returns the raw zero-copy read name bytes without the trailing NUL directly from the slab.
+    ///
+    /// See the example on [`PileupSegment`].
     #[inline]
     pub fn raw_name_bytes(&self) -> &'a [u8] {
         let raw = self.raw_bytes();
@@ -402,6 +568,8 @@ impl<'a> PileupSegment<'a> {
     }
 
     /// Returns SAM [`Flags`] directly from the slab 32-byte BAM header.
+    ///
+    /// See the example on [`PileupSegment`].
     #[inline(always)]
     pub fn flags(&self) -> Flags {
         let raw = self.raw_bytes();
@@ -412,6 +580,8 @@ impl<'a> PileupSegment<'a> {
     }
 
     /// Returns mapping quality (`None` if missing `255`) directly from the slab 32-byte BAM header.
+    ///
+    /// See the example on [`PileupSegment`].
     #[inline(always)]
     pub fn mapping_quality(&self) -> Option<MappingQuality> {
         self.raw_bytes()
@@ -421,6 +591,8 @@ impl<'a> PileupSegment<'a> {
     }
 
     /// Returns the BAM reference sequence ID (`tid`, `None` if unplaced `-1`) directly from the slab.
+    ///
+    /// See the example on [`PileupSegment`].
     #[inline(always)]
     pub fn reference_sequence_id(&self) -> Option<usize> {
         let raw = self.raw_bytes();
@@ -432,6 +604,8 @@ impl<'a> PileupSegment<'a> {
     }
 
     /// Returns the 1-based alignment start position directly from the slab 32-byte header.
+    ///
+    /// See the example on [`PileupSegment`].
     #[inline(always)]
     pub fn alignment_start(&self) -> Option<Position> {
         let raw = self.raw_bytes();
@@ -446,6 +620,8 @@ impl<'a> PileupSegment<'a> {
     }
 
     /// Returns the mate BAM reference sequence ID (`None` if `-1`) directly from the slab.
+    ///
+    /// See the example on [`PileupSegment`].
     #[inline(always)]
     pub fn mate_reference_sequence_id(&self) -> Option<usize> {
         let raw = self.raw_bytes();
@@ -457,6 +633,8 @@ impl<'a> PileupSegment<'a> {
     }
 
     /// Returns the 1-based mate alignment start position directly from the slab 32-byte header.
+    ///
+    /// See the example on [`PileupSegment`].
     #[inline(always)]
     pub fn mate_alignment_start(&self) -> Option<Position> {
         let raw = self.raw_bytes();
@@ -471,6 +649,8 @@ impl<'a> PileupSegment<'a> {
     }
 
     /// Returns the signed template length (`TLEN`) directly from the slab 32-byte header.
+    ///
+    /// See the example on [`PileupSegment`].
     #[inline(always)]
     pub fn template_length(&self) -> i32 {
         let raw = self.raw_bytes();
@@ -486,6 +666,8 @@ impl<'a> PileupSegment<'a> {
     /// For reads with more than 65,535 CIGAR ops this is the two-op placeholder (`<l_seq>S <ref_len>N`)
     /// and the real CIGAR lives in the `CG` tag; use [`Self::effective_cigar_bytes`] to get the
     /// CIGAR that `htslib` (and this crate's pileup/depth engines) walk.
+    ///
+    /// See the example on [`PileupSegment`].
     #[inline]
     pub fn cigar_bytes(&self) -> &'a [u8] {
         let Some(off) = self.raw_section_offsets() else {
@@ -501,12 +683,16 @@ impl<'a> PileupSegment<'a> {
     /// length `>= n_cigar_op`), in which case the `CG` payload is returned, exactly like
     /// `htslib`'s `bam_tag2cigar`. [`Self::query_pos`], [`Self::indel`], [`Self::is_head`] and
     /// [`Self::is_tail`] are all derived from this CIGAR. Malformed records yield an empty slice.
+    ///
+    /// See the example on [`PileupSegment`].
     #[inline]
     pub fn effective_cigar_bytes(&self) -> &'a [u8] {
         crate::ext::effective_cigar_bytes(self.raw_bytes()).unwrap_or(&[])
     }
 
     /// Returns the raw BAM auxiliary tag data section directly from the slab.
+    ///
+    /// See the example on [`PileupSegment`].
     #[inline]
     pub fn aux_bytes(&self) -> &'a [u8] {
         let Some(off) = self.raw_section_offsets() else {
@@ -516,30 +702,40 @@ impl<'a> PileupSegment<'a> {
     }
 
     /// Zero-copy raw auxiliary tag lookup directly over the slab record's aux bytes.
+    ///
+    /// See the example on [`PileupSegment`] and [`AuxValueRef`].
     #[inline]
     pub fn aux_raw(&self, tag: [u8; 2]) -> io::Result<Option<AuxValueRef<'a>>> {
         find_aux_raw(self.aux_bytes(), tag)
     }
 
     /// Zero-copy integer auxiliary tag lookup (`c/C/s/S/i/I` -> `i64`) directly from the slab.
+    ///
+    /// See the example on [`PileupSegment`].
     #[inline]
     pub fn aux_int(&self, tag: [u8; 2]) -> io::Result<Option<i64>> {
         find_aux_int(self.aux_bytes(), tag)
     }
 
     /// Zero-copy string/hex auxiliary tag lookup (`Z`/`H`) directly from the slab.
+    ///
+    /// See the example on [`PileupSegment`].
     #[inline]
     pub fn aux_str(&self, tag: [u8; 2]) -> io::Result<Option<&'a [u8]>> {
         find_aux_str(self.aux_bytes(), tag)
     }
 
     /// Zero-copy float auxiliary tag lookup (`f` -> `f32`) directly from the slab.
+    ///
+    /// See the example on [`PileupSegment`].
     #[inline]
     pub fn aux_float(&self, tag: [u8; 2]) -> io::Result<Option<f32>> {
         find_aux_float(self.aux_bytes(), tag)
     }
 
     /// Returns the raw Phred base quality bytes (`0..=93` or `0xFF` missing) directly from the slab.
+    ///
+    /// See the example on [`PileupSegment`].
     #[inline]
     pub fn quality_scores_bytes(&self) -> &'a [u8] {
         let Some(off) = self.raw_section_offsets() else {
@@ -564,6 +760,8 @@ impl<'a> PileupSegment<'a> {
     }
 
     /// Batch-decodes this read's full sequence as uppercase ASCII directly from the slab into `dst`.
+    ///
+    /// See the example on [`PileupSegment`].
     #[inline]
     pub fn decode_sequence_into(&self, dst: &mut Vec<u8>) {
         let (packed, l_seq) = self.packed_sequence_slice();
@@ -572,6 +770,8 @@ impl<'a> PileupSegment<'a> {
 
     /// Batch-decodes this read's full sequence into an existing `String` buffer directly from the
     /// slab without reallocation once warmed up.
+    ///
+    /// See the example on [`PileupSegment`].
     #[inline]
     pub fn decode_sequence_string_into(&self, dst: &mut String) {
         let (packed, l_seq) = self.packed_sequence_slice();
@@ -579,12 +779,16 @@ impl<'a> PileupSegment<'a> {
     }
 
     /// Copies this read's validated binary record bytes into an owned [`RawRecord`].
+    ///
+    /// See the example on [`PileupSegment`].
     #[inline]
     pub fn to_raw_record(&self) -> RawRecord {
         RawRecord::from_validated_slice(self.raw_bytes())
     }
 
     /// Returns the 0-based read coordinate at this column (`None` for deletions and ref-skips).
+    ///
+    /// See the example on [`PileupSegment`].
     #[inline]
     pub fn query_pos(&self) -> Option<usize> {
         if (self.entry.flags & SEG_FLAG_HAS_QUERY_POS) != 0 {
@@ -596,6 +800,8 @@ impl<'a> PileupSegment<'a> {
 
     /// Returns the uppercase ASCII base (`A`/`C`/`G`/`T`/`N`/`=`/...) at this position, or `None`
     /// if this segment is a deletion, ref-skip, or has empty (`*`) sequence.
+    ///
+    /// See the example on [`PileupSegment`].
     #[inline(always)]
     pub fn base(&self) -> Option<u8> {
         (self.entry.base != 0).then_some(self.entry.base)
@@ -603,30 +809,40 @@ impl<'a> PileupSegment<'a> {
 
     /// Returns the Phred base quality (`0..=93`) at this position, or `None` if deletion, ref-skip,
     /// missing quality (`0xFF`), or empty (`*`) sequence.
+    ///
+    /// See the example on [`PileupSegment`].
     #[inline(always)]
     pub fn qual(&self) -> Option<u8> {
         (self.entry.qual != 0xFF).then_some(self.entry.qual)
     }
 
     /// Returns `true` if the read has a deletion (`D`) at this column.
+    ///
+    /// See the example on [`PileupSegment`].
     #[inline]
     pub fn is_del(&self) -> bool {
         (self.entry.flags & SEG_FLAG_DEL) != 0
     }
 
     /// Returns `true` if the read has a reference skip (`N`) at this column.
+    ///
+    /// See the example on [`PileupSegment`].
     #[inline]
     pub fn is_refskip(&self) -> bool {
         (self.entry.flags & SEG_FLAG_REFSKIP) != 0
     }
 
     /// Returns `true` if this column is the first reference base of this read alignment.
+    ///
+    /// See the example on [`PileupSegment`].
     #[inline]
     pub fn is_head(&self) -> bool {
         (self.entry.flags & SEG_FLAG_HEAD) != 0
     }
 
     /// Returns `true` if this column is the last reference base of this read alignment.
+    ///
+    /// See the example on [`PileupSegment`].
     #[inline]
     pub fn is_tail(&self) -> bool {
         (self.entry.flags & SEG_FLAG_TAIL) != 0
@@ -637,6 +853,8 @@ impl<'a> PileupSegment<'a> {
     /// following `D` (not inside a deletion) is reported with directly adjacent `D` ops merged
     /// (`1D2D` is `3D`), a following `I` with further `I` ops summed (`P` ops in between are
     /// skipped), and `P` followed by `I` ops reports those `I` ops; `M P D` reports nothing.
+    ///
+    /// See the example on [`PileupSegment`].
     #[inline]
     pub fn indel(&self) -> Indel {
         match (self.entry.flags & SEG_INDEL_MASK) >> SEG_INDEL_SHIFT {
@@ -648,6 +866,9 @@ impl<'a> PileupSegment<'a> {
 
     /// Returns the 0-based read coordinate slice for inserted bases when [`Self::indel`] is
     /// [`Indel::Insertion`].
+    ///
+    /// See the example on [`PileupSegment`]. The range indexes the read, so it can slice the sequence
+    /// that [`Self::decode_sequence_into`] decodes.
     #[inline]
     pub fn insertion_query_range(&self) -> Option<Range<usize>> {
         if ((self.entry.flags & SEG_INDEL_MASK) >> SEG_INDEL_SHIFT) != INDEL_INS {
@@ -667,6 +888,8 @@ impl<'a> PileupSegment<'a> {
 
     /// Appends decoded uppercase ASCII inserted bases into `out`, returning `true` if an insertion
     /// with valid sequence bases was written.
+    ///
+    /// See the example on [`PileupSegment`].
     #[inline]
     pub fn write_inserted_bases(&self, out: &mut Vec<u8>) -> bool {
         let Some(range) = self.insertion_query_range() else {

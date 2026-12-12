@@ -13,6 +13,8 @@
 
 - **Checkpoint cache for deep regions**: a task that cannot decide admission restarts from further back and replays; with deep piles this is O(D^2 / W). Caching admission state at leaf boundaries would make restarts O(D).
 - **Adaptive initial look-back for long-read windows**: the look-back starts at a fixed size and grows 4x per attempt, so 20-60 kb reads can need several restarts. Start from the read-length scale seen in the index or the first chunk.
+- **`MultiBamReader` could take the union of the contigs of all samples**, not those of sample 0: windows and sites are planned with the header of the first reader, so with `regions = None` only its contigs are visited and a region on a contig that only a later sample has is `InvalidInput` (documented at `MultiBamReader::new`).
+- **A run-based check that every pileup entry point gives htslib's columns**: `pileup().map`, `par_pileup_sites`, `par_pileup_windows` and a one-sample `MultiBamReader`. Today the htslib cross-check bins cover the window mode and the admission only.
 - **Restarts at sites just past a leaf start** cost a 1-leaf look-back (+10% on a 4-sample 20k-site panel, multi-BAM). Options: share the look-back across samples, or a small linear-index-guided look-back.
 
 ## Verification

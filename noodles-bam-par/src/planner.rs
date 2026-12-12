@@ -24,6 +24,20 @@ const BAI_METADATA_BIN: usize = 37_450;
 const CSI_UNMAPPED_BACKOFF_WINDOWS: usize = 4096;
 
 /// Tuning parameters for parallel BAM partitioning and BED region coalescing.
+///
+/// # Examples
+///
+/// ```
+/// use noodles_bam_par::PlanConfig;
+///
+/// let config = PlanConfig::default()
+///     .with_target_chunk_bytes(1 << 20) // about 1 MiB of compressed input per task
+///     .with_max_window_bp(1_000_000);
+/// assert_eq!(config.target_chunk_bytes, 1 << 20);
+/// assert_eq!(config.max_window_bp, Some(1_000_000));
+/// ```
+///
+/// Give it to [`ParallelReaderBuilder::plan_config`](crate::ParallelReaderBuilder::plan_config).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PlanConfig {
     /// Target compressed byte budget per Rayon task (default: 4 MiB).
@@ -54,30 +68,62 @@ impl Default for PlanConfig {
 
 impl PlanConfig {
     /// Returns a copy with `target_chunk_bytes` set (clamped to at least 1 byte).
+    ///
+    /// See the example on [`PlanConfig`].
     pub fn with_target_chunk_bytes(mut self, bytes: u64) -> Self {
         self.target_chunk_bytes = bytes.max(1);
         self
     }
 
     /// Returns a copy with `merge_gap_bytes` set.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use noodles_bam_par::PlanConfig;
+    ///
+    /// // Group targets that are at most 64 KiB (compressed) apart into one sweep.
+    /// let config = PlanConfig::default().with_merge_gap_bytes(64 * 1024);
+    /// assert_eq!(config.merge_gap_bytes, 64 * 1024);
+    /// ```
     pub fn with_merge_gap_bytes(mut self, bytes: u64) -> Self {
         self.merge_gap_bytes = bytes;
         self
     }
 
     /// Returns a copy with `halo_bp` set.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use noodles_bam_par::PlanConfig;
+    ///
+    /// let config = PlanConfig::default().with_halo_bp(500);
+    /// assert_eq!(config.halo_bp, 500);
+    /// ```
     pub fn with_halo_bp(mut self, halo_bp: usize) -> Self {
         self.halo_bp = halo_bp;
         self
     }
 
     /// Caps the maximum genomic span (in base pairs) of any emitted pileup window (default: `None`).
+    ///
+    /// See the example on [`PlanConfig`].
     pub fn with_max_window_bp(mut self, max_bp: usize) -> Self {
         self.max_window_bp = Some(max_bp.max(1));
         self
     }
 
     /// Caps the maximum number of targets merged into a single [`RegionTask`] (default: `None`).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use noodles_bam_par::PlanConfig;
+    ///
+    /// let config = PlanConfig::default().with_max_targets_per_task(100);
+    /// assert_eq!(config.max_targets_per_task, Some(100));
+    /// ```
     pub fn with_max_targets_per_task(mut self, max_targets: usize) -> Self {
         self.max_targets_per_task = Some(max_targets.max(1));
         self
@@ -85,6 +131,21 @@ impl PlanConfig {
 }
 
 /// Summary statistics for planned [`RegionTask`] or [`WindowTask`] batches.
+///
+/// # Examples
+///
+/// ```no_run
+/// use noodles_bam_par::{ParallelReader, PlanStats};
+/// use noodles_core::Region;
+///
+/// let reader = ParallelReader::open("sample.bam")?;
+/// let regions: Vec<Region> = vec!["chr20:1-1000000".parse()?];
+///
+/// let tasks = reader.plan_regions(&regions)?;
+/// let stats = PlanStats::from_region_tasks(&tasks);
+/// println!("{} tasks, at most {} compressed bytes each", stats.task_count, stats.max_task_comp_bytes);
+/// # Ok::<_, Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PlanStats {
     /// Number of planned Rayon tasks.
@@ -107,6 +168,16 @@ pub struct PlanStats {
 
 impl PlanStats {
     /// Summarizes a slice of planned [`RegionTask`]s.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use noodles_bam_par::PlanStats;
+    ///
+    /// assert_eq!(PlanStats::from_region_tasks(&[]), PlanStats::default());
+    /// ```
+    ///
+    /// See [`PlanStats`] for a plan of a real file.
     pub fn from_region_tasks(tasks: &[RegionTask]) -> Self {
         if tasks.is_empty() {
             return Self::default();
@@ -132,6 +203,18 @@ impl PlanStats {
     }
 
     /// Summarizes a slice of planned [`WindowTask`]s.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::{ParallelReader, PlanStats};
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    /// let windows = reader.plan_windows(None)?; // the whole genome
+    /// let stats = PlanStats::from_window_tasks(&windows);
+    /// println!("{} windows, {} chunks", stats.task_count, stats.bgzf_chunk_count);
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn from_window_tasks(tasks: &[WindowTask]) -> Self {
         if tasks.is_empty() {
             return Self::default();
@@ -171,6 +254,19 @@ impl PlanStats {
 }
 
 /// Contiguous whole-file virtual-offset partition aligned to BAM record boundaries.
+///
+/// # Examples
+///
+/// ```no_run
+/// use noodles_bam_par::ParallelReader;
+///
+/// let reader = ParallelReader::open("sample.bam")?;
+/// let chunks = reader.par_map_chunks(|_, stream| Ok(stream.chunk()))?; // in file order
+/// for chunk in &chunks {
+///     println!("chunk {}: {} compressed bytes", chunk.chunk_index, chunk.estimated_comp_bytes);
+/// }
+/// # Ok::<_, std::io::Error>(())
+/// ```
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ByteChunk {
     /// Zero-based sequential order of this chunk in the planned range.
@@ -184,6 +280,24 @@ pub struct ByteChunk {
 }
 
 /// Single resolved region or split sub-tile inside a [`RegionTask`].
+///
+/// # Examples
+///
+/// ```no_run
+/// use noodles_bam_par::ParallelReader;
+/// use noodles_core::Region;
+///
+/// let reader = ParallelReader::open("sample.bam")?;
+/// let regions: Vec<Region> = vec!["chr20:100-200".parse()?, "chr20:150-300".parse()?];
+///
+/// for task in reader.plan_regions(&regions)? {
+///     for target in &task.targets {
+///         // `original_index` is the index of the region in `regions`.
+///         println!("{} {}-{}", target.original_index, target.start, target.end);
+///     }
+/// }
+/// # Ok::<_, Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TargetRegion {
     /// Original index of this region in the caller's `&[Region]` slice.
@@ -198,6 +312,30 @@ pub struct TargetRegion {
 }
 
 /// Coalesced parallel region-fetch unit covering one or more targets on one reference sequence.
+///
+/// # Examples
+///
+/// ```no_run
+/// use noodles_bam_par::ParallelReader;
+/// use noodles_core::Region;
+///
+/// let reader = ParallelReader::open("sample.bam")?;
+/// let regions: Vec<Region> = vec!["chr20:100-200".parse()?, "chr21:1-500".parse()?];
+///
+/// for task in reader.plan_regions(&regions)? {
+///     println!(
+///         "task {}: reference sequence {}, {} targets, {} compressed bytes",
+///         task.task_index,
+///         task.reference_sequence_id,
+///         task.targets.len(),
+///         task.estimated_comp_bytes,
+///     );
+/// }
+/// # Ok::<_, Box<dyn std::error::Error>>(())
+/// ```
+///
+/// The closure of [`ParallelReader::par_fetch_regions`](crate::ParallelReader::par_fetch_regions)
+/// gets the task it works on.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RegionTask {
     /// Deterministic sorted task ordinal (`0..N`).
@@ -226,6 +364,20 @@ pub struct RegionTask {
 /// and friends) plan their windows with internal byte-balanced boundaries shifted `1024` bp into an
 /// index leaf (`leaf start + 1024`); callbacks see those snapped intervals in the `&WindowTask`
 /// they receive.
+///
+/// # Examples
+///
+/// ```no_run
+/// use noodles_bam_par::ParallelReader;
+///
+/// let reader = ParallelReader::open("sample.bam")?;
+///
+/// for window in reader.plan_windows(None)? {
+///     let (start, end) = window.emit_range(); // 1-based, inclusive, disjoint from other windows
+///     println!("{}:{start}-{end}", window.reference_sequence_id);
+/// }
+/// # Ok::<_, std::io::Error>(())
+/// ```
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WindowTask {
     /// Deterministic genomic order ordinal (`0..N`).
@@ -244,6 +396,8 @@ pub struct WindowTask {
 
 impl WindowTask {
     /// Returns the 1-based inclusive `(start, end)` bounds of [`Self::emit_interval`].
+    ///
+    /// See the example on [`WindowTask`].
     #[inline]
     pub fn emit_range(&self) -> (usize, usize) {
         let start = self.emit_interval.start().map(usize::from).unwrap_or(1);
@@ -252,6 +406,17 @@ impl WindowTask {
     }
 
     /// Returns the number of bases covered by [`Self::emit_interval`] (`end - start + 1`).
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::ParallelReader;
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    /// let bases: usize = reader.plan_windows(None)?.iter().map(|w| w.emit_len()).sum();
+    /// # let _ = bases;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     #[inline]
     pub fn emit_len(&self) -> usize {
         let (start, end) = self.emit_range();
@@ -259,6 +424,9 @@ impl WindowTask {
     }
 
     /// Returns the 1-based inclusive `(start, end)` bounds of [`Self::fetch_interval`].
+    ///
+    /// See the example on [`WindowTask`]; `fetch_range` is the interval that the records are read for
+    /// (the emit interval plus [`PlanConfig::halo_bp`] on each side).
     #[inline]
     pub fn fetch_range(&self) -> (usize, usize) {
         let start = self.fetch_interval.start().map(usize::from).unwrap_or(1);
@@ -316,6 +484,22 @@ pub(crate) fn leaf_end(pos0: u64, min_shift: u8) -> u64 {
 ///
 /// Accepts either `.bai` or `.csi` (`noodles_bam::Index`). Returned tasks are ordered descending by
 /// `estimated_comp_bytes` (LPT scheduling) and carry their sequential `chunk_index`.
+///
+/// # Examples
+///
+/// ```no_run
+/// use noodles_bam_par::{ParallelReader, PlanConfig, plan_whole_file};
+///
+/// let reader = ParallelReader::open("sample.bam")?;
+/// let file_len = std::fs::metadata("sample.bam")?.len();
+/// let index = reader.index().expect("sample.bam has an index");
+///
+/// let chunks = plan_whole_file(reader.header_end(), file_len, index, PlanConfig::default());
+/// println!("{} chunks", chunks.len());
+/// # Ok::<_, std::io::Error>(())
+/// ```
+///
+/// Without an index use [`plan_unindexed_file`](crate::plan_unindexed_file).
 pub fn plan_whole_file(
     header_end: VirtualPosition,
     file_len: u64,
@@ -1272,6 +1456,23 @@ fn coalesce_raw_tiles(
 ///
 /// Works identically with `.bai` or `.csi` (`noodles_bam::Index`). Returned tasks are ordered by
 /// heavy site-density-weighted LPT first, then genomic order.
+///
+/// # Examples
+///
+/// ```no_run
+/// use noodles_bam_par::{ParallelReader, PlanConfig, plan_regions};
+/// use noodles_core::Region;
+///
+/// let reader = ParallelReader::open("sample.bam")?;
+/// let index = reader.index().expect("sample.bam has an index");
+/// let regions: Vec<Region> = vec!["chr20:100-200".parse()?];
+///
+/// let tasks = plan_regions(reader.header(), index, &regions, PlanConfig::default())?;
+/// # let _ = tasks;
+/// # Ok::<_, Box<dyn std::error::Error>>(())
+/// ```
+///
+/// [`ParallelReader::plan_regions`](crate::ParallelReader::plan_regions) does the same with the settings of the reader.
 pub fn plan_regions(
     header: &sam::Header,
     index: &BamIndex,
@@ -1283,6 +1484,23 @@ pub fn plan_regions(
 
 /// Plans strictly disjoint site spans coalesced into byte-bounded [`RegionTask`]s for site-jumping
 /// pileup ([`ParallelReader::par_pileup_sites`](crate::ParallelReader::par_pileup_sites)).
+///
+/// # Examples
+///
+/// ```no_run
+/// use noodles_bam_par::{ParallelReader, PlanConfig, plan_regions_for_sites};
+/// use noodles_core::Region;
+///
+/// let reader = ParallelReader::open("sample.bam")?;
+/// let index = reader.index().expect("sample.bam has an index");
+/// let sites: Vec<Region> = vec!["chr20:150".parse()?, "chr20:9000".parse()?];
+///
+/// let tasks = plan_regions_for_sites(reader.header(), index, &sites, PlanConfig::default())?;
+/// # let _ = tasks;
+/// # Ok::<_, Box<dyn std::error::Error>>(())
+/// ```
+///
+/// [`ParallelReader::plan_sites`](crate::ParallelReader::plan_sites) does the same with the settings of the reader.
 pub fn plan_regions_for_sites(
     header: &sam::Header,
     index: &BamIndex,
@@ -1772,6 +1990,21 @@ fn plan_sites_impl(
 /// pileup/analysis windows with disjoint `emit_interval`s and optional `±halo_bp` padding.
 ///
 /// Returned tasks are ordered by heavy LPT first, then genomic order.
+///
+/// # Examples
+///
+/// ```no_run
+/// use noodles_bam_par::{ParallelReader, PlanConfig, plan_windows};
+///
+/// let reader = ParallelReader::open("sample.bam")?;
+/// let index = reader.index().expect("sample.bam has an index");
+///
+/// let windows = plan_windows(reader.header(), index, None, PlanConfig::default())?;
+/// # let _ = windows;
+/// # Ok::<_, std::io::Error>(())
+/// ```
+///
+/// [`ParallelReader::plan_windows`](crate::ParallelReader::plan_windows) does the same with the settings of the reader.
 pub fn plan_windows(
     header: &sam::Header,
     index: &BamIndex,
@@ -2305,6 +2538,20 @@ fn split_interval_by_index_bytes(
 }
 
 /// Merges overlapping or nearby BGZF [`Chunk`]s sorted by start offset.
+///
+/// # Examples
+///
+/// ```
+/// use noodles_bam_par::merge_bgzf_chunks;
+/// use noodles_bgzf::VirtualPosition;
+/// use noodles_csi::binning_index::index::reference_sequence::bin::Chunk;
+///
+/// let at = |compressed: u64| VirtualPosition::from(compressed << 16);
+/// let chunks = vec![Chunk::new(at(0), at(100)), Chunk::new(at(150), at(200))];
+///
+/// assert_eq!(merge_bgzf_chunks(chunks.clone(), 0).len(), 2);
+/// assert_eq!(merge_bgzf_chunks(chunks, 100).len(), 1); // a gap of 50 bytes is merged
+/// ```
 pub fn merge_bgzf_chunks(mut chunks: Vec<Chunk>, merge_gap_bytes: u64) -> Vec<Chunk> {
     if chunks.len() <= 1 {
         return chunks;

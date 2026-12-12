@@ -5,6 +5,20 @@ use std::io;
 use bstr::ByteSlice;
 
 /// Zero-copy borrowed auxiliary tag value decoded directly from BAM binary `data()` bytes.
+///
+/// # Examples
+///
+/// ```
+/// use noodles_bam_par::{AuxValueRef, find_aux_raw};
+///
+/// // Aux data of a record: `NM:C:3` and `RG:Z:grp1`.
+/// let aux = b"NMC\x03RGZgrp1\0";
+///
+/// assert_eq!(find_aux_raw(aux, *b"NM")?, Some(AuxValueRef::Int(3)));
+/// assert_eq!(find_aux_raw(aux, *b"RG")?, Some(AuxValueRef::Str(b"grp1")));
+/// assert_eq!(find_aux_raw(aux, *b"XX")?, None);
+/// # Ok::<_, std::io::Error>(())
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum AuxValueRef<'a> {
     /// Printable character (`A`).
@@ -29,6 +43,13 @@ pub enum AuxValueRef<'a> {
 }
 
 /// Scans `aux` bytes for `target` without allocating or decoding unrelated tags.
+///
+/// See [`AuxValueRef`] for a runnable example. On a record, use
+/// [`RecordRefExt::aux_raw`](crate::RecordRefExt::aux_raw), which passes the aux bytes for you.
+///
+/// # Errors
+///
+/// `InvalidData` if the aux bytes are truncated before the tag is found.
 pub fn find_aux_raw<'a>(aux: &'a [u8], target: [u8; 2]) -> io::Result<Option<AuxValueRef<'a>>> {
     let mut p = 0usize;
     while p < aux.len() {
@@ -198,6 +219,17 @@ pub fn find_aux_raw<'a>(aux: &'a [u8], target: [u8; 2]) -> io::Result<Option<Aux
 }
 
 /// Scans `aux` for an integer tag (`c/C/s/S/i/I`) and returns its `i64` value.
+///
+/// # Examples
+///
+/// ```
+/// use noodles_bam_par::find_aux_int;
+///
+/// let aux = b"NMC\x03RGZgrp1\0";
+/// assert_eq!(find_aux_int(aux, *b"NM")?, Some(3));
+/// assert_eq!(find_aux_int(aux, *b"RG")?, None); // not an integer tag
+/// # Ok::<_, std::io::Error>(())
+/// ```
 #[inline]
 pub fn find_aux_int(aux: &[u8], target: [u8; 2]) -> io::Result<Option<i64>> {
     match find_aux_raw(aux, target)? {
@@ -207,6 +239,17 @@ pub fn find_aux_int(aux: &[u8], target: [u8; 2]) -> io::Result<Option<i64>> {
 }
 
 /// Scans `aux` for a string (`Z`) or hex (`H`) tag and returns its borrowed bytes without NUL.
+///
+/// # Examples
+///
+/// ```
+/// use noodles_bam_par::find_aux_str;
+///
+/// let aux = b"NMC\x03RGZgrp1\0";
+/// assert_eq!(find_aux_str(aux, *b"RG")?, Some(&b"grp1"[..]));
+/// assert_eq!(find_aux_str(aux, *b"NM")?, None); // not a string tag
+/// # Ok::<_, std::io::Error>(())
+/// ```
 #[inline]
 pub fn find_aux_str(aux: &[u8], target: [u8; 2]) -> io::Result<Option<&[u8]>> {
     match find_aux_raw(aux, target)? {
@@ -216,6 +259,18 @@ pub fn find_aux_str(aux: &[u8], target: [u8; 2]) -> io::Result<Option<&[u8]>> {
 }
 
 /// Scans `aux` for a float (`f`) tag and returns its `f32` value.
+///
+/// # Examples
+///
+/// ```
+/// use noodles_bam_par::find_aux_float;
+///
+/// let mut aux = b"XFf".to_vec();
+/// aux.extend_from_slice(&1.5f32.to_le_bytes());
+/// assert_eq!(find_aux_float(&aux, *b"XF")?, Some(1.5));
+/// assert_eq!(find_aux_float(&aux, *b"NM")?, None);
+/// # Ok::<_, std::io::Error>(())
+/// ```
 #[inline]
 pub fn find_aux_float(aux: &[u8], target: [u8; 2]) -> io::Result<Option<f32>> {
     match find_aux_raw(aux, target)? {

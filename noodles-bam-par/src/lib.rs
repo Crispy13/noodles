@@ -1,5 +1,28 @@
 //! **noodles-bam-par** reads and writes BAM files on all cores. It sits next to [`noodles_bam`]
-//! (which it does not change), has its API, and returns the same records.
+//! (which it does not change), has its API, and returns the same records. It has two layers:
+//!
+//! - the **noodles API**: [`io::Reader`], [`io::IndexedReader`] and [`io::Writer`] are drop-ins for
+//!   the types of `noodles_bam::io`, with the same methods and the same records;
+//! - the **fast API**: [`ParallelReader`] reads, queries, writes and piles up on a thread pool,
+//!   with methods that the noodles types do not have.
+//!
+//! # I want to ...
+//!
+//! | I want to | Use |
+//! |---|---|
+//! | Read a whole file | [`ParallelReader::records`] (a loop), [`ParallelReader::par_records`] (rayon), [`ParallelReader::par_fold_records`] (light work) |
+//! | Query one region | [`ParallelReader::query`] (a loop), [`ParallelReader::par_query_fold`] (light work) |
+//! | Query many regions | [`ParallelReader::par_fetch_regions`], [`ParallelReader::par_fetch_regions_fold`] |
+//! | Filter records | [`ParallelReaderBuilder::filter`] with a [`RecordFilter`] |
+//! | Write or convert | [`io::Writer`], [`ParallelWriter`], [`ParallelReader::par_filter_to_writer`], [`ParallelReader::par_query_to_writer`] |
+//! | Read `stdin` or a pipe | [`StreamReader`] |
+//! | Depth per base | [`ParallelReader::par_depth`] |
+//! | Pileup columns | [`ParallelReader::pileup`] (see [`PileupQuery`]) |
+//! | Tumor and normal, cohorts | [`MultiBamReader::par_pileup`] |
+//! | Pileup at VCF sites | [`ParallelReader::par_pileup_sites`] |
+//! | Cancel a run, show progress | [`CancelToken`], [`Progress`] |
+//!
+//! Examples of each are below.
 //!
 //! # The noodles API
 //!
@@ -188,15 +211,20 @@
 //! # Ok::<_, Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! Depth (as `samtools depth`) and `pysam`-style pileup columns:
+//! Depth and `pysam`-style pileup columns. The filter below is the default set of `samtools depth`,
+//! `samtools mpileup` and `pysam`: they drop `UNMAP`, `SECONDARY`, `QCFAIL` and `DUP` reads, but not
+//! `SUPPLEMENTARY` ones, which [`RecordFilter::mapped_primary`] also drops.
 //!
 //! ```no_run
 //! use noodles_bam_par::{ParallelReader, RecordFilter};
 //! use noodles_core::Region;
+//! use noodles_sam::alignment::record::Flags;
 //!
 //! let region: Region = "chr20:1-1000000".parse()?;
 //! let reader = ParallelReader::builder("sample.bam")
-//!     .filter(RecordFilter::mapped_primary())
+//!     .filter(RecordFilter::all().exclude_flags(
+//!         Flags::UNMAPPED | Flags::SECONDARY | Flags::QC_FAIL | Flags::DUPLICATE,
+//!     ))
 //!     .build()?;
 //!
 //! let depths: Vec<u32> = reader.par_depth(&region)?; // one value per base of the region
@@ -211,7 +239,38 @@
 //! ```
 //!
 //! `PileupConfig::max_depth` follows htslib's rule exactly, so a column can be deeper than
-//! `max_depth` (see [`PileupConfig`]).
+//! `max_depth` (see [`PileupConfig`]). `par_depth` applies no `max_depth` and no base-quality
+//! filter.
+//!
+//! Which pileup API:
+//!
+//! | You want | Use |
+//! |---|---|
+//! | Columns of one region | `reader.pileup(&region).map(..)` / `.for_each(..)` / `.reduce(..)` |
+//! | Many regions | [`reader.pileup_regions(&regions)`](ParallelReader::pileup_regions) |
+//! | Only some sites (VCF) | [`par_pileup_sites`](ParallelReader::par_pileup_sites) / [`par_pileup_sites_fold`](ParallelReader::par_pileup_sites_fold) |
+//! | Your own windows, per-window state | [`par_pileup_windows`](ParallelReader::par_pileup_windows) / [`par_pileup_windows_fold`](ParallelReader::par_pileup_windows_fold) |
+//! | Depth only | [`par_depth`](ParallelReader::par_depth) |
+//! | Tumor/normal, cohorts | [`MultiBamReader::par_pileup`] and its siblings |
+//!
+//! Columns at the sites of a VCF only (nearby sites share BGZF blocks, so pass them all at once):
+//!
+//! ```no_run
+//! use noodles_bam_par::{ParallelReader, PileupConfig};
+//! use noodles_core::Region;
+//!
+//! let reader = ParallelReader::open("sample.bam")?;
+//! let sites: Vec<Region> = vec!["chr20:100000".parse()?, "chr20:250000".parse()?];
+//!
+//! // One `Vec` per task, in genomic order.
+//! let per_task = reader.par_pileup_sites(&sites, PileupConfig::default(), Vec::new, |acc, col| {
+//!     acc.push((col.pos(), col.depth()));
+//!     Ok(())
+//! })?;
+//! let columns: Vec<(usize, usize)> = per_task.into_iter().flatten().collect();
+//! # let _ = columns;
+//! # Ok::<_, Box<dyn std::error::Error>>(())
+//! ```
 //!
 //! Tumor and normal, or any cohort, in lockstep ([`MultiBamReader`]):
 //!
@@ -231,6 +290,39 @@
 //!     Ok(())
 //! })?;
 //! # Ok::<_, Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! Cancel a run from another thread and watch its progress:
+//!
+//! ```no_run
+//! use std::{io, thread, time::Duration};
+//! use noodles_bam_par::{CancelToken, ParallelReader, Progress};
+//!
+//! let token = CancelToken::new();
+//! let progress = Progress::new();
+//! let reader = ParallelReader::builder("sample.bam")
+//!     .cancel_token(token.clone())
+//!     .progress(progress.clone())
+//!     .build()?;
+//!
+//! let watcher = thread::spawn({
+//!     let progress = progress.clone();
+//!     move || {
+//!         thread::sleep(Duration::from_secs(10));
+//!         println!("{} records so far", progress.snapshot().records_passed);
+//!         token.cancel();
+//!     }
+//! });
+//!
+//! for result in reader.records() {
+//!     match result {
+//!         Ok(_record) => {}
+//!         Err(e) if e.kind() == io::ErrorKind::Interrupted => break, // cancelled
+//!         Err(e) => return Err(e),
+//!     }
+//! }
+//! # watcher.join().unwrap();
+//! # Ok::<_, io::Error>(())
 //! ```
 //!
 //! # Coming from noodles-bam
@@ -295,6 +387,10 @@
 //! - The ordered APIs (`par_chunks_ordered`, ...) deliver a strict prefix and return `Ok`.
 //! - The other `par_*` closure APIs only stop early and may return `Ok` with an incomplete
 //!   result, so check [`CancelToken::is_cancelled`] afterwards.
+//! - The pileup and depth APIs ([`PileupQuery`], the `par_pileup*` methods, `par_depth_windows`)
+//!   return `Ok` with the windows or tasks that were complete, which are not always a prefix; a
+//!   window cut short is left out, never returned partly filled (see
+//!   [`ParallelReader::par_pileup_windows`]). [`ParallelReader::par_depth`] zeroes such windows.
 //! - Do not [`reset`](CancelToken::reset) a token while a call that uses it is running.
 //!
 //! A panic in your closure is re-raised in the thread that made the call; the reader stays usable.

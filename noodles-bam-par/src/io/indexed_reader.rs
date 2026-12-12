@@ -216,16 +216,43 @@ impl<R> fmt::Debug for IndexedReader<R> {
 
 impl<R> IndexedReader<R> {
     /// Returns a reference to the underlying reader.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use noodles_bam_par::{bai, io::IndexedReader};
+    ///
+    /// let reader = IndexedReader::new(&[][..], bai::Index::default());
+    /// let _inner = reader.get_ref();
+    /// ```
     pub fn get_ref(&self) -> &R {
         self.inner.get_ref()
     }
 
     /// Returns a mutable reference to the underlying reader.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use noodles_bam_par::{bai, io::IndexedReader};
+    ///
+    /// let mut reader = IndexedReader::new(&[][..], bai::Index::default());
+    /// let _inner = reader.get_mut();
+    /// ```
     pub fn get_mut(&mut self) -> &mut R {
         self.inner.get_mut()
     }
 
     /// Returns the underlying reader.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use noodles_bam_par::{bai, io::IndexedReader};
+    ///
+    /// let reader = IndexedReader::new(&[][..], bai::Index::default());
+    /// let _inner = reader.into_inner();
+    /// ```
     pub fn into_inner(self) -> R {
         self.inner.into_inner()
     }
@@ -236,16 +263,60 @@ where
     R: Read,
 {
     /// Returns a BAM header reader.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use std::io::Read;
+    /// use noodles_bam_par as bam;
+    ///
+    /// let mut reader = bam::io::indexed_reader::Builder::default().build_from_path("sample.bam")?;
+    ///
+    /// let mut header_reader = reader.header_reader();
+    /// header_reader.read_magic_number()?;
+    ///
+    /// let mut raw_sam_header_reader = header_reader.raw_sam_header_reader()?;
+    /// let mut raw_header = String::new();
+    /// raw_sam_header_reader.read_to_string(&mut raw_header)?;
+    /// raw_sam_header_reader.discard_to_end()?;
+    ///
+    /// header_reader.read_reference_sequences()?;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn header_reader(&mut self) -> header::Reader<&mut R> {
         self.inner.header_reader()
     }
 
     /// Reads the SAM header.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par as bam;
+    ///
+    /// let mut reader = bam::io::indexed_reader::Builder::default().build_from_path("sample.bam")?;
+    /// let header = reader.read_header()?;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn read_header(&mut self) -> io::Result<sam::Header> {
         self.inner.read_header()
     }
 
     /// Reads a record into an alignment record buffer.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par as bam;
+    /// use noodles_sam::alignment::RecordBuf;
+    ///
+    /// let mut reader = bam::io::indexed_reader::Builder::default().build_from_path("sample.bam")?;
+    /// let header = reader.read_header()?;
+    ///
+    /// let mut record = RecordBuf::default();
+    /// reader.read_record_buf(&header, &mut record)?;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn read_record_buf(
         &mut self,
         header: &sam::Header,
@@ -255,22 +326,75 @@ where
     }
 
     /// Reads a record.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par as bam;
+    ///
+    /// let mut reader = bam::io::indexed_reader::Builder::default().build_from_path("sample.bam")?;
+    /// reader.read_header()?;
+    ///
+    /// let mut record = bam::Record::default();
+    /// reader.read_record(&mut record)?;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn read_record(&mut self, record: &mut bam::Record) -> io::Result<usize> {
         self.inner.read_record(record)
     }
 
     /// Returns an iterator over alignment record buffers starting from the current stream
     /// position.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par as bam;
+    ///
+    /// let mut reader = bam::io::indexed_reader::Builder::default().build_from_path("sample.bam")?;
+    /// let header = reader.read_header()?;
+    ///
+    /// for result in reader.record_bufs(&header) {
+    ///     let record = result?;
+    ///     println!("{:?}", record);
+    /// }
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn record_bufs<'r, 'h: 'r>(&'r mut self, header: &'h sam::Header) -> RecordBufs<'r, 'h, R> {
         self.inner.record_bufs(header)
     }
 
     /// Returns an iterator over records.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par as bam;
+    ///
+    /// let mut reader = bam::io::indexed_reader::Builder::default().build_from_path("sample.bam")?;
+    /// reader.read_header()?;
+    ///
+    /// for result in reader.records() {
+    ///     let record = result?;
+    ///     // ...
+    /// }
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn records(&mut self) -> Records<'_, R> {
         self.inner.records()
     }
 
     /// Returns the associated index.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par as bam;
+    ///
+    /// let reader = bam::io::indexed_reader::Builder::default().build_from_path("sample.bam")?;
+    /// let _index = reader.index(); // a `&dyn BinningIndex`
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn index(&self) -> &dyn BinningIndex {
         self.index.as_binning()
     }
@@ -319,6 +443,22 @@ where
     /// its interval is past the largest position of the index. An interval that starts past the
     /// end of its reference sequence selects nothing. The errors of seeking and reading the file
     /// are returned by the iterator.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par as bam;
+    ///
+    /// let mut reader = bam::io::indexed_reader::Builder::default().build_from_path("sample.bam")?;
+    /// let header = reader.read_header()?;
+    /// let region = "sq0:8-13".parse()?;
+    ///
+    /// for result in reader.query(&header, &region)?.records() {
+    ///     let record = result?;
+    ///     // ...
+    /// }
+    /// # Ok::<_, Box<dyn std::error::Error>>(())
+    /// ```
     pub fn query<'r, 'h: 'r>(
         &'r mut self,
         header: &'h sam::Header,
@@ -345,6 +485,21 @@ where
     /// # Errors
     ///
     /// The error of seeking to the first record or to the unmapped region.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par as bam;
+    ///
+    /// let mut reader = bam::io::indexed_reader::Builder::default().build_from_path("sample.bam")?;
+    /// reader.read_header()?;
+    ///
+    /// for result in reader.query_unmapped()? {
+    ///     let record = result?;
+    ///     // ...
+    /// }
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn query_unmapped(&mut self) -> io::Result<impl Iterator<Item = io::Result<bam::Record>>> {
         self.inner
             .query_unmapped(&Delegate(self.index.as_binning()))

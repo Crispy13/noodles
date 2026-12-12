@@ -58,6 +58,25 @@ fn events_comp_bytes(events: &[(usize, usize, u64)]) -> u64 {
 }
 
 /// Per-BAM slice of chunks and resolved reference sequence ID for one [`MultiWindowTask`].
+///
+/// # Examples
+///
+/// ```no_run
+/// use noodles_bam_par::{MultiBamReader, ParallelReader};
+///
+/// let multi = MultiBamReader::new(vec![
+///     ParallelReader::open("tumor.bam")?,
+///     ParallelReader::open("normal.bam")?,
+/// ])?;
+///
+/// for window in multi.plan_windows_in_order(None)? {
+///     for (sample, per_bam) in window.per_bam.iter().enumerate() {
+///         // `None`: the sample has no such contig.
+///         println!("sample {sample}: tid {:?}, {} chunks", per_bam.reference_sequence_id, per_bam.bgzf_chunks.len());
+///     }
+/// }
+/// # Ok::<_, std::io::Error>(())
+/// ```
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PerBamWindow {
     /// Reference sequence ID in that BAM's header (`None` if contig is absent in that BAM).
@@ -68,6 +87,23 @@ pub struct PerBamWindow {
 
 /// Synchronized genomic window shared across all BAMs in a [`MultiBamReader`],
 /// load-balanced by joint compressed byte cost (`sum_i bytes_i`).
+///
+/// # Examples
+///
+/// ```no_run
+/// use noodles_bam_par::{MultiBamReader, ParallelReader};
+///
+/// let multi = MultiBamReader::new(vec![
+///     ParallelReader::open("tumor.bam")?,
+///     ParallelReader::open("normal.bam")?,
+/// ])?;
+///
+/// for window in multi.plan_windows_in_order(None)? {
+///     let (start, end) = window.emit_range(); // 1-based, inclusive, disjoint from other windows
+///     println!("{}:{start}-{end} ({} bases)", window.reference_name, window.emit_len());
+/// }
+/// # Ok::<_, std::io::Error>(())
+/// ```
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MultiWindowTask {
     /// Deterministic genomic order ordinal (`0..N`).
@@ -86,6 +122,8 @@ pub struct MultiWindowTask {
 
 impl MultiWindowTask {
     /// Returns the 1-based inclusive `(start, end)` bounds of [`Self::emit_interval`].
+    ///
+    /// See the example on [`MultiWindowTask`].
     #[inline]
     pub fn emit_range(&self) -> (usize, usize) {
         let start = self.emit_interval.start().map(usize::from).unwrap_or(1);
@@ -94,6 +132,8 @@ impl MultiWindowTask {
     }
 
     /// Returns the number of bases covered by [`Self::emit_interval`] (`end - start + 1`).
+    ///
+    /// See the example on [`MultiWindowTask`].
     #[inline]
     pub fn emit_len(&self) -> usize {
         let (start, end) = self.emit_range();
@@ -101,6 +141,8 @@ impl MultiWindowTask {
     }
 
     /// Returns the 1-based inclusive `(start, end)` bounds of [`Self::fetch_interval`].
+    ///
+    /// See the example on [`MultiWindowTask`]; this is the interval that the records are read for.
     #[inline]
     pub fn fetch_range(&self) -> (usize, usize) {
         let start = self.fetch_interval.start().map(usize::from).unwrap_or(1);
@@ -110,6 +152,31 @@ impl MultiWindowTask {
 }
 
 /// Synchronized per-worker BAM stream handles for a single [`MultiWindowTask`].
+///
+/// # Examples
+///
+/// ```no_run
+/// use noodles_bam_par::{MultiBamReader, ParallelReader};
+///
+/// let multi = MultiBamReader::new(vec![
+///     ParallelReader::open("tumor.bam")?,
+///     ParallelReader::open("normal.bam")?,
+/// ])?;
+///
+/// // Records per sample in each window.
+/// let counts = multi.par_windows_with(None, || (), |_state, _task, streams| {
+///     let mut counts = vec![0u64; streams.len()];
+///     for sample in 0..streams.len() {
+///         streams.for_each_record(sample, |_rec| {
+///             counts[sample] += 1;
+///             Ok(())
+///         })?;
+///     }
+///     Ok(counts)
+/// })?;
+/// # let _ = counts;
+/// # Ok::<_, std::io::Error>(())
+/// ```
 pub struct MultiWindowStreams<'a> {
     streams: &'a mut [BlockStream],
     task: &'a MultiWindowTask,
@@ -126,18 +193,24 @@ impl fmt::Debug for MultiWindowStreams<'_> {
 
 impl MultiWindowStreams<'_> {
     /// Number of BAM readers attached to this multi-BAM stream.
+    ///
+    /// See the example on [`MultiWindowStreams`].
     #[inline]
     pub fn len(&self) -> usize {
         self.streams.len()
     }
 
     /// Returns `true` if there are no BAM readers.
+    ///
+    /// See the example on [`MultiWindowStreams`].
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.streams.is_empty()
     }
 
     /// Streams every matching [`RecordRef`] from BAM `bam_idx` intersecting `task.fetch_interval`.
+    ///
+    /// See the example on [`MultiWindowStreams`].
     pub fn for_each_record<F>(&mut self, bam_idx: usize, mut f: F) -> io::Result<()>
     where
         F: FnMut(RecordRef<'_>) -> io::Result<()>,
@@ -147,6 +220,25 @@ impl MultiWindowStreams<'_> {
 
     /// Streams every matching record from BAM `bam_idx` passing both the raw binary bytes
     /// (for 1-copy [`RawRecord`]) and zero-copy [`RecordRef`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::{MultiBamReader, ParallelReader};
+    ///
+    /// let multi = MultiBamReader::new(vec![ParallelReader::open("tumor.bam")?, ParallelReader::open("normal.bam")?])?;
+    ///
+    /// let bytes = multi.par_windows_with(None, || (), |_state, _task, streams| {
+    ///     let mut bytes = 0usize;
+    ///     streams.for_each_raw_record(1, |raw, _rec| {
+    ///         bytes += raw.len(); // `raw` is the record; copy it with `RawRecord::from_raw_bytes`
+    ///         Ok(())
+    ///     })?;
+    ///     Ok(bytes)
+    /// })?;
+    /// # let _ = bytes;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn for_each_raw_record<F>(&mut self, bam_idx: usize, f: F) -> io::Result<()>
     where
         F: FnMut(&[u8], RecordRef<'_>) -> io::Result<()>,
@@ -244,6 +336,25 @@ impl MultiBamReader {
     /// (such a sample has empty columns there), but a name present in several headers must have
     /// the same length in all of them, otherwise this returns [`io::ErrorKind::InvalidInput`]
     /// (BAMs aligned to different reference builds cannot be piled up together).
+    ///
+    /// # The first reader decides the contigs
+    ///
+    /// Windows and sites are planned with the header of the **first** reader (sample 0). With
+    /// `regions = None` only the contigs of sample 0 are visited, and a region on a contig that only a
+    /// later sample has gives [`io::ErrorKind::InvalidInput`]. Put the reader whose header has all the
+    /// contigs you need first. A later sample that lacks a contig of sample 0 gets empty columns there.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::{MultiBamReader, ParallelReader};
+    ///
+    /// let tumor = ParallelReader::open("tumor.bam")?;
+    /// let normal = ParallelReader::open("normal.bam")?;
+    /// let multi = MultiBamReader::new(vec![tumor, normal])?; // sample 0 = tumor, 1 = normal
+    /// assert_eq!(multi.readers().len(), 2);
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn new(readers: Vec<ParallelReader>) -> io::Result<Self> {
         if readers.is_empty() {
             return Err(io::Error::new(
@@ -282,11 +393,20 @@ impl MultiBamReader {
     }
 
     /// Returns the slice of underlying [`ParallelReader`]s.
+    ///
+    /// See the example on [`MultiBamReader::new`].
     pub fn readers(&self) -> &[ParallelReader] {
         &self.readers
     }
 
     /// Plans joint byte-weighted windows in deterministic genomic order (`0..N`).
+    ///
+    /// See the examples on [`PerBamWindow`] and [`MultiWindowTask`].
+    ///
+    /// # Contigs
+    ///
+    /// Contigs and regions are resolved with the header of the first reader, as described at
+    /// [`MultiBamReader::new`]; results come in that header's contig order, then by position.
     pub fn plan_windows_in_order(
         &self,
         regions: Option<&[Region]>,
@@ -711,6 +831,13 @@ impl MultiBamReader {
 
     /// Streams synchronized windows across Rayon workers reusing caller state `S` and all per-BAM
     /// [`BlockStream`]s per thread, returning results sorted in deterministic genomic order.
+    ///
+    /// See the example on [`MultiWindowStreams`], and the one on [`MultiBamReader`] for depth per sample.
+    ///
+    /// # Contigs
+    ///
+    /// Contigs and regions are resolved with the header of the first reader, as described at
+    /// [`MultiBamReader::new`]; results come in that header's contig order, then by position.
     pub fn par_windows_with<S, T, Init, F>(
         &self,
         regions: Option<&[Region]>,
@@ -760,6 +887,40 @@ impl MultiBamReader {
 
     /// Streams synchronized windows across Rayon workers and feeds outputs sequentially to
     /// `consumer(window_index, item)` in strict genomic order while keeping `<= max_in_flight` buffered.
+    ///
+    /// # Contigs
+    ///
+    /// Contigs and regions are resolved with the header of the first reader, as described at
+    /// [`MultiBamReader::new`]; results come in that header's contig order, then by position.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::{MultiBamReader, ParallelReader};
+    ///
+    /// let multi = MultiBamReader::new(vec![ParallelReader::open("tumor.bam")?, ParallelReader::open("normal.bam")?])?;
+    ///
+    /// multi.par_windows_ordered(
+    ///     None,
+    ///     16,
+    ///     || (),
+    ///     |_state, task, streams| {
+    ///         let mut n = vec![0u64; streams.len()];
+    ///         for sample in 0..streams.len() {
+    ///             streams.for_each_record(sample, |_rec| {
+    ///                 n[sample] += 1;
+    ///                 Ok(())
+    ///             })?;
+    ///         }
+    ///         Ok((task.window_index, n))
+    ///     },
+    ///     |_window_index, (window, counts)| {
+    ///         println!("window {window}: {counts:?}"); // in genomic order
+    ///         Ok(())
+    ///     },
+    /// )?;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn par_windows_ordered<S, T, Init, Prod, Cons>(
         &self,
         regions: Option<&[Region]>,
@@ -812,6 +973,33 @@ impl MultiBamReader {
     ///
     /// Intended for a single large region. For multiple batches, pass `Some(&batches)` once to
     /// [`Self::par_pileup_windows`] instead of calling `par_pileup` in a loop.
+    ///
+    /// # Contigs
+    ///
+    /// Contigs and regions are resolved with the header of the first reader, as described at
+    /// [`MultiBamReader::new`]; results come in that header's contig order, then by position.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::sync::atomic::{AtomicU64, Ordering};
+    /// use noodles_bam_par::{MultiBamReader, ParallelReader, PileupConfig};
+    ///
+    /// let multi = MultiBamReader::new(vec![
+    ///     ParallelReader::open("tumor.bam")?,
+    ///     ParallelReader::open("normal.bam")?,
+    /// ])?;
+    /// let region = "chr20:1-1000000".parse()?;
+    /// let deep_in_both = AtomicU64::new(0);
+    ///
+    /// multi.par_pileup(&region, PileupConfig::default(), |col| {
+    ///     if col.sample(0).depth() >= 30 && col.sample(1).depth() >= 20 {
+    ///         deep_in_both.fetch_add(1, Ordering::Relaxed);
+    ///     }
+    ///     Ok(())
+    /// })?;
+    /// # Ok::<_, Box<dyn std::error::Error>>(())
+    /// ```
     pub fn par_pileup<F>(&self, region: &Region, config: PileupConfig, f: F) -> io::Result<()>
     where
         F: Fn(MultiPileupColumn<'_>) -> io::Result<()> + Sync,
@@ -852,6 +1040,37 @@ impl MultiBamReader {
     ///
     /// Group nearby VCF sites into `2–10 kb` batch intervals before passing `regions` so adjacent
     /// small windows do not re-inflate shared BGZF blocks.
+    ///
+    /// # Contigs
+    ///
+    /// Contigs and regions are resolved with the header of the first reader, as described at
+    /// [`MultiBamReader::new`]; results come in that header's contig order, then by position.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::{MultiBamReader, ParallelReader, PileupConfig};
+    /// use noodles_core::Region;
+    ///
+    /// let multi = MultiBamReader::new(vec![
+    ///     ParallelReader::open("tumor.bam")?,
+    ///     ParallelReader::open("normal.bam")?,
+    /// ])?;
+    /// let regions: Vec<Region> = vec!["chr20:1-1000000".parse()?];
+    ///
+    /// // One `Vec` per window, in genomic order: (position, tumor depth, normal depth).
+    /// let per_window = multi.par_pileup_windows(
+    ///     Some(&regions[..]),
+    ///     PileupConfig::default(),
+    ///     Vec::new,
+    ///     |acc, _task, col| {
+    ///         acc.push((col.pos(), col.sample(0).depth(), col.sample(1).depth()));
+    ///         Ok(())
+    ///     },
+    /// )?;
+    /// # let _ = per_window;
+    /// # Ok::<_, Box<dyn std::error::Error>>(())
+    /// ```
     pub fn par_pileup_windows<T, Init, F>(
         &self,
         regions: Option<&[Region]>,
@@ -906,6 +1125,31 @@ impl MultiBamReader {
 
     /// Like [`Self::par_pileup_windows`], keeping **one** reusable accumulator `T` per Rayon
     /// worker thread across all synchronized windows claimed by that thread (returned in worker order).
+    ///
+    /// # Contigs
+    ///
+    /// Contigs and regions are resolved with the header of the first reader, as described at
+    /// [`MultiBamReader::new`]; results come in that header's contig order, then by position.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::{MultiBamReader, ParallelReader, PileupConfig};
+    ///
+    /// let multi = MultiBamReader::new(vec![
+    ///     ParallelReader::open("tumor.bam")?,
+    ///     ParallelReader::open("normal.bam")?,
+    /// ])?;
+    ///
+    /// // One counter per worker thread (`None`: all contigs of sample 0). Merge them yourself.
+    /// let per_thread = multi.par_pileup_windows_fold(None, PileupConfig::default(), || 0u64, |n, _task, col| {
+    ///     *n += col.total_depth() as u64;
+    ///     Ok(())
+    /// })?;
+    /// let total: u64 = per_thread.iter().sum();
+    /// # let _ = total;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn par_pileup_windows_fold<T, Init, F>(
         &self,
         regions: Option<&[Region]>,
@@ -967,6 +1211,32 @@ impl MultiBamReader {
     /// samples lacking coverage at a site). For independent N-BAM cohorts processed separately,
     /// prefer [`ParallelReader::par_pileup_sites_fold`](crate::ParallelReader::par_pileup_sites_fold)
     /// across `readers.par_iter()` inside one shared `rayon::ThreadPool`.
+    ///
+    /// # Contigs
+    ///
+    /// Contigs and regions are resolved with the header of the first reader, as described at
+    /// [`MultiBamReader::new`]; results come in that header's contig order, then by position.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::{MultiBamReader, ParallelReader, PileupConfig};
+    /// use noodles_core::Region;
+    ///
+    /// let multi = MultiBamReader::new(vec![
+    ///     ParallelReader::open("tumor.bam")?,
+    ///     ParallelReader::open("normal.bam")?,
+    /// ])?;
+    /// let sites: Vec<Region> = vec!["chr20:100000".parse()?, "chr20:250000".parse()?];
+    ///
+    /// // One `Vec` per task, in genomic order: (position, tumor depth, normal depth).
+    /// let per_task = multi.par_pileup_sites(&sites, PileupConfig::default(), Vec::new, |acc, col| {
+    ///     acc.push((col.pos(), col.sample(0).depth(), col.sample(1).depth()));
+    ///     Ok(())
+    /// })?;
+    /// # let _ = per_task;
+    /// # Ok::<_, Box<dyn std::error::Error>>(())
+    /// ```
     pub fn par_pileup_sites<T, Init, F>(
         &self,
         sites: &[Region],
@@ -1021,6 +1291,31 @@ impl MultiBamReader {
 
     /// Like [`Self::par_pileup_sites`], keeping **one** reusable accumulator `T` per Rayon
     /// worker thread across all site tasks claimed by that thread (returned in worker order).
+    ///
+    /// # Contigs
+    ///
+    /// Contigs and regions are resolved with the header of the first reader, as described at
+    /// [`MultiBamReader::new`]; results come in that header's contig order, then by position.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::{MultiBamReader, ParallelReader, PileupConfig};
+    /// use noodles_core::Region;
+    ///
+    /// let multi = MultiBamReader::new(vec![
+    ///     ParallelReader::open("tumor.bam")?,
+    ///     ParallelReader::open("normal.bam")?,
+    /// ])?;
+    /// let sites: Vec<Region> = vec!["chr20:100000".parse()?];
+    ///
+    /// let per_thread = multi.par_pileup_sites_fold(&sites, PileupConfig::default(), || 0u64, |n, col| {
+    ///     *n += col.total_aligned_depth() as u64;
+    ///     Ok(())
+    /// })?;
+    /// # let _ = per_thread;
+    /// # Ok::<_, Box<dyn std::error::Error>>(())
+    /// ```
     pub fn par_pileup_sites_fold<T, Init, F>(
         &self,
         sites: &[Region],
@@ -2181,6 +2476,28 @@ where
 }
 
 /// Synchronized per-base pileup column across all BAM samples in a [`MultiBamReader`] (`mpileup`).
+///
+/// # Examples
+///
+/// ```no_run
+/// use noodles_bam_par::{MultiBamReader, ParallelReader, PileupConfig};
+///
+/// let multi = MultiBamReader::new(vec![
+///     ParallelReader::open("tumor.bam")?,
+///     ParallelReader::open("normal.bam")?,
+/// ])?;
+/// let region = "chr20:1-1000000".parse()?;
+///
+/// let rows = multi.par_pileup_windows(Some(&[region][..]), PileupConfig::default(), Vec::new, |acc, _task, col| {
+///     assert_eq!(col.len(), 2); // samples
+///     let tumor = col.sample(0); // panics if out of range; `col.get(i)` returns an `Option`
+///     let normal = col.get(1).map(|c| c.depth());
+///     acc.push((col.reference_name().to_string(), col.pos(), tumor.depth(), normal, col.total_depth()));
+///     Ok(())
+/// })?;
+/// # let _ = rows;
+/// # Ok::<_, Box<dyn std::error::Error>>(())
+/// ```
 pub struct MultiPileupColumn<'a> {
     reference_name: &'a BStr,
     position: Position,
@@ -2200,36 +2517,49 @@ impl fmt::Debug for MultiPileupColumn<'_> {
 
 impl<'a> MultiPileupColumn<'a> {
     /// Returns the reference sequence name (e.g. `"chr20"`).
+    ///
+    /// See the example on [`MultiPileupColumn`].
     #[inline]
     pub fn reference_name(&self) -> &'a BStr {
         self.reference_name
     }
 
     /// Returns the 1-based genomic [`Position`] of this column.
+    ///
+    /// See the example on [`MultiPileupColumn`].
     #[inline]
     pub fn position(&self) -> Position {
         self.position
     }
 
     /// Returns the 1-based genomic coordinate of this column (`position().get()`).
+    ///
+    /// See the example on [`MultiPileupColumn`].
     #[inline]
     pub fn pos(&self) -> usize {
         self.position.get()
     }
 
     /// Returns the number of BAM samples (`readers.len()`).
+    ///
+    /// See the example on [`MultiPileupColumn`].
     #[inline]
     pub fn len(&self) -> usize {
         self.engines.len()
     }
 
     /// Returns `true` if there are no BAM samples.
+    ///
+    /// See the example on [`MultiPileupColumn`].
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.engines.is_empty()
     }
 
     /// Returns the [`PileupColumn`] for sample `bam_idx` (empty if that sample lacks this contig).
+    ///
+    /// See the example on [`MultiPileupColumn`]. It panics if `bam_idx` is not the index of a reader;
+    /// [`Self::get`] returns `None` instead.
     #[inline]
     pub fn sample(&self, bam_idx: usize) -> PileupColumn<'a> {
         self.get(bam_idx)
@@ -2237,6 +2567,8 @@ impl<'a> MultiPileupColumn<'a> {
     }
 
     /// Checked version of [`Self::sample`].
+    ///
+    /// See the example on [`MultiPileupColumn`].
     #[inline]
     pub fn get(&self, bam_idx: usize) -> Option<PileupColumn<'a>> {
         let engine = self.engines.get(bam_idx)?;
@@ -2248,6 +2580,8 @@ impl<'a> MultiPileupColumn<'a> {
     }
 
     /// Returns the summed total segment depth across all BAM samples at this position.
+    ///
+    /// See the example on [`MultiPileupColumn`].
     #[inline]
     pub fn total_depth(&self) -> usize {
         (0..self.engines.len())
@@ -2256,6 +2590,8 @@ impl<'a> MultiPileupColumn<'a> {
     }
 
     /// Returns the summed aligned-base depth (`!is_del && !is_refskip`) across all BAM samples.
+    ///
+    /// See the example on [`MultiPileupColumn`].
     #[inline]
     pub fn total_aligned_depth(&self) -> usize {
         (0..self.engines.len())

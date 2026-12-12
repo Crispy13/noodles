@@ -72,6 +72,21 @@ impl fmt::Debug for ReaderInput {
 }
 
 /// Builder for configuring a [`ParallelReader`].
+///
+/// # Examples
+///
+/// ```no_run
+/// use noodles_bam_par::{ParallelReader, PileupConfig, PlanConfig, RecordFilter};
+///
+/// let reader = ParallelReader::builder("sample.bam")
+///     .threads(8) // a private pool; omit it to use the global rayon pool
+///     .filter(RecordFilter::mapped_primary().min_mapq(20))
+///     .plan_config(PlanConfig::default().with_target_chunk_bytes(1 << 20))
+///     .pileup_config(PileupConfig::default().with_min_base_quality(20))
+///     .build()?;
+/// # let _ = reader;
+/// # Ok::<_, std::io::Error>(())
+/// ```
 #[must_use = "a builder does nothing until it is built"]
 #[derive(Debug)]
 pub struct ParallelReaderBuilder {
@@ -92,6 +107,17 @@ pub struct ParallelReaderBuilder {
 impl ParallelReaderBuilder {
     /// Creates a builder for the BAM file at `path` (auto-discovers `.bai` or `.csi` next to it;
     /// a file without an index opens too, and the calls that need an index return `NotFound`).
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::ParallelReaderBuilder;
+    ///
+    /// // Same as `ParallelReader::builder("sample.bam")`.
+    /// let reader = ParallelReaderBuilder::new("sample.bam").build()?;
+    /// # let _ = reader;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn new<P: Into<PathBuf>>(path: P) -> Self {
         Self {
             input: ReaderInput::Path(path.into()),
@@ -120,6 +146,23 @@ impl ParallelReaderBuilder {
 
     /// Creates a builder from a pluggable [`ReadAt`] source (supply `.index(...)` for the calls that
     /// need an index: regions, windows, pileups and unmapped reads).
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::sync::Arc;
+    /// use noodles_bam_par::{Index, ParallelReaderBuilder, bai};
+    ///
+    /// // Any `ReadAt` works (here the bytes of the file in memory); give it the index yourself.
+    /// let bytes = std::fs::read("sample.bam")?;
+    /// let index = bai::fs::read("sample.bam.bai")?;
+    ///
+    /// let reader = ParallelReaderBuilder::from_source(Arc::new(bytes))
+    ///     .index(Arc::new(Index::Bai(index)))
+    ///     .build()?;
+    /// # let _ = reader;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn from_source(source: Arc<dyn ReadAt>) -> Self {
         Self {
             input: ReaderInput::Source(source),
@@ -138,12 +181,37 @@ impl ParallelReaderBuilder {
     }
 
     /// Supplies a pre-loaded unified [`noodles_bam::Index`] (`.bai` or `.csi`).
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::sync::Arc;
+    /// use noodles_bam_par::{Index, ParallelReader, bai};
+    ///
+    /// // Load the index once and share it between readers of the same file.
+    /// let index = Arc::new(Index::Bai(bai::fs::read("sample.bam.bai")?));
+    /// let reader = ParallelReader::builder("sample.bam").index(index).build()?;
+    /// # let _ = reader;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn index(mut self, index: Arc<BamIndex>) -> Self {
         self.index = Some(index);
         self
     }
 
     /// Convenience helper to supply a pre-loaded [`bai::Index`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::sync::Arc;
+    /// use noodles_bam_par::{ParallelReader, bai};
+    ///
+    /// let index = Arc::new(bai::fs::read("sample.bam.bai")?);
+    /// let reader = ParallelReader::builder("sample.bam").bai_index(index).build()?;
+    /// # let _ = reader;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn bai_index(mut self, index: Arc<bai::Index>) -> Self {
         let inner = match Arc::try_unwrap(index) {
             Ok(owned) => owned,
@@ -159,11 +227,33 @@ impl ParallelReaderBuilder {
     /// the calls that need an index (regions, windows, pileups and unmapped reads) return
     /// `NotFound` when there is none. It is kept so that existing code compiles and behaves as
     /// before. Unsorted BAM files are supported by the whole-file scans.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::ParallelReader;
+    ///
+    /// // Has no effect: a file without an index opens anyway.
+    /// let reader = ParallelReader::builder("unsorted.bam").allow_unindexed(true).build()?;
+    /// # let _ = reader;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn allow_unindexed(self, _allow: bool) -> Self {
         self
     }
 
     /// Ignores any on-disk index and forces speculative record-boundary sync.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::ParallelReader;
+    ///
+    /// // Do not load `sample.bam.bai`: only the whole-file calls are available.
+    /// let reader = ParallelReader::builder("sample.bam").ignore_index(true).build()?;
+    /// assert!(reader.index().is_none());
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn ignore_index(mut self, ignore: bool) -> Self {
         self.ignore_index = ignore;
         self
@@ -174,6 +264,17 @@ impl ParallelReaderBuilder {
     ///
     /// Note: when processing many BAMs concurrently inside one caller pool, omit `.threads(...)` or
     /// share one pool via [`Self::thread_pool`] instead of creating one pool per BAM.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::ParallelReader;
+    ///
+    /// let reader = ParallelReader::builder("sample.bam").threads(4).build()?;
+    /// let n = reader.records().count();
+    /// # let _ = n;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn threads(mut self, threads: usize) -> Self {
         self.threads = Some(threads.max(1));
         self.thread_pool = None;
@@ -187,6 +288,20 @@ impl ParallelReaderBuilder {
     /// reader's pool: producers that run Rayon work on that other pool (for example `par_iter`
     /// inside a `par_chunks_ordered` producer) can deadlock if it has a single thread. Use one
     /// shared pool, or make sure the other pool has a thread to spare.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::sync::Arc;
+    /// use noodles_bam_par::{ParallelReader, rayon::ThreadPoolBuilder};
+    ///
+    /// // One pool for many readers.
+    /// let pool = Arc::new(ThreadPoolBuilder::new().num_threads(8).build()?);
+    /// let tumor = ParallelReader::builder("tumor.bam").thread_pool(Arc::clone(&pool)).build()?;
+    /// let normal = ParallelReader::builder("normal.bam").thread_pool(pool).build()?;
+    /// # let _ = (tumor, normal);
+    /// # Ok::<_, Box<dyn std::error::Error>>(())
+    /// ```
     pub fn thread_pool(mut self, pool: Arc<rayon::ThreadPool>) -> Self {
         self.thread_pool = Some(pool);
         self.threads = None;
@@ -196,24 +311,60 @@ impl ParallelReaderBuilder {
     /// Enables or disables per-block BGZF CRC32 verification (default: `true`).
     ///
     /// Keep `true` in production to preserve end-to-end decompression integrity checks.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::ParallelReader;
+    ///
+    /// // The default is `true`. Turn it off only for data that you have checked another way.
+    /// let reader = ParallelReader::builder("sample.bam").verify_crc(false).build()?;
+    /// # let _ = reader;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn verify_crc(mut self, verify: bool) -> Self {
         self.verify_crc = verify;
         self
     }
 
     /// Configures compressed file I/O mode ([`IoMode::Pread`] default, or [`IoMode::Mmap`]).
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::{IoMode, ParallelReader};
+    ///
+    /// let reader = ParallelReader::builder("sample.bam").io_mode(IoMode::Mmap).build()?;
+    /// assert_eq!(reader.io_mode(), IoMode::Mmap);
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn io_mode(mut self, io_mode: IoMode) -> Self {
         self.io_mode = io_mode;
         self
     }
 
     /// Pushes a 32-byte raw BAM header [`RecordFilter`] down into every worker's [`BlockStream`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::{ParallelReader, RecordFilter};
+    ///
+    /// // Every read and pileup call of the reader sees only these records.
+    /// let reader = ParallelReader::builder("sample.bam")
+    ///     .filter(RecordFilter::mapped_primary().min_mapq(30))
+    ///     .build()?;
+    /// # let _ = reader;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn filter(mut self, filter: RecordFilter) -> Self {
         self.filter = filter;
         self
     }
 
     /// Sets partitioning and coalescing parameters.
+    ///
+    /// See the example on [`ParallelReaderBuilder`] and [`PlanConfig`].
     pub fn plan_config(mut self, config: PlanConfig) -> Self {
         self.plan_config = config;
         self
@@ -222,6 +373,22 @@ impl ParallelReaderBuilder {
     /// Sets the default [`PileupConfig`] used by [`ParallelReader::par_pileup`],
     /// [`ParallelReader::par_pileup_map`], [`ParallelReader::par_pileup_filter_map`],
     /// and [`ParallelReader::par_pileup_reduce`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::{ParallelReader, PileupConfig};
+    ///
+    /// let reader = ParallelReader::builder("sample.bam")
+    ///     .pileup_config(PileupConfig::default().with_min_base_quality(20))
+    ///     .build()?;
+    /// let region = "chr20:1-1000".parse()?;
+    ///
+    /// // `pileup` starts from the config of the reader.
+    /// let columns = reader.pileup(&region).map(|col| Ok(col.depth()))?;
+    /// # let _ = columns;
+    /// # Ok::<_, Box<dyn std::error::Error>>(())
+    /// ```
     pub fn pileup_config(mut self, config: PileupConfig) -> Self {
         self.pileup_config = config;
         self
@@ -235,18 +402,63 @@ impl ParallelReaderBuilder {
     /// `par_unmapped*`, `par_depth*`, `par_pileup*`, ...) just stop early and may return `Ok` with
     /// an incomplete result: check [`CancelToken::is_cancelled`] afterwards, and do not
     /// [`reset`](CancelToken::reset) the token while a call is running.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::{io, thread, time::Duration};
+    /// use noodles_bam_par::{CancelToken, ParallelReader};
+    ///
+    /// let token = CancelToken::new();
+    /// let reader = ParallelReader::builder("sample.bam")
+    ///     .cancel_token(token.clone())
+    ///     .build()?;
+    ///
+    /// let canceller = thread::spawn(move || {
+    ///     thread::sleep(Duration::from_secs(10));
+    ///     token.cancel();
+    /// });
+    ///
+    /// // A pull iterator reports a cancel as `Interrupted`.
+    /// for result in reader.records() {
+    ///     match result {
+    ///         Ok(_record) => {}
+    ///         Err(e) if e.kind() == io::ErrorKind::Interrupted => break,
+    ///         Err(e) => return Err(e),
+    ///     }
+    /// }
+    /// # canceller.join().unwrap();
+    /// # Ok::<_, io::Error>(())
+    /// ```
     pub fn cancel_token(mut self, token: CancelToken) -> Self {
         self.cancel_token = Some(token);
         self
     }
 
     /// Attaches a shared [`Progress`] tracker updated once per BGZF block.
+    ///
+    /// See the example on [`Progress`].
     pub fn progress(mut self, progress: Arc<Progress>) -> Self {
         self.progress = Some(progress);
         self
     }
 
     /// Opens the BAM source, reads its SAM header once, optionally loads `.bai`/`.csi`, and builds [`ParallelReader`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::ParallelReader;
+    ///
+    /// let reader = ParallelReader::builder("sample.bam").threads(4).build()?;
+    /// println!("{} reference sequences", reader.header().reference_sequences().len());
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The file or its header cannot be read (`NotFound`, `InvalidData`, ...), or an index next to the
+    /// file is damaged. A missing index is not an error.
     pub fn build(self) -> io::Result<ParallelReader> {
         let (source, file_len, header, header_end, path_for_idx) = match self.input {
             ReaderInput::Path(path) => {
@@ -412,6 +624,16 @@ impl ParallelReader {
     ///
     /// Parses the `.bai`/`.csi` index from disk on open. Construct once and reuse the
     /// [`ParallelReader`] across all region or batch queries.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::ParallelReader;
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    /// println!("{} reference sequences", reader.header().reference_sequences().len());
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn open<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         Self::from_path(path)
     }
@@ -424,6 +646,16 @@ impl ParallelReader {
     ///
     /// Parses the `.bai`/`.csi` index from disk on open. Construct once and reuse the
     /// [`ParallelReader`] across all region or batch queries.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::ParallelReader;
+    ///
+    /// let reader = ParallelReader::from_path("sample.bam")?;
+    /// assert!(reader.index().is_some()); // `sample.bam.bai` or `sample.bam.csi` was found
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn from_path<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         ParallelReaderBuilder::new(path.as_ref()).build()
     }
@@ -431,11 +663,36 @@ impl ParallelReader {
     /// Opens an indexed or unindexed (even unsorted) BAM file for whole-file parallel scanning.
     ///
     /// This is no longer needed: [`Self::from_path`] opens a file without an index as well.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::ParallelReader;
+    ///
+    /// let reader = ParallelReader::from_path_unindexed("unsorted.bam")?;
+    /// let n = reader.records().count();
+    /// # let _ = n;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn from_path_unindexed<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         ParallelReaderBuilder::new(path.as_ref()).build()
     }
 
     /// Creates a [`ParallelReader`] over a pluggable [`ReadAt`] source with an explicit index.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::sync::Arc;
+    /// use noodles_bam_par::{Index, ParallelReader, bai};
+    ///
+    /// let bytes = std::fs::read("sample.bam")?; // `Vec<u8>` implements `ReadAt`
+    /// let index = Arc::new(Index::Bai(bai::fs::read("sample.bam.bai")?));
+    ///
+    /// let reader = ParallelReader::from_source(Arc::new(bytes), index)?;
+    /// # let _ = reader;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn from_source(source: Arc<dyn ReadAt>, index: Arc<BamIndex>) -> io::Result<Self> {
         ParallelReaderBuilder::from_source(source)
             .index(index)
@@ -447,26 +704,76 @@ impl ParallelReader {
     ///
     /// This is no longer needed: a reader built by [`ParallelReaderBuilder::from_source`] without
     /// an index opens as well.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::sync::Arc;
+    /// use noodles_bam_par::ParallelReader;
+    ///
+    /// let bytes = std::fs::read("sample.bam")?;
+    /// let reader = ParallelReader::from_source_unindexed(Arc::new(bytes))?;
+    /// let n = reader.records().count();
+    /// # let _ = n;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn from_source_unindexed(source: Arc<dyn ReadAt>) -> io::Result<Self> {
         ParallelReaderBuilder::from_source(source).build()
     }
 
     /// Returns a [`ParallelReaderBuilder`].
+    ///
+    /// See the example on [`ParallelReaderBuilder`].
     pub fn builder<P: Into<PathBuf>>(path: P) -> ParallelReaderBuilder {
         ParallelReaderBuilder::new(path)
     }
 
     /// Returns the parsed SAM header.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::ParallelReader;
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    /// for (name, map) in reader.header().reference_sequences() {
+    ///     println!("{name}: {} bp", map.length());
+    /// }
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
+    ///
+    /// The other getters (`index`, `bai_index`, `header_end`, `io_mode`, `filter`, `plan_config`,
+    /// `pileup_config`, `cancel_token`, `progress`) return what the builder was given:
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::{IoMode, ParallelReader, RecordFilter};
+    ///
+    /// let reader = ParallelReader::builder("sample.bam")
+    ///     .filter(RecordFilter::mapped_primary())
+    ///     .build()?;
+    ///
+    /// assert_eq!(reader.io_mode(), IoMode::Pread);
+    /// assert_eq!(reader.filter(), RecordFilter::mapped_primary());
+    /// assert!(reader.index().is_some());
+    /// assert!(reader.progress().is_none());
+    /// assert!(!reader.cancel_token().is_cancelled());
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn header(&self) -> &sam::Header {
         &self.header
     }
 
     /// Returns the loaded `.bai`/`.csi` unified [`noodles_bam::Index`], if available.
+    ///
+    /// See the second example on [`ParallelReader::header`].
     pub fn index(&self) -> Option<&BamIndex> {
         self.index.as_deref()
     }
 
     /// Returns the inner `.bai` index if a `.bai` index was loaded.
+    ///
+    /// See the second example on [`ParallelReader::header`]. It is `Some` only for a `.bai`; use
+    /// [`ParallelReader::index`] for a `.bai` or a `.csi`.
     pub fn bai_index(&self) -> Option<&bai::Index> {
         match self.index.as_deref() {
             Some(BamIndex::Bai(idx)) => Some(idx),
@@ -475,36 +782,51 @@ impl ParallelReader {
     }
 
     /// Returns the exact uncompressed-stream start position after the BAM header.
+    ///
+    /// See the second example on [`ParallelReader::header`]. It is the position of the first record,
+    /// which [`plan_whole_file`](crate::plan_whole_file) and [`BlockStream`] take.
     pub fn header_end(&self) -> VirtualPosition {
         self.header_end
     }
 
     /// Returns the active [`IoMode`].
+    ///
+    /// See the second example on [`ParallelReader::header`].
     pub fn io_mode(&self) -> IoMode {
         self.io_mode
     }
 
     /// Returns the active [`RecordFilter`].
+    ///
+    /// See the second example on [`ParallelReader::header`].
     pub fn filter(&self) -> RecordFilter {
         self.filter
     }
 
     /// Returns the active [`PlanConfig`].
+    ///
+    /// See the second example on [`ParallelReader::header`].
     pub fn plan_config(&self) -> PlanConfig {
         self.plan_config
     }
 
     /// Returns the active default [`PileupConfig`].
+    ///
+    /// See the second example on [`ParallelReader::header`].
     pub fn pileup_config(&self) -> PileupConfig {
         self.pileup_config
     }
 
     /// Returns the reader's cooperative [`CancelToken`].
+    ///
+    /// See the second example on [`ParallelReader::header`] and the example on [`CancelToken`].
     pub fn cancel_token(&self) -> &CancelToken {
         &self.cancel_token
     }
 
     /// Returns the attached [`Progress`] tracker, if any.
+    ///
+    /// See the second example on [`ParallelReader::header`] and the example on [`Progress`].
     pub fn progress(&self) -> Option<&Arc<Progress>> {
         self.progress.as_ref()
     }
@@ -575,6 +897,21 @@ impl ParallelReader {
 
     /// Inspects how [`Self::par_fetch_regions`] plans `regions` with this reader's active
     /// [`PlanConfig`], [`RecordFilter`], and Rayon thread count (pass result to [`crate::PlanStats::from_region_tasks`]).
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::{ParallelReader, PlanStats};
+    /// use noodles_core::Region;
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    /// let regions: Vec<Region> = vec!["chr20:1-1000000".parse()?, "chr21:1-500000".parse()?];
+    ///
+    /// let tasks = reader.plan_regions(&regions)?;
+    /// let stats = PlanStats::from_region_tasks(&tasks);
+    /// println!("{} tasks, {} targets", stats.task_count, stats.target_count);
+    /// # Ok::<_, Box<dyn std::error::Error>>(())
+    /// ```
     pub fn plan_regions(&self, regions: &[Region]) -> io::Result<Vec<RegionTask>> {
         let index = self.require_index()?;
         let (tasks, _) = self.install(|| {
@@ -592,9 +929,26 @@ impl ParallelReader {
 
     /// Inspects how [`Self::par_pileup_sites`] plans `sites` with this reader's active
     /// [`PlanConfig`], [`RecordFilter`], and Rayon thread count (pass result to [`crate::PlanStats::from_region_tasks`]).
+    /// Tasks without index data are listed only when the reader's [`Self::pileup_config`] keeps
+    /// empty columns (`skip_empty == false`), as `par_pileup_sites` does with that config.
     ///
     /// [`Self::par_pileup_sites`] uses the same plan except that the internal byte-balanced
     /// splits of sites spanning several index leaves are shifted `1024` bp into their leaf.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::ParallelReader;
+    /// use noodles_core::Region;
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    /// let sites: Vec<Region> = vec!["chr20:100000".parse()?, "chr20:250000".parse()?];
+    ///
+    /// for task in reader.plan_sites(&sites)? {
+    ///     println!("task {}: {} sites", task.task_index, task.targets.len());
+    /// }
+    /// # Ok::<_, Box<dyn std::error::Error>>(())
+    /// ```
     pub fn plan_sites(&self, sites: &[Region]) -> io::Result<Vec<RegionTask>> {
         let index = self.require_index()?;
         let (tasks, _) = self.install(|| {
@@ -612,11 +966,28 @@ impl ParallelReader {
     }
 
     /// Inspects how [`Self::par_windows`] plans `regions` with this reader's active [`PlanConfig`]
-    /// and [`RecordFilter`] (pass result to [`crate::PlanStats::from_window_tasks`]).
+    /// and [`RecordFilter`] (pass result to [`crate::PlanStats::from_window_tasks`]). Like
+    /// `par_windows`, it leaves out windows with no index data, whatever the reader's
+    /// [`PileupConfig::skip_empty`].
     ///
     /// [`Self::par_pileup_windows`] and the other pileup APIs use the same plan except that
     /// internal byte-balanced boundaries are shifted `1024` bp into their index leaf (see
     /// [`Self::par_pileup_windows`]).
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::{ParallelReader, PlanConfig, PlanStats};
+    ///
+    /// let reader = ParallelReader::builder("sample.bam")
+    ///     .plan_config(PlanConfig::default().with_max_window_bp(1_000_000))
+    ///     .build()?;
+    ///
+    /// let windows = reader.plan_windows(None)?; // all reference sequences
+    /// let stats = PlanStats::from_window_tasks(&windows);
+    /// println!("{} windows, {} compressed bytes", stats.task_count, stats.total_estimated_comp_bytes);
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn plan_windows(&self, regions: Option<&[Region]>) -> io::Result<Vec<WindowTask>> {
         let index = self.require_index()?;
         let (windows, _) = self.install(|| {
@@ -625,7 +996,7 @@ impl ParallelReader {
                 index,
                 regions,
                 self.plan_config,
-                !self.pileup_config.skip_empty,
+                false,
                 self.excludes_unmapped(),
                 self.adaptive_min_tasks(),
             )
@@ -796,6 +1167,27 @@ impl ParallelReader {
 
     /// Processes all BAM records across balanced whole-file chunks in parallel, returning
     /// per-chunk results sorted in deterministic file order.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::ParallelReader;
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    ///
+    /// // One value per chunk, in file order. The number of chunks depends on the file and the threads.
+    /// let per_chunk: Vec<u64> = reader.par_map_chunks(|_chunk_index, stream| {
+    ///     let mut n = 0u64;
+    ///     stream.for_each_record(|_rec| {
+    ///         n += 1;
+    ///         Ok(())
+    ///     })?;
+    ///     Ok(n)
+    /// })?;
+    /// let total: u64 = per_chunk.iter().sum();
+    /// # let _ = total;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn par_map_chunks<T, F>(&self, f: F) -> io::Result<Vec<T>>
     where
         T: Send,
@@ -805,6 +1197,27 @@ impl ParallelReader {
     }
 
     /// Like [`Self::par_map_chunks`], keeping one reusable worker-local state `S` per Rayon thread.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::{ParallelReader, RecordRefExt};
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    ///
+    /// // `Vec::new` makes one scratch buffer per thread, which every chunk of that thread reuses.
+    /// let gc: Vec<u64> = reader.par_map_chunks_with(Vec::new, |seq: &mut Vec<u8>, _chunk_index, stream| {
+    ///     let mut n = 0u64;
+    ///     stream.for_each_record(|rec| {
+    ///         rec.decode_sequence_into(seq);
+    ///         n += seq.iter().filter(|&&b| b == b'G' || b == b'C').count() as u64;
+    ///         Ok(())
+    ///     })?;
+    ///     Ok(n)
+    /// })?;
+    /// # let _ = gc;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn par_map_chunks_with<S, T, Init, F>(&self, init: Init, f: F) -> io::Result<Vec<T>>
     where
         S: Send,
@@ -834,6 +1247,27 @@ impl ParallelReader {
     }
 
     /// Streams all BAM records across balanced whole-file chunks in parallel.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::sync::atomic::{AtomicU64, Ordering};
+    /// use noodles_bam_par::ParallelReader;
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    /// let total = AtomicU64::new(0);
+    ///
+    /// reader.par_for_each_chunk(|_chunk_index, stream| {
+    ///     let mut n = 0u64;
+    ///     stream.for_each_record(|_rec| {
+    ///         n += 1;
+    ///         Ok(())
+    ///     })?;
+    ///     total.fetch_add(n, Ordering::Relaxed);
+    ///     Ok(())
+    /// })?;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn par_for_each_chunk<F>(&self, f: F) -> io::Result<()>
     where
         F: Fn(usize, &mut ChunkStream<'_>) -> io::Result<()> + Sync,
@@ -843,6 +1277,23 @@ impl ParallelReader {
     }
 
     /// Visits every matching BAM record in the file in parallel across balanced chunks.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::sync::atomic::{AtomicU64, Ordering};
+    /// use noodles_bam_par::ParallelReader;
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    /// let bases = AtomicU64::new(0);
+    ///
+    /// // The closure runs on every thread, in no fixed order.
+    /// reader.par_for_each_record(|rec| {
+    ///     bases.fetch_add(rec.sequence().len() as u64, Ordering::Relaxed);
+    ///     Ok(())
+    /// })?;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn par_for_each_record<F>(&self, f: F) -> io::Result<()>
     where
         F: Fn(RecordRef<'_>) -> io::Result<()> + Sync,
@@ -852,6 +1303,23 @@ impl ParallelReader {
 
     /// Folds matching BAM records per whole-file chunk in parallel, returning chunk accumulators
     /// in deterministic file order.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::ParallelReader;
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    ///
+    /// // One counter per chunk, in file order. Merge them yourself.
+    /// let per_chunk = reader.par_fold_records(|| 0u64, |n, _rec| {
+    ///     *n += 1;
+    ///     Ok(())
+    /// })?;
+    /// let total: u64 = per_chunk.iter().sum();
+    /// # let _ = total;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn par_fold_records<T, Init, F>(&self, init: Init, f: F) -> io::Result<Vec<T>>
     where
         T: Send,
@@ -867,6 +1335,24 @@ impl ParallelReader {
 
     /// Filters and maps matching BAM records across the whole file in parallel, returning kept
     /// items in deterministic file order.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::ParallelReader;
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    ///
+    /// // The alignment start of every record with a long sequence, in file order.
+    /// let starts = reader.par_filter_map_records(|rec| {
+    ///     if rec.sequence().len() < 150 {
+    ///         return Ok(None);
+    ///     }
+    ///     Ok(rec.alignment_start().transpose()?)
+    /// })?;
+    /// # let _ = starts;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn par_filter_map_records<T, F>(&self, f: F) -> io::Result<Vec<T>>
     where
         T: Send,
@@ -883,6 +1369,25 @@ impl ParallelReader {
 
     /// Folds matching BAM records per chunk in parallel and reduces chunk accumulators in
     /// deterministic file order into a single `T` (returns `init()` if empty).
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::ParallelReader;
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    ///
+    /// let bases = reader.par_reduce_records(
+    ///     || 0u64,
+    ///     |acc, rec| {
+    ///         *acc += rec.sequence().len() as u64;
+    ///         Ok(())
+    ///     },
+    ///     |a, b| a + b,
+    /// )?;
+    /// # let _ = bases;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn par_reduce_records<T, Init, Fold, Reduce>(
         &self,
         init: Init,
@@ -907,6 +1412,23 @@ impl ParallelReader {
     /// Intended for a single large region. If you have many small regions or VCF batches, do **not**
     /// call this in a loop — pass all regions once to [`Self::par_fetch_regions`] to amortize
     /// worker setup and coalesce overlapping BGZF blocks.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::sync::atomic::{AtomicU64, Ordering};
+    /// use noodles_bam_par::ParallelReader;
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    /// let region = "chr20:1-10000000".parse()?;
+    /// let n = AtomicU64::new(0);
+    ///
+    /// reader.par_query(&region, |_rec| {
+    ///     n.fetch_add(1, Ordering::Relaxed);
+    ///     Ok(())
+    /// })?;
+    /// # Ok::<_, Box<dyn std::error::Error>>(())
+    /// ```
     pub fn par_query<F>(&self, region: &Region, f: F) -> io::Result<()>
     where
         F: Fn(RecordRef<'_>) -> io::Result<()> + Sync,
@@ -929,6 +1451,24 @@ impl ParallelReader {
     ///
     /// Intended for a single large region. For many small regions or VCF batches, pass the full
     /// `&[Region]` slice once to [`Self::par_fetch_regions`] instead of looping.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::ParallelReader;
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    /// let region = "chr20:1-10000000".parse()?;
+    ///
+    /// // One counter per task, in genomic order.
+    /// let per_task = reader.par_query_fold(&region, || 0u64, |n, _rec| {
+    ///     *n += 1;
+    ///     Ok(())
+    /// })?;
+    /// let total: u64 = per_task.iter().sum();
+    /// # let _ = total;
+    /// # Ok::<_, Box<dyn std::error::Error>>(())
+    /// ```
     pub fn par_query_fold<T, Init, F>(
         &self,
         region: &Region,
@@ -959,6 +1499,19 @@ impl ParallelReader {
     ///
     /// Intended for a single large region. For many small regions or VCF batches, pass `&[Region]`
     /// once to [`Self::par_fetch_regions`] instead of calling this in a loop.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::ParallelReader;
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    /// let region = "chr20:1-10000000".parse()?;
+    ///
+    /// let starts = reader.par_query_filter_map(&region, |rec| Ok(rec.alignment_start().transpose()?))?;
+    /// # let _ = starts;
+    /// # Ok::<_, Box<dyn std::error::Error>>(())
+    /// ```
     pub fn par_query_filter_map<T, F>(&self, region: &Region, f: F) -> io::Result<Vec<T>>
     where
         T: Send,
@@ -980,6 +1533,19 @@ impl ParallelReader {
     ///
     /// Intended for a single large region. For many small regions or VCF batches, pass `&[Region]`
     /// once to [`Self::par_fetch_regions`] instead of calling this in a loop.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::ParallelReader;
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    /// let region = "chr20:1-10000000".parse()?;
+    ///
+    /// let n = reader.par_query_reduce(&region, || 0u64, |n, _rec| { *n += 1; Ok(()) }, |a, b| a + b)?;
+    /// # let _ = n;
+    /// # Ok::<_, Box<dyn std::error::Error>>(())
+    /// ```
     pub fn par_query_reduce<T, Init, Fold, Reduce>(
         &self,
         region: &Region,
@@ -1005,7 +1571,34 @@ impl ParallelReader {
     /// Placed-unmapped reads that carry a CIGAR are counted unless `UNMAPPED` is excluded (a pileup
     /// always skips them). `CG:B,I` long CIGARs are honoured.
     ///
+    /// Applies no [`PileupConfig::max_depth`] cap and no base-quality filter: every read that the
+    /// filter accepts counts, so where a pileup drops reads this depth is higher than
+    /// [`PileupColumn::aligned_depth`]. A window with no index data is not passed to `f`.
+    ///
     /// A window cut short by cancellation is not passed to `f` (and has no entry in the result).
+    ///
+    /// # Regions and order
+    ///
+    /// Overlapping or touching `regions` are merged, so every column is visited once. The results come in
+    /// the order of the contigs in the header and then by position, not in the order of `regions`.
+    /// A region is clamped to its contig: a read that overhangs the end of the contig (for example on a
+    /// circular chrM) gives no column past it.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::ParallelReader;
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    /// let regions = ["chr20:1-1000000".parse()?, "chr21:1-1000000".parse()?];
+    ///
+    /// // `depths[i]` is the depth at `window.emit_range().0 + i`.
+    /// let totals: Vec<u64> = reader.par_depth_windows(Some(&regions[..]), |_window, depths| {
+    ///     Ok(depths.iter().map(|&d| u64::from(d)).sum())
+    /// })?;
+    /// # let _ = totals;
+    /// # Ok::<_, Box<dyn std::error::Error>>(())
+    /// ```
     pub fn par_depth_windows<T, F>(&self, regions: Option<&[Region]>, f: F) -> io::Result<Vec<T>>
     where
         T: Send,
@@ -1045,13 +1638,35 @@ impl ParallelReader {
     /// Placed-unmapped reads that carry a CIGAR are counted unless `UNMAPPED` is excluded (a pileup
     /// always skips them). `CG:B,I` long CIGARs are honoured.
     ///
+    /// Applies no [`PileupConfig::max_depth`] cap and no base-quality filter: every read that the
+    /// filter accepts counts, so where a pileup drops reads this depth is higher than
+    /// [`PileupColumn::aligned_depth`].
+    ///
     /// A `region` that starts beyond its contig gives an empty `Vec`; an end past the contig is
-    /// clamped. Windows not computed because of cancellation are all zero.
+    /// clamped. Windows not computed because of cancellation are all zero, and so is the whole
+    /// result if the token was already cancelled before the call (one zero per base).
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::{ParallelReader, RecordFilter};
+    /// use noodles_sam::alignment::record::Flags;
+    ///
+    /// // The reads that `samtools depth` counts by default.
+    /// let reader = ParallelReader::builder("sample.bam")
+    ///     .filter(RecordFilter::all().exclude_flags(
+    ///         Flags::UNMAPPED | Flags::SECONDARY | Flags::QC_FAIL | Flags::DUPLICATE,
+    ///     ))
+    ///     .build()?;
+    /// let region = "chr20:1000-2000".parse()?;
+    ///
+    /// let depths = reader.par_depth(&region)?; // 1001 values
+    /// let depth_at_1500 = depths[1500 - 1000];
+    /// # let _ = depth_at_1500;
+    /// # Ok::<_, Box<dyn std::error::Error>>(())
+    /// ```
     pub fn par_depth(&self, region: &Region) -> io::Result<Vec<u32>> {
         let index = self.require_index()?;
-        if self.cancel_token.is_cancelled() {
-            return Ok(Vec::new());
-        }
         let Some((_ref_id, start, end)) =
             crate::planner::resolve_closed_region(&self.header, region)?
         else {
@@ -1061,6 +1676,10 @@ impl ParallelReader {
         let region_start = start.get();
         let total_len = end.get() - region_start + 1;
         let mut out = vec![0u32; total_len];
+        if self.cancel_token.is_cancelled() {
+            // No window is computed: all zero, as for windows a cancel cuts during the run.
+            return Ok(out);
+        }
 
         self.source.advise_sequential();
         let (mut windows, _) = self.install(|| {
@@ -1157,6 +1776,24 @@ impl ParallelReader {
     /// Intended for a single large region. For many small regions or batched VCF windows, do **not**
     /// call this in a loop — pass `&[Region]` once to [`Self::pileup_regions`] /
     /// [`Self::par_pileup_windows`], or use [`Self::par_fetch_regions`] if you skip non-target gap bases.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::ParallelReader;
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    /// let region = "chr20:1000-2000".parse()?;
+    ///
+    /// // One value per column, in genomic order.
+    /// let depths: Vec<(usize, usize)> = reader
+    ///     .pileup(&region)
+    ///     .map(|col| Ok((col.pos(), col.depth())))?;
+    /// # let _ = depths;
+    /// # Ok::<_, Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// See [`PileupQuery`] for the other ways to run it, and for which pileup call to use.
     #[inline]
     pub fn pileup<'a>(&'a self, region: &'a Region) -> PileupQuery<'a> {
         self.pileup_regions(std::slice::from_ref(region))
@@ -1170,6 +1807,26 @@ impl ParallelReader {
     /// `chr1:100`, `chr1:103`), group nearby sites into `2–10 kb` batch intervals first to avoid
     /// re-inflating shared BGZF blocks. If you only need counts at target sites (skipping gap
     /// coordinates), [`Self::par_fetch_regions`] is typically `3–4×` faster on deep exons.
+    ///
+    /// # Order
+    ///
+    /// Results of several regions follow the order described at [`Self::par_pileup_windows`]
+    /// (*Regions and order*): header contig order, not the order of `regions`.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::ParallelReader;
+    /// use noodles_core::Region;
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    /// let regions: Vec<Region> = vec!["chr20:1000-2000".parse()?, "chr21:1-500".parse()?];
+    ///
+    /// // The columns of all regions, in the order of the header (not the order of `regions`).
+    /// let depths = reader.pileup_regions(&regions).map(|col| Ok((col.reference_sequence_id(), col.pos(), col.depth())))?;
+    /// # let _ = depths;
+    /// # Ok::<_, Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn pileup_regions<'a>(&'a self, regions: &'a [Region]) -> PileupQuery<'a> {
         PileupQuery {
@@ -1190,6 +1847,29 @@ impl ParallelReader {
     /// Intended for a single large region. For many small regions or VCF batches, do **not** call
     /// this in a loop — pass `&[Region]` once to [`Self::par_pileup_windows`], or use
     /// [`Self::par_fetch_regions`] when skipping gap coordinates.
+    ///
+    /// # Equivalent call
+    ///
+    /// Same as `self.pileup(region).for_each(f)`. After a [`CancelToken`] fires it returns `Ok`
+    /// with the complete windows only, which are not always a prefix; see *Cancellation* at
+    /// [`Self::par_pileup_windows`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::sync::atomic::{AtomicU64, Ordering};
+    /// use noodles_bam_par::ParallelReader;
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    /// let region = "chr20:1000-2000".parse()?;
+    /// let bases = AtomicU64::new(0);
+    ///
+    /// reader.par_pileup(&region, |col| {
+    ///     bases.fetch_add(col.depth() as u64, Ordering::Relaxed);
+    ///     Ok(())
+    /// })?;
+    /// # Ok::<_, Box<dyn std::error::Error>>(())
+    /// ```
     pub fn par_pileup<F>(&self, region: &Region, f: F) -> io::Result<()>
     where
         F: Fn(PileupColumn<'_>) -> io::Result<()> + Sync,
@@ -1199,6 +1879,29 @@ impl ParallelReader {
 
     /// Like [`Self::par_pileup`], with explicit [`PileupConfig`] (`max_depth`, `min_base_quality`,
     /// `skip_empty`). For multiple small regions/batches, prefer [`Self::par_pileup_windows`].
+    ///
+    /// # Equivalent call
+    ///
+    /// Same as `self.pileup(region).config(config).for_each(f)`. After a [`CancelToken`] fires it
+    /// returns `Ok` with the complete windows only, which are not always a prefix; see
+    /// *Cancellation* at [`Self::par_pileup_windows`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::sync::atomic::{AtomicU64, Ordering};
+    /// use noodles_bam_par::{ParallelReader, PileupConfig};
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    /// let region = "chr20:1000-2000".parse()?;
+    /// let bases = AtomicU64::new(0);
+    ///
+    /// reader.par_pileup_with(&region, PileupConfig::default().with_min_base_quality(20), |col| {
+    ///     bases.fetch_add(col.depth() as u64, Ordering::Relaxed);
+    ///     Ok(())
+    /// })?;
+    /// # Ok::<_, Box<dyn std::error::Error>>(())
+    /// ```
     pub fn par_pileup_with<F>(&self, region: &Region, config: PileupConfig, f: F) -> io::Result<()>
     where
         F: Fn(PileupColumn<'_>) -> io::Result<()> + Sync,
@@ -1209,6 +1912,25 @@ impl ParallelReader {
     /// Maps every emitted [`PileupColumn`] in `region` to `T` in parallel using
     /// [`Self::pileup_config`], returning results in strict genomic order. For multiple small
     /// regions/batches, prefer [`Self::par_pileup_windows`].
+    ///
+    /// # Equivalent call
+    ///
+    /// Same as `self.pileup(region).map(f)`. After a [`CancelToken`] fires it returns `Ok` with the
+    /// complete windows only, which are not always a prefix; see *Cancellation* at
+    /// [`Self::par_pileup_windows`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::ParallelReader;
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    /// let region = "chr20:1000-2000".parse()?;
+    ///
+    /// let depths: Vec<usize> = reader.par_pileup_map(&region, |col| Ok(col.depth()))?;
+    /// # let _ = depths;
+    /// # Ok::<_, Box<dyn std::error::Error>>(())
+    /// ```
     pub fn par_pileup_map<T, F>(&self, region: &Region, f: F) -> io::Result<Vec<T>>
     where
         T: Send,
@@ -1220,6 +1942,28 @@ impl ParallelReader {
     /// Filters and maps emitted [`PileupColumn`]s in `region` in parallel using
     /// [`Self::pileup_config`], keeping only `Some(T)` values in strict genomic order without
     /// allocating for skipped columns. For multiple small regions/batches, prefer [`Self::par_pileup_windows`].
+    ///
+    /// # Equivalent call
+    ///
+    /// Same as `self.pileup(region).filter_map(f)`. After a [`CancelToken`] fires it returns `Ok`
+    /// with the complete windows only, which are not always a prefix; see *Cancellation* at
+    /// [`Self::par_pileup_windows`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::ParallelReader;
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    /// let region = "chr20:1000-2000".parse()?;
+    ///
+    /// // The positions that have at least 30 reads.
+    /// let deep: Vec<usize> = reader.par_pileup_filter_map(&region, |col| {
+    ///     Ok((col.depth() >= 30).then(|| col.pos()))
+    /// })?;
+    /// # let _ = deep;
+    /// # Ok::<_, Box<dyn std::error::Error>>(())
+    /// ```
     pub fn par_pileup_filter_map<T, F>(&self, region: &Region, f: F) -> io::Result<Vec<T>>
     where
         T: Send,
@@ -1231,6 +1975,34 @@ impl ParallelReader {
     /// Folds [`PileupColumn`]s per window in parallel using [`Self::pileup_config`] and reduces
     /// window accumulators deterministically in genomic order into a single `T` (returns `init()`
     /// if no windows match). For multiple small regions/batches, prefer [`Self::par_pileup_windows`].
+    ///
+    /// # Equivalent call
+    ///
+    /// Same as `self.pileup(region).reduce(init, fold, reduce)`. After a [`CancelToken`] fires it
+    /// returns `Ok` with the complete windows only, which are not always a prefix; see
+    /// *Cancellation* at [`Self::par_pileup_windows`]. Only the accumulators of the complete
+    /// windows are reduced.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::ParallelReader;
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    /// let region = "chr20:1000-2000".parse()?;
+    ///
+    /// let total_depth: u64 = reader.par_pileup_reduce(
+    ///     &region,
+    ///     || 0u64,
+    ///     |acc, col| {
+    ///         *acc += col.depth() as u64;
+    ///         Ok(())
+    ///     },
+    ///     |a, b| a + b,
+    /// )?;
+    /// # let _ = total_depth;
+    /// # Ok::<_, Box<dyn std::error::Error>>(())
+    /// ```
     pub fn par_pileup_reduce<T, Init, Fold, Reduce>(
         &self,
         region: &Region,
@@ -1273,6 +2045,36 @@ impl ParallelReader {
     /// avoid re-inflating shared BGZF blocks. If you only need counts at specific sites (skipping
     /// gap bases), [`Self::par_fetch_regions`] avoids `RawRecord` copies and gap-base stepping
     /// (`~3–4×` faster on deep exons).
+    ///
+    /// # Regions and order
+    ///
+    /// Overlapping or touching `regions` are merged, so every column is visited once. The results come in
+    /// the order of the contigs in the header and then by position, not in the order of `regions`.
+    /// A region is clamped to its contig: a read that overhangs the end of the contig (for example on a
+    /// circular chrM) gives no column past it.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::{ParallelReader, PileupConfig};
+    /// use noodles_core::Region;
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    /// let regions: Vec<Region> = vec!["chr20:1-1000000".parse()?, "chr21:1-1000000".parse()?];
+    ///
+    /// // One `Vec` per window, in genomic order. `task` is the window of the column.
+    /// let per_window: Vec<Vec<(usize, usize)>> = reader.par_pileup_windows(
+    ///     Some(&regions[..]),
+    ///     PileupConfig::default(),
+    ///     Vec::new,
+    ///     |acc, _task, col| {
+    ///         acc.push((col.pos(), col.depth()));
+    ///         Ok(())
+    ///     },
+    /// )?;
+    /// # let _ = per_window;
+    /// # Ok::<_, Box<dyn std::error::Error>>(())
+    /// ```
     pub fn par_pileup_windows<T, Init, F>(
         &self,
         regions: Option<&[Region]>,
@@ -1331,6 +2133,28 @@ impl ParallelReader {
     /// Initializing once per thread (`<= n_threads` accumulators total instead of one per window)
     /// lets callers reuse heap buffers inside `T` across windows and eliminates per-task cross-thread
     /// allocations and drops.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::{ParallelReader, PileupConfig};
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    ///
+    /// // One counter per worker thread (`None`: all reference sequences). Merge them yourself.
+    /// let per_thread: Vec<u64> = reader.par_pileup_windows_fold(
+    ///     None,
+    ///     PileupConfig::default(),
+    ///     || 0u64,
+    ///     |n, _task, col| {
+    ///         *n += col.depth() as u64;
+    ///         Ok(())
+    ///     },
+    /// )?;
+    /// let total: u64 = per_thread.iter().sum();
+    /// # let _ = total;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn par_pileup_windows_fold<T, Init, F>(
         &self,
         regions: Option<&[Region]>,
@@ -1409,6 +2233,31 @@ impl ParallelReader {
     /// without manual batching: nearby sites sharing BGZF blocks inflate once, non-overlapping reads
     /// are skipped without copying [`crate::RawRecord`]s, and `PileupEngine` jumps straight from one
     /// target position to the next without stepping intervening gap bases.
+    ///
+    /// # Order
+    ///
+    /// Overlapping or touching `sites` are merged, so every column is visited once. The results come in
+    /// the order of the contigs in the header and then by position, not in the order of `sites`.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::{ParallelReader, PileupConfig};
+    /// use noodles_core::Region;
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    /// // Sites of a VCF: `chr:pos` is one base.
+    /// let sites: Vec<Region> = vec!["chr20:100000".parse()?, "chr20:250000".parse()?];
+    ///
+    /// // One `Vec` per task, in genomic order; only the columns at `sites` are visited.
+    /// let per_task = reader.par_pileup_sites(&sites, PileupConfig::default(), Vec::new, |acc, col| {
+    ///     acc.push((col.pos(), col.depth()));
+    ///     Ok(())
+    /// })?;
+    /// let columns: Vec<(usize, usize)> = per_task.into_iter().flatten().collect();
+    /// # let _ = columns;
+    /// # Ok::<_, Box<dyn std::error::Error>>(())
+    /// ```
     pub fn par_pileup_sites<T, Init, F>(
         &self,
         sites: &[Region],
@@ -1473,6 +2322,24 @@ impl ParallelReader {
     /// per-worker scratch buffers (e.g., `Vec<u8>` sequence buffers for
     /// [`crate::PileupSegment::decode_sequence_into`]) without allocating and dropping one output
     /// `Vec` per task across threads.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::{ParallelReader, PileupConfig};
+    /// use noodles_core::Region;
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    /// let sites: Vec<Region> = vec!["chr20:100000".parse()?, "chr20:250000".parse()?];
+    ///
+    /// let per_thread = reader.par_pileup_sites_fold(&sites, PileupConfig::default(), || 0u64, |n, col| {
+    ///     *n += col.depth() as u64;
+    ///     Ok(())
+    /// })?;
+    /// let total: u64 = per_thread.iter().sum();
+    /// # let _ = total;
+    /// # Ok::<_, Box<dyn std::error::Error>>(())
+    /// ```
     pub fn par_pileup_sites_fold<T, Init, F>(
         &self,
         sites: &[Region],
@@ -1542,6 +2409,33 @@ impl ParallelReader {
     /// [`Self::par_filter_to_writer`] / [`Self::par_query_to_writer`] instead return
     /// [`io::ErrorKind::Interrupted`]). The first error from `producer` or `consumer` cancels the
     /// remaining work and is returned.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::ParallelReader;
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    ///
+    /// let mut total = 0u64;
+    /// reader.par_chunks_ordered(
+    ///     16, // at most 16 results are buffered
+    ///     || (),
+    ///     |_state, stream| {
+    ///         let mut n = 0u64;
+    ///         stream.for_each_record(|_rec| {
+    ///             n += 1;
+    ///             Ok(())
+    ///         })?;
+    ///         Ok(n)
+    ///     },
+    ///     |_chunk_index, n| {
+    ///         total += n; // on this thread, in file order
+    ///         Ok(())
+    ///     },
+    /// )?;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn par_chunks_ordered<S, T, Init, Prod, Cons>(
         &self,
         max_in_flight: usize,
@@ -1615,6 +2509,35 @@ impl ParallelReader {
     /// Like [`Self::par_chunks_ordered`]: a cancelled [`CancelToken`] ends the call early with
     /// `Ok(())` after `consumer` has received a strict prefix of the results (no gaps, no partial
     /// items). The first error from `producer` or `consumer` is returned.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::ParallelReader;
+    /// use noodles_core::Region;
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    /// let regions: Vec<Region> = vec!["chr20:1-1000000".parse()?, "chr21:1-1000000".parse()?];
+    ///
+    /// reader.par_fetch_regions_ordered(
+    ///     &regions,
+    ///     16,
+    ///     || (),
+    ///     |_state, _task, stream| {
+    ///         let mut n = 0u64;
+    ///         stream.for_each_record(|_region_index, _rec| {
+    ///             n += 1;
+    ///             Ok(())
+    ///         })?;
+    ///         Ok(n)
+    ///     },
+    ///     |task_index, n| {
+    ///         println!("task {task_index}: {n} records"); // in task order
+    ///         Ok(())
+    ///     },
+    /// )?;
+    /// # Ok::<_, Box<dyn std::error::Error>>(())
+    /// ```
     pub fn par_fetch_regions_ordered<S, T, Init, Prod, Cons>(
         &self,
         regions: &[Region],
@@ -1694,6 +2617,34 @@ impl ParallelReader {
 
     /// Streams bounded-memory ordered tasks across a single `region` (convenience wrapper over
     /// [`Self::par_fetch_regions_ordered`]).
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::ParallelReader;
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    /// let region = "chr20:1-10000000".parse()?;
+    ///
+    /// reader.par_query_ordered(
+    ///     &region,
+    ///     16,
+    ///     || (),
+    ///     |_state, _task, stream| {
+    ///         let mut n = 0u64;
+    ///         stream.for_each_record(|_region_index, _rec| {
+    ///             n += 1;
+    ///             Ok(())
+    ///         })?;
+    ///         Ok(n)
+    ///     },
+    ///     |_task_index, n| {
+    ///         println!("{n} records"); // in genomic order
+    ///         Ok(())
+    ///     },
+    /// )?;
+    /// # Ok::<_, Box<dyn std::error::Error>>(())
+    /// ```
     pub fn par_query_ordered<S, T, Init, Prod, Cons>(
         &self,
         region: &Region,
@@ -1746,6 +2697,23 @@ impl ParallelReader {
     /// I/O) and on a `predicate` error, `writer` is marked failed: further writes and
     /// [`ParallelWriter::finish`] return an error and dropping it does **not** append the BGZF EOF
     /// marker, so a truncated file is never mistaken for a complete BAM.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::{ParallelReader, ParallelWriter, RecordFilter};
+    ///
+    /// let reader = ParallelReader::builder("in.bam")
+    ///     .filter(RecordFilter::mapped_primary())
+    ///     .build()?;
+    ///
+    /// let mut writer = ParallelWriter::from_path("out.bam")?;
+    /// writer.write_header(reader.header())?;
+    /// let kept = reader.par_filter_to_writer(&mut writer, |rec| Ok(rec.sequence().len() >= 50))?;
+    /// writer.finish()?;
+    /// println!("{kept} records kept");
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn par_filter_to_writer<W: io::Write + Send, F>(
         &self,
         writer: &mut ParallelWriter<W>,
@@ -1827,6 +2795,23 @@ impl ParallelReader {
     /// `predicate` errors mark `writer` failed so no EOF marker is ever appended to the truncated
     /// output. Invalid `regions` (unknown contig, ...) are rejected before anything is written and
     /// leave `writer` usable.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::{ParallelReader, ParallelWriter};
+    /// use noodles_core::Region;
+    ///
+    /// let reader = ParallelReader::open("in.bam")?;
+    /// let regions: Vec<Region> = vec!["chr20:1-1000000".parse()?, "chr21:1-1000000".parse()?];
+    ///
+    /// let mut writer = ParallelWriter::from_path("out.bam")?;
+    /// writer.write_header(reader.header())?;
+    /// let n = reader.par_query_to_writer(&regions, &mut writer, |_rec| Ok(true))?;
+    /// writer.finish()?;
+    /// # let _ = n;
+    /// # Ok::<_, Box<dyn std::error::Error>>(())
+    /// ```
     pub fn par_query_to_writer<W: io::Write + Send, F>(
         &self,
         regions: &[Region],
@@ -1967,6 +2952,21 @@ impl ParallelReader {
     /// file order, decoding chunks in parallel ahead of the consumer with bounded
     /// memory (see [`ParallelRawRecords`] for the pipeline and its in-flight bound; zero leaked
     /// background threads if dropped early).
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::ParallelReader;
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    ///
+    /// // `RawRecord`s are cheaper to make than `bam::Record`s.
+    /// for result in reader.raw_records()? {
+    ///     let record = result?;
+    ///     let _bytes = record.as_bytes();
+    /// }
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn raw_records(&self) -> io::Result<ParallelRawRecords<'_>> {
         ParallelRawRecords::new(self)
     }
@@ -2137,6 +3137,29 @@ impl ParallelReader {
     /// [`RecordRef`] callbacks. On high-depth hotspot exons, pre-batching clustered sites into
     /// `2–10 kb` regions prevents per-site task splitting and lets one CIGAR walk score every site
     /// in the batch.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::ParallelReader;
+    /// use noodles_core::Region;
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    /// let regions: Vec<Region> = vec!["chr20:100000-101000".parse()?, "chr21:5000-6000".parse()?];
+    ///
+    /// // One value per task, sorted by contig and start. A task can cover several regions:
+    /// // `for_each_record` passes the index of the region in `regions`.
+    /// let per_task: Vec<u64> = reader.par_fetch_regions(&regions, |_task, stream| {
+    ///     let mut n = 0u64;
+    ///     stream.for_each_record(|_region_index, _rec| {
+    ///         n += 1;
+    ///         Ok(())
+    ///     })?;
+    ///     Ok(n)
+    /// })?;
+    /// # let _ = per_task;
+    /// # Ok::<_, Box<dyn std::error::Error>>(())
+    /// ```
     pub fn par_fetch_regions<T, F>(&self, regions: &[Region], f: F) -> io::Result<Vec<T>>
     where
         T: Send,
@@ -2148,6 +3171,29 @@ impl ParallelReader {
     /// Like [`Self::par_fetch_regions`], keeping one reusable worker-local state `S` per Rayon thread.
     ///
     /// See [`Self::par_fetch_regions`] for pre-batching notes on clustered VCF sites in deep exons.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::{ParallelReader, RecordRefExt};
+    /// use noodles_core::Region;
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    /// let regions: Vec<Region> = vec!["chr20:100000-101000".parse()?];
+    ///
+    /// // `Vec::new` makes one scratch buffer per thread.
+    /// let gc = reader.par_fetch_regions_with(&regions, Vec::new, |seq: &mut Vec<u8>, _task, stream| {
+    ///     let mut n = 0u64;
+    ///     stream.for_each_record(|_region_index, rec| {
+    ///         rec.decode_sequence_into(seq);
+    ///         n += seq.iter().filter(|&&b| b == b'G' || b == b'C').count() as u64;
+    ///         Ok(())
+    ///     })?;
+    ///     Ok(n)
+    /// })?;
+    /// # let _ = gc;
+    /// # Ok::<_, Box<dyn std::error::Error>>(())
+    /// ```
     pub fn par_fetch_regions_with<S, T, Init, F>(
         &self,
         regions: &[Region],
@@ -2197,6 +3243,27 @@ impl ParallelReader {
     /// Initializing once per thread (`<= n_threads` accumulators total instead of one per region
     /// task) avoids per-task heap allocations and cross-thread drops when collecting alignments or
     /// variant counts across thousands of targets.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::ParallelReader;
+    /// use noodles_core::Region;
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    /// let regions: Vec<Region> = vec!["chr20:100000-101000".parse()?, "chr21:5000-6000".parse()?];
+    ///
+    /// // One counter per worker thread, in no fixed order.
+    /// let per_thread = reader.par_fetch_regions_fold(&regions, || 0u64, |n, _task, stream| {
+    ///     stream.for_each_record(|_region_index, _rec| {
+    ///         *n += 1;
+    ///         Ok(())
+    ///     })
+    /// })?;
+    /// let total: u64 = per_thread.iter().sum();
+    /// # let _ = total;
+    /// # Ok::<_, Box<dyn std::error::Error>>(())
+    /// ```
     pub fn par_fetch_regions_fold<T, Init, F>(
         &self,
         regions: &[Region],
@@ -2244,6 +3311,29 @@ impl ParallelReader {
     ///
     /// Workers receive reads overlapping `task.fetch_interval` (`emit_interval ± halo_bp`) and
     /// should clip output to the disjoint 1-based `task.emit_interval` (`start..=end`).
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::ParallelReader;
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    ///
+    /// // Count each read once: in the window where it starts. `None` is all reference sequences.
+    /// let per_window: Vec<u64> = reader.par_windows(None, |task, stream| {
+    ///     let (start, end) = task.emit_range();
+    ///     let mut n = 0u64;
+    ///     stream.for_each_record(|rec| {
+    ///         if let Some(pos) = rec.alignment_start().transpose()? {
+    ///             n += u64::from((start..=end).contains(&pos.get()));
+    ///         }
+    ///         Ok(())
+    ///     })?;
+    ///     Ok(n)
+    /// })?;
+    /// # let _ = per_window;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn par_windows<T, F>(&self, regions: Option<&[Region]>, f: F) -> io::Result<Vec<T>>
     where
         T: Send,
@@ -2254,6 +3344,32 @@ impl ParallelReader {
 
     /// Like [`Self::par_windows`], creating one reusable worker-local state `S` via `init` per
     /// Rayon thread (e.g. `Vec::new` indexed by `scratch[pos - start]`).
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::{ParallelReader, RecordRefExt};
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    ///
+    /// // One scratch `Vec` per thread, resized for each window.
+    /// let covered: Vec<usize> = reader.par_windows_with(None, Vec::new, |depth: &mut Vec<u32>, task, stream| {
+    ///     let (start, end) = task.emit_range();
+    ///     depth.clear();
+    ///     depth.resize(task.emit_len(), 0);
+    ///     stream.for_each_record(|rec| {
+    ///         if let (Some(s), Some(e)) = (rec.alignment_start().transpose()?, rec.alignment_end_fast().transpose()?) {
+    ///             for pos in s.get().max(start)..=e.get().min(end) {
+    ///                 depth[pos - start] += 1;
+    ///             }
+    ///         }
+    ///         Ok(())
+    ///     })?;
+    ///     Ok(depth.iter().filter(|&&d| d > 0).count())
+    /// })?;
+    /// # let _ = covered;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn par_windows_with<S, T, Init, F>(
         &self,
         regions: Option<&[Region]>,
@@ -2306,6 +3422,33 @@ impl ParallelReader {
     ///
     /// Pairs [`Self::par_windows_with`]'s disjoint `emit_interval` / reusable `init` state with
     /// ordered backpressure for streaming writers.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::ParallelReader;
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    ///
+    /// reader.par_windows_ordered(
+    ///     None,
+    ///     16,
+    ///     || (),
+    ///     |_state, task, stream| {
+    ///         let mut n = 0u64;
+    ///         stream.for_each_record(|_rec| {
+    ///             n += 1;
+    ///             Ok(())
+    ///         })?;
+    ///         Ok((task.emit_range(), n))
+    ///     },
+    ///     |_window_index, (range, n)| {
+    ///         println!("{range:?}: {n} records"); // in genomic order
+    ///         Ok(())
+    ///     },
+    /// )?;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn par_windows_ordered<S, T, Init, Prod, Cons>(
         &self,
         regions: Option<&[Region]>,
@@ -2360,6 +3503,27 @@ impl ParallelReader {
 
     /// Streams all unplaced unmapped (`ref_id == None`) records at the tail of an indexed BAM
     /// in parallel across all threads (using index metadata + speculative record sync on large tails).
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::ParallelReader;
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    ///
+    /// // The records with no reference sequence, at the end of the file.
+    /// let per_chunk: Vec<u64> = reader.par_unmapped(|_chunk_index, stream| {
+    ///     let mut n = 0u64;
+    ///     stream.for_each_record(|_rec| {
+    ///         n += 1;
+    ///         Ok(())
+    ///     })?;
+    ///     Ok(n)
+    /// })?;
+    /// let unmapped: u64 = per_chunk.iter().sum();
+    /// # let _ = unmapped;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn par_unmapped<T, F>(&self, f: F) -> io::Result<Vec<T>>
     where
         T: Send,
@@ -2369,6 +3533,27 @@ impl ParallelReader {
     }
 
     /// Like [`Self::par_unmapped`], keeping reusable per-worker state `S`.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::{ParallelReader, RecordRefExt};
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    ///
+    /// // `Vec::new` makes one scratch buffer per thread; every chunk of that thread reuses it.
+    /// let per_chunk = reader.par_unmapped_with(Vec::new, |seq: &mut Vec<u8>, _chunk_index, stream| {
+    ///     let mut bases = 0u64;
+    ///     stream.for_each_record(|rec| {
+    ///         rec.decode_sequence_into(seq);
+    ///         bases += seq.len() as u64;
+    ///         Ok(())
+    ///     })?;
+    ///     Ok(bases)
+    /// })?;
+    /// # let _ = per_chunk;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn par_unmapped_with<S, T, Init, F>(&self, init: Init, f: F) -> io::Result<Vec<T>>
     where
         S: Send,
@@ -2510,6 +3695,26 @@ impl ParallelReader {
 }
 
 /// Streaming handle for a single whole-file [`ByteChunk`].
+///
+/// # Examples
+///
+/// ```no_run
+/// use noodles_bam_par::ParallelReader;
+///
+/// let reader = ParallelReader::open("sample.bam")?;
+///
+/// let sizes = reader.par_map_chunks(|index, stream| {
+///     let chunk = stream.chunk(); // `ByteChunk`: where this chunk is in the file
+///     let mut n = 0u64;
+///     stream.for_each_record(|_rec| {
+///         n += 1;
+///         Ok(())
+///     })?;
+///     Ok((index, chunk.estimated_comp_bytes, n))
+/// })?;
+/// # let _ = sizes;
+/// # Ok::<_, std::io::Error>(())
+/// ```
 pub struct ChunkStream<'a> {
     stream: &'a mut BlockStream,
     chunk: ByteChunk,
@@ -2525,11 +3730,15 @@ impl fmt::Debug for ChunkStream<'_> {
 
 impl ChunkStream<'_> {
     /// Returns metadata for the active [`ByteChunk`].
+    ///
+    /// See the example on [`ChunkStream`].
     pub fn chunk(&self) -> ByteChunk {
         self.chunk
     }
 
     /// Streams every [`RecordRef`] in this chunk matching the reader's filter to `f`.
+    ///
+    /// See the example on [`ChunkStream`].
     pub fn for_each_record<F>(&mut self, mut f: F) -> io::Result<()>
     where
         F: FnMut(RecordRef<'_>) -> io::Result<()>,
@@ -2539,6 +3748,27 @@ impl ChunkStream<'_> {
 
     /// Streams every matching record in this chunk, passing both the raw binary bytes
     /// (for 1-copy [`RawRecord`]) and zero-copy [`RecordRef`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::{ParallelReader, RawRecord};
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    ///
+    /// let copies = reader.par_map_chunks(|_chunk_index, stream| {
+    ///     let mut kept = Vec::new();
+    ///     stream.for_each_raw_record(|raw, rec| {
+    ///         if rec.flags().is_reverse_complemented() {
+    ///             kept.push(RawRecord::from_raw_bytes(raw)?); // one copy of the record
+    ///         }
+    ///         Ok(())
+    ///     })?;
+    ///     Ok(kept)
+    /// })?;
+    /// # let _ = copies;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn for_each_raw_record<F>(&mut self, mut f: F) -> io::Result<()>
     where
         F: FnMut(&[u8], RecordRef<'_>) -> io::Result<()>,
@@ -2578,6 +3808,28 @@ impl ChunkStream<'_> {
 }
 
 /// Streaming handle for a coalesced [`RegionTask`].
+///
+/// # Examples
+///
+/// ```no_run
+/// use noodles_bam_par::ParallelReader;
+/// use noodles_core::Region;
+///
+/// let reader = ParallelReader::open("sample.bam")?;
+/// let regions: Vec<Region> = vec!["chr20:100-200".parse()?, "chr20:150-300".parse()?];
+///
+/// // A record is passed once for each region that it overlaps; `region_index` indexes `regions`.
+/// let hits = reader.par_fetch_regions(&regions, |_task, stream| {
+///     let mut hits = Vec::new();
+///     stream.for_each_record(|region_index, rec| {
+///         hits.push((region_index, rec.alignment_start().transpose()?));
+///         Ok(())
+///     })?;
+///     Ok(hits)
+/// })?;
+/// # let _ = hits;
+/// # Ok::<_, Box<dyn std::error::Error>>(())
+/// ```
 pub struct RegionRecordStream<'a> {
     stream: &'a mut BlockStream,
     task: &'a RegionTask,
@@ -2593,6 +3845,8 @@ impl fmt::Debug for RegionRecordStream<'_> {
 
 impl RegionRecordStream<'_> {
     /// Streams matching `(original_region_index, &RecordRef<'_>)` hits for this task.
+    ///
+    /// See the example on [`RegionRecordStream`].
     pub fn for_each_record<F>(&mut self, mut f: F) -> io::Result<()>
     where
         F: FnMut(usize, &RecordRef<'_>) -> io::Result<()>,
@@ -2601,6 +3855,27 @@ impl RegionRecordStream<'_> {
     }
 
     /// Like [`Self::for_each_record`], passing raw binary record bytes as well.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::{ParallelReader, RawRecord};
+    /// use noodles_core::Region;
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    /// let regions: Vec<Region> = vec!["chr20:100-200".parse()?];
+    ///
+    /// let copies = reader.par_fetch_regions(&regions, |_task, stream| {
+    ///     let mut kept = Vec::new();
+    ///     stream.for_each_raw_record(|_region_index, raw, _rec| {
+    ///         kept.push(RawRecord::from_raw_bytes(raw)?);
+    ///         Ok(())
+    ///     })?;
+    ///     Ok(kept)
+    /// })?;
+    /// # let _ = copies;
+    /// # Ok::<_, Box<dyn std::error::Error>>(())
+    /// ```
     pub fn for_each_raw_record<F>(&mut self, mut f: F) -> io::Result<()>
     where
         F: FnMut(usize, &[u8], &RecordRef<'_>) -> io::Result<()>,
@@ -2782,6 +4057,29 @@ impl RegionRecordStream<'_> {
 }
 
 /// Streaming handle for a single pileup/analysis [`WindowTask`].
+///
+/// # Examples
+///
+/// ```no_run
+/// use noodles_bam_par::ParallelReader;
+///
+/// let reader = ParallelReader::open("sample.bam")?;
+///
+/// // The stream passes the reads of the fetch interval; clip to `task.emit_range()`.
+/// let per_window = reader.par_windows(None, |task, stream| {
+///     let (start, end) = task.emit_range();
+///     let mut n = 0u64;
+///     stream.for_each_record(|rec| {
+///         if let Some(pos) = rec.alignment_start().transpose()? {
+///             n += u64::from((start..=end).contains(&pos.get()));
+///         }
+///         Ok(())
+///     })?;
+///     Ok(n)
+/// })?;
+/// # let _ = per_window;
+/// # Ok::<_, std::io::Error>(())
+/// ```
 pub struct WindowRecordStream<'a> {
     stream: &'a mut BlockStream,
     task: &'a WindowTask,
@@ -2798,6 +4096,8 @@ impl fmt::Debug for WindowRecordStream<'_> {
 impl WindowRecordStream<'_> {
     /// Streams every matching [`RecordRef`] on `task.reference_sequence_id` intersecting
     /// `task.fetch_interval` in coordinate order.
+    ///
+    /// See the example on [`WindowRecordStream`].
     pub fn for_each_record<F>(&mut self, mut f: F) -> io::Result<()>
     where
         F: FnMut(RecordRef<'_>) -> io::Result<()>,
@@ -2806,6 +4106,25 @@ impl WindowRecordStream<'_> {
     }
 
     /// Like [`Self::for_each_record`], passing raw binary record bytes as well.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::ParallelReader;
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    ///
+    /// let bytes = reader.par_windows(None, |_task, stream| {
+    ///     let mut bytes = 0usize;
+    ///     stream.for_each_raw_record(|raw, _rec| {
+    ///         bytes += raw.len();
+    ///         Ok(())
+    ///     })?;
+    ///     Ok(bytes)
+    /// })?;
+    /// # let _ = bytes;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn for_each_raw_record<F>(&mut self, f: F) -> io::Result<()>
     where
         F: FnMut(&[u8], RecordRef<'_>) -> io::Result<()>,
@@ -2971,6 +4290,19 @@ where
 }
 
 /// Discovers and loads an associated `.bai` or `.csi` index (`<bam>.bai`, `.bai`, `<bam>.csi`, `.csi`).
+///
+/// # Examples
+///
+/// ```no_run
+/// use noodles_bam_par::discover_associated_index;
+///
+/// // Looks for `sample.bam.bai`, `sample.bai`, `sample.bam.csi` and `sample.csi`, in this order.
+/// match discover_associated_index("sample.bam")? {
+///     Some(index) => println!("found an index: {}", matches!(index, noodles_bam_par::Index::Bai(_))),
+///     None => println!("no index"),
+/// }
+/// # Ok::<_, std::io::Error>(())
+/// ```
 pub fn discover_associated_index<P: AsRef<Path>>(bam_path: P) -> io::Result<Option<BamIndex>> {
     let bam_path = bam_path.as_ref();
     let bai_added = bam_path.with_added_extension("bai");
@@ -3186,6 +4518,40 @@ pub(crate) fn finalize_depth_diff(depths: &mut [u32]) {
 
 /// Fluent builder-style handle returned by [`ParallelReader::pileup`] and
 /// [`ParallelReader::pileup_regions`].
+///
+/// # Which pileup API
+///
+/// | You want | Use |
+/// |---|---|
+/// | Columns of one region | `reader.pileup(&region).map(..)` / `.for_each(..)` / `.reduce(..)` |
+/// | Many regions | [`reader.pileup_regions(&regions)`](ParallelReader::pileup_regions) |
+/// | Only some sites (VCF) | [`par_pileup_sites`](ParallelReader::par_pileup_sites) / [`par_pileup_sites_fold`](ParallelReader::par_pileup_sites_fold) |
+/// | Your own windows, per-window state | [`par_pileup_windows`](ParallelReader::par_pileup_windows) / [`par_pileup_windows_fold`](ParallelReader::par_pileup_windows_fold) |
+/// | Depth only | [`par_depth`](ParallelReader::par_depth) |
+/// | Tumor/normal, cohorts | `MultiBamReader::par_pileup*` ([`MultiBamReader`](crate::MultiBamReader)) |
+///
+/// Every call here runs [`par_pileup_windows`](ParallelReader::par_pileup_windows) underneath, so
+/// the order of the results (header contig order for several regions), the clamping of a region to
+/// its contig (no column past the contig end, also for reads that overhang it) and the cancel
+/// behavior (the complete windows only) are the ones described there.
+///
+/// # Examples
+///
+/// ```no_run
+/// use noodles_bam_par::ParallelReader;
+///
+/// let reader = ParallelReader::open("sample.bam")?;
+/// let region = "chr20:1-1000000".parse()?;
+///
+/// // Columns with at least 30 reads and bases of quality 20 or more, in genomic order.
+/// let deep = reader
+///     .pileup(&region)
+///     .min_base_quality(20)
+///     .skip_empty(true)
+///     .filter_map(|col| Ok((col.depth() >= 30).then(|| col.pos())))?;
+/// # let _ = deep;
+/// # Ok::<_, Box<dyn std::error::Error>>(())
+/// ```
 #[must_use = "a pileup query reads nothing until it is run"]
 #[derive(Clone, Copy, Debug)]
 pub struct PileupQuery<'a> {
@@ -3196,6 +4562,20 @@ pub struct PileupQuery<'a> {
 
 impl<'a> PileupQuery<'a> {
     /// Overrides the [`PileupConfig`] for this query.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::{ParallelReader, PileupConfig};
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    /// let region = "chr20:1-1000".parse()?;
+    ///
+    /// let config = PileupConfig::default().with_min_base_quality(20).with_skip_empty(false);
+    /// let depths = reader.pileup(&region).config(config).map(|col| Ok(col.depth()))?;
+    /// # let _ = depths;
+    /// # Ok::<_, Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub const fn config(mut self, config: PileupConfig) -> Self {
         self.config = config;
@@ -3203,6 +4583,20 @@ impl<'a> PileupQuery<'a> {
     }
 
     /// Sets [`PileupConfig::max_depth`] for this query.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::ParallelReader;
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    /// let region = "chr20:1-1000".parse()?;
+    ///
+    /// // htslib's rule: at most 250 reads are admitted per start position (see `PileupConfig`).
+    /// let depths = reader.pileup(&region).max_depth(250).map(|col| Ok(col.depth()))?;
+    /// # let _ = depths;
+    /// # Ok::<_, Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub const fn max_depth(mut self, max_depth: usize) -> Self {
         self.config.max_depth = max_depth;
@@ -3210,6 +4604,8 @@ impl<'a> PileupQuery<'a> {
     }
 
     /// Sets [`PileupConfig::min_base_quality`] for this query.
+    ///
+    /// See the example on [`PileupQuery`].
     #[inline]
     pub const fn min_base_quality(mut self, min_base_quality: u8) -> Self {
         self.config.min_base_quality = min_base_quality;
@@ -3217,6 +4613,8 @@ impl<'a> PileupQuery<'a> {
     }
 
     /// Sets [`PileupConfig::skip_empty`] for this query.
+    ///
+    /// See the example on [`PileupQuery`].
     #[inline]
     pub const fn skip_empty(mut self, skip_empty: bool) -> Self {
         self.config.skip_empty = skip_empty;
@@ -3224,6 +4622,28 @@ impl<'a> PileupQuery<'a> {
     }
 
     /// Visits every emitted [`PileupColumn`] in parallel across byte-weighted windows.
+    ///
+    /// Same as [`ParallelReader::par_pileup`] with this query's config. After a [`CancelToken`]
+    /// fires it returns `Ok` with the complete windows only, which are not always a prefix; see
+    /// *Cancellation* at [`ParallelReader::par_pileup_windows`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::sync::atomic::{AtomicU64, Ordering};
+    /// use noodles_bam_par::ParallelReader;
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    /// let region = "chr20:1-1000000".parse()?;
+    /// let bases = AtomicU64::new(0);
+    ///
+    /// // The closure runs on every thread, in no fixed order. Same as `par_pileup`.
+    /// reader.pileup(&region).for_each(|col| {
+    ///     bases.fetch_add(col.depth() as u64, Ordering::Relaxed);
+    ///     Ok(())
+    /// })?;
+    /// # Ok::<_, Box<dyn std::error::Error>>(())
+    /// ```
     pub fn for_each<F>(self, f: F) -> io::Result<()>
     where
         F: Fn(PileupColumn<'_>) -> io::Result<()> + Sync,
@@ -3238,6 +4658,26 @@ impl<'a> PileupQuery<'a> {
     }
 
     /// Maps every emitted [`PileupColumn`] to `T` in parallel, returning results in strict genomic order.
+    ///
+    /// Same as [`ParallelReader::par_pileup_map`] with this query's config. After a [`CancelToken`]
+    /// fires it returns `Ok` with the complete windows only, which are not always a prefix; see
+    /// *Cancellation* at [`ParallelReader::par_pileup_windows`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::ParallelReader;
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    /// let region = "chr20:1-1000000".parse()?;
+    ///
+    /// // One value per column, in genomic order. Same as `par_pileup_map`.
+    /// let columns: Vec<(usize, usize)> = reader
+    ///     .pileup(&region)
+    ///     .map(|col| Ok((col.pos(), col.depth())))?;
+    /// # let _ = columns;
+    /// # Ok::<_, Box<dyn std::error::Error>>(())
+    /// ```
     pub fn map<T, F>(self, f: F) -> io::Result<Vec<T>>
     where
         T: Send,
@@ -3247,6 +4687,26 @@ impl<'a> PileupQuery<'a> {
     }
 
     /// Filters and maps emitted [`PileupColumn`]s in parallel, keeping only `Some(T)` in strict genomic order.
+    ///
+    /// Same as [`ParallelReader::par_pileup_filter_map`] with this query's config. After a
+    /// [`CancelToken`] fires it returns `Ok` with the complete windows only, which are not always a
+    /// prefix; see *Cancellation* at [`ParallelReader::par_pileup_windows`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::ParallelReader;
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    /// let region = "chr20:1-1000000".parse()?;
+    ///
+    /// // Same as `par_pileup_filter_map`.
+    /// let deep: Vec<usize> = reader
+    ///     .pileup(&region)
+    ///     .filter_map(|col| Ok((col.depth() >= 30).then(|| col.pos())))?;
+    /// # let _ = deep;
+    /// # Ok::<_, Box<dyn std::error::Error>>(())
+    /// ```
     pub fn filter_map<T, F>(self, f: F) -> io::Result<Vec<T>>
     where
         T: Send,
@@ -3263,6 +4723,32 @@ impl<'a> PileupQuery<'a> {
 
     /// Folds [`PileupColumn`]s per window in parallel and reduces window accumulators in strict
     /// genomic order into a single `T` (returns `init()` if no windows match).
+    ///
+    /// Same as [`ParallelReader::par_pileup_reduce`] with this query's config. After a
+    /// [`CancelToken`] fires it returns `Ok` with the complete windows only, which are not always a
+    /// prefix; see *Cancellation* at [`ParallelReader::par_pileup_windows`]. Only the accumulators
+    /// of the complete windows are reduced.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::ParallelReader;
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    /// let region = "chr20:1-1000000".parse()?;
+    ///
+    /// // Same as `par_pileup_reduce`.
+    /// let total_depth: u64 = reader.pileup(&region).reduce(
+    ///     || 0u64,
+    ///     |acc, col| {
+    ///         *acc += col.depth() as u64;
+    ///         Ok(())
+    ///     },
+    ///     |a, b| a + b,
+    /// )?;
+    /// # let _ = total_depth;
+    /// # Ok::<_, Box<dyn std::error::Error>>(())
+    /// ```
     pub fn reduce<T, Init, Fold, Reduce>(
         self,
         init: Init,
@@ -3280,6 +4766,29 @@ impl<'a> PileupQuery<'a> {
     }
 
     /// Streams [`PileupColumn`]s across byte-balanced windows reusing per-window accumulators.
+    ///
+    /// One value per window, as [`ParallelReader::par_pileup_windows`] returns them. After a
+    /// [`CancelToken`] fires it returns `Ok` with the complete windows only, which are not always a
+    /// prefix; see *Cancellation* at [`ParallelReader::par_pileup_windows`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::ParallelReader;
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    /// let region = "chr20:1-1000000".parse()?;
+    ///
+    /// // One `Vec` per window, in genomic order. `task` is the window that holds the column.
+    /// let per_window: Vec<Vec<usize>> = reader.pileup(&region).windows(Vec::new, |acc, task, col| {
+    ///     if col.depth() > 0 {
+    ///         acc.push(col.pos() - task.emit_range().0);
+    ///     }
+    ///     Ok(())
+    /// })?;
+    /// # let _ = per_window;
+    /// # Ok::<_, Box<dyn std::error::Error>>(())
+    /// ```
     pub fn windows<T, Init, F>(self, init: Init, f: F) -> io::Result<Vec<T>>
     where
         T: Send,
@@ -3815,6 +5324,20 @@ pub(crate) fn plan_pull_tail(
 /// Cancelling after the last record was delivered is a clean end of iteration; a cancel before
 /// that, also one that arrives while the first jobs are dispatched, is never a clean end. A new
 /// iterator created after [`CancelToken::reset`] starts from the beginning.
+///
+/// # Examples
+///
+/// ```no_run
+/// use noodles_bam_par::ParallelReader;
+///
+/// let reader = ParallelReader::open("sample.bam")?;
+///
+/// for result in reader.raw_records()? {
+///     let record = result?; // a `RawRecord`
+///     let _flags = record.as_record_ref().flags();
+/// }
+/// # Ok::<_, std::io::Error>(())
+/// ```
 #[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct ParallelRawRecords<'a> {
     reader: &'a ParallelReader,
@@ -4356,6 +5879,21 @@ impl<'a> ParallelRawRecords<'a> {
     /// # Errors
     ///
     /// See [the type docs](Self) for the error and cancellation contract.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::{ParallelReader, RawRecord};
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    /// let mut records = reader.raw_records()?;
+    /// let mut record = RawRecord::default(); // one buffer, reused
+    ///
+    /// while records.read_raw_record(&mut record)? != 0 {
+    ///     // ...
+    /// }
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn read_raw_record(&mut self, dst: &mut RawRecord) -> io::Result<usize> {
         let Some(slice) = self.next_raw_slice()? else {
             return Ok(0);
@@ -4406,6 +5944,28 @@ impl Iterator for ParallelRawRecords<'_> {
 /// Errors, cancellation, memory bound and pool re-entrancy behave exactly like
 /// [`ParallelRawRecords`]: the exact file-order prefix is delivered, then one `Err`
 /// (`Interrupted` on cancellation), then `None` forever.
+///
+/// # Examples
+///
+/// ```no_run
+/// use noodles_bam_par::{ParallelReader, bam};
+///
+/// let reader = ParallelReader::open("sample.bam")?;
+///
+/// // As an iterator (`reader.records()` and `reader.query(..)?.records()` return it):
+/// for result in reader.records().take(10) {
+///     let record = result?;
+///     // ...
+/// }
+///
+/// // Or into one record that is reused, as `noodles_bam::io::Reader::read_record`:
+/// let mut records = reader.records();
+/// let mut record = bam::Record::default();
+/// while records.read_record(&mut record)? != 0 {
+///     // ...
+/// }
+/// # Ok::<_, std::io::Error>(())
+/// ```
 #[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct ParallelBamRecords<'a> {
     inner: ParallelRawRecords<'a>,
@@ -4451,6 +6011,8 @@ impl<'a> ParallelBamRecords<'a> {
     /// # Errors
     ///
     /// See [`ParallelRawRecords`] for the error and cancellation contract.
+    ///
+    /// See the example on [`ParallelBamRecords`].
     pub fn read_record(&mut self, dst: &mut bam::Record) -> io::Result<usize> {
         let Some(slice) = self.inner.next_raw_slice()? else {
             return Ok(0);

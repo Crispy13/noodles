@@ -4045,7 +4045,10 @@ fn test_filter_corrupt_ref_id_rejected_and_early_cancel() -> io::Result<()> {
         .cancel_token(cancel)
         .build()?;
     let reg: Region = "chr1:1-500".parse().unwrap();
-    assert!(par.par_depth(&reg)?.is_empty());
+    // One zero per base of the region (`par_depth` docs: windows not computed are zero).
+    let depth = par.par_depth(&reg)?;
+    assert_eq!(depth.len(), 500);
+    assert!(depth.iter().all(|&d| d == 0));
     assert!(
         par.par_windows(Some(std::slice::from_ref(&reg)), |_, _| Ok(()))
             .is_ok()
@@ -21484,6 +21487,7 @@ mod cycle7_batch_a {
 }
 
 mod audit_c8;
+mod audit_pileup;
 mod csi_loffset;
 mod cycle7_batch_b;
 mod cycle7_batch_c;

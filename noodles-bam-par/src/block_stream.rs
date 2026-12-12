@@ -46,6 +46,23 @@ const MAX_POOLED_SPILL_CAPACITY: usize = 1024 * 1024;
 static NEXT_SOURCE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Compressed file I/O strategy used by [`BlockStream`] and [`ParallelReader`](crate::ParallelReader).
+///
+/// # Examples
+///
+/// ```
+/// use noodles_bam_par::IoMode;
+///
+/// assert_eq!(IoMode::default(), IoMode::Pread);
+/// ```
+///
+/// ```no_run
+/// use noodles_bam_par::{IoMode, ParallelReader};
+///
+/// // `Mmap` is opt-in: use it for a local file that is not truncated while it is read.
+/// let reader = ParallelReader::builder("sample.bam").io_mode(IoMode::Mmap).build()?;
+/// # let _ = reader;
+/// # Ok::<_, std::io::Error>(())
+/// ```
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum IoMode {
     /// Positional read-at syscalls (`pread` on Unix) into a bounded (64–256 KiB) read-ahead buffer.
@@ -162,6 +179,41 @@ impl Drop for MappedFile {
 
 /// Pluggable thread-safe random-access compressed byte source (e.g. in-memory buffers,
 /// custom VFS, or remote object-store range readers).
+///
+/// # Examples
+///
+/// A byte source for [`ParallelReader::from_source`](crate::ParallelReader::from_source) (an object
+/// store, HTTP ranges, memory). `Vec<u8>` and `Arc<[u8]>` implement it already; here is a wrapper:
+///
+/// ```
+/// use std::io;
+/// use noodles_bam_par::ReadAt;
+///
+/// struct Bytes(Vec<u8>);
+///
+/// impl ReadAt for Bytes {
+///     fn len(&self) -> u64 {
+///         self.0.len() as u64
+///     }
+///
+///     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+///         let Some(rest) = usize::try_from(offset).ok().and_then(|o| self.0.get(o..)) else {
+///             return Ok(0); // past the end
+///         };
+///         let n = rest.len().min(buf.len());
+///         buf[..n].copy_from_slice(&rest[..n]);
+///         Ok(n)
+///     }
+/// }
+///
+/// let source = Bytes(vec![1, 2, 3, 4]);
+/// let mut buf = [0u8; 2];
+/// assert_eq!(source.read_at(1, &mut buf)?, 2);
+/// assert_eq!(buf, [2, 3]);
+/// assert_eq!(source.read_at(10, &mut buf)?, 0);
+/// assert!(!source.is_empty());
+/// # Ok::<_, io::Error>(())
+/// ```
 pub trait ReadAt: Send + Sync {
     /// Returns the total byte length of the compressed BAM stream.
     fn len(&self) -> u64;
@@ -712,6 +764,32 @@ struct CachedBlock {
 
 /// Per-worker reusable BGZF reader that streams [`RecordRef`] directly from
 /// a 64 KiB block buffer using either adaptive positional `pread` or `mmap` I/O.
+///
+/// # Examples
+///
+/// ```no_run
+/// use std::{fs::File, sync::Arc};
+/// use noodles_bam_par::{BlockStream, ParallelReader, PlanConfig, plan_whole_file};
+///
+/// let reader = ParallelReader::open("sample.bam")?;
+/// let file = Arc::new(File::open("sample.bam")?);
+/// let file_len = file.metadata()?.len();
+/// let index = reader.index().expect("sample.bam has an index");
+///
+/// // A stream reads the records between two virtual positions; here the chunks of a plan.
+/// let chunks = plan_whole_file(reader.header_end(), file_len, index, PlanConfig::default());
+/// let mut stream = BlockStream::new(file, file_len, true)?;
+/// let mut n = 0u64;
+/// for chunk in &chunks {
+///     stream.stream_range(chunk.start, chunk.end, |_rec| {
+///         n += 1;
+///         Ok(())
+///     })?;
+/// }
+/// # Ok::<_, std::io::Error>(())
+/// ```
+///
+/// `ParallelReader` does this for you on many threads; use a `BlockStream` to build your own scheduler.
 pub struct BlockStream {
     source: BlockSource,
     file_len: u64,
@@ -862,12 +940,28 @@ impl Drop for BlockStream {
 
 impl BlockStream {
     /// Creates a new reusable stream over an opened file handle using [`IoMode::Pread`].
+    ///
+    /// See the example on [`BlockStream`].
     pub fn new(file: Arc<File>, file_len: u64, verify_crc: bool) -> io::Result<Self> {
         let source = BlockSource::open(file, file_len, IoMode::Pread)?;
         Self::from_source(source, verify_crc, RecordFilter::all(), None, None, None)
     }
 
     /// Creates a new reusable stream with explicit [`IoMode`] and [`RecordFilter`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::{fs::File, sync::Arc};
+    /// use noodles_bam_par::{BlockStream, IoMode, RecordFilter};
+    ///
+    /// let file = Arc::new(File::open("sample.bam")?);
+    /// let file_len = file.metadata()?.len();
+    ///
+    /// let stream = BlockStream::with_options(file, file_len, IoMode::Pread, true, RecordFilter::mapped_primary())?;
+    /// # let _ = stream;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn with_options(
         file: Arc<File>,
         file_len: u64,
@@ -880,6 +974,18 @@ impl BlockStream {
     }
 
     /// Creates a new reusable stream over any pluggable [`ReadAt`] source.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::sync::Arc;
+    /// use noodles_bam_par::{BlockStream, RecordFilter};
+    ///
+    /// let bytes = std::fs::read("sample.bam")?; // `Vec<u8>` is a `ReadAt`
+    /// let stream = BlockStream::from_read_at(Arc::new(bytes), true, RecordFilter::all())?;
+    /// # let _ = stream;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn from_read_at(
         reader: Arc<dyn ReadAt>,
         verify_crc: bool,
@@ -1055,21 +1161,66 @@ impl BlockStream {
     }
 
     /// Updates the pushed-down 32-byte header [`RecordFilter`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::{fs::File, sync::Arc};
+    /// use noodles_bam_par::{BlockStream, RecordFilter};
+    ///
+    /// let file = Arc::new(File::open("sample.bam")?);
+    /// let file_len = file.metadata()?.len();
+    /// let mut stream = BlockStream::new(file, file_len, true)?;
+    /// stream.set_filter(RecordFilter::mapped_primary()); // for the ranges that follow
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn set_filter(&mut self, filter: RecordFilter) {
         self.filter = filter;
     }
 
     /// Attaches a cooperative [`CancelToken`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::{fs::File, sync::Arc};
+    /// use noodles_bam_par::{BlockStream, CancelToken};
+    ///
+    /// let file = Arc::new(File::open("sample.bam")?);
+    /// let file_len = file.metadata()?.len();
+    /// let mut stream = BlockStream::new(file, file_len, true)?;
+    ///
+    /// let token = CancelToken::new();
+    /// stream.set_cancel(Some(token.clone())); // checked once per BGZF block
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn set_cancel(&mut self, cancel: Option<CancelToken>) {
         self.cancel = cancel;
     }
 
     /// Attaches a shared [`Progress`] counter updated once per BGZF block.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::{fs::File, sync::Arc};
+    /// use noodles_bam_par::{BlockStream, Progress};
+    ///
+    /// let file = Arc::new(File::open("sample.bam")?);
+    /// let file_len = file.metadata()?.len();
+    /// let mut stream = BlockStream::new(file, file_len, true)?;
+    ///
+    /// let progress = Progress::new();
+    /// stream.set_progress(Some(progress.clone())); // updated once per BGZF block
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn set_progress(&mut self, progress: Option<Arc<Progress>>) {
         self.progress = progress;
     }
 
     /// Streams all matching BAM records in `[start, end)` to `f` in file order.
+    ///
+    /// See the example on [`BlockStream`].
     pub fn stream_range<F>(
         &mut self,
         start: VirtualPosition,
@@ -1089,6 +1240,27 @@ impl BlockStream {
     /// Streams matching BAM records in `[start, end)` until `end` is reached or `f` returns `Ok(false)`.
     ///
     /// Returns `Ok(true)` if the range completed normally, or `Ok(false)` if stopped early / cancelled.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::{fs::File, sync::Arc};
+    /// use noodles_bam_par::{BlockStream, ParallelReader, PlanConfig, plan_whole_file};
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    /// let file = Arc::new(File::open("sample.bam")?);
+    /// let file_len = file.metadata()?.len();
+    /// let index = reader.index().expect("sample.bam has an index");
+    /// let chunks = plan_whole_file(reader.header_end(), file_len, index, PlanConfig::default());
+    ///
+    /// // Stop at the first record that is reversed: `Ok(false)` ends the range early.
+    /// let mut stream = BlockStream::new(file, file_len, true)?;
+    /// let finished = stream.stream_range_while(chunks[0].start, chunks[0].end, |rec| {
+    ///     Ok(!rec.flags().is_reverse_complemented())
+    /// })?;
+    /// # let _ = finished; // `true` if the whole range was read
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn stream_range_while<F>(
         &mut self,
         start: VirtualPosition,
@@ -1121,6 +1293,28 @@ impl BlockStream {
 
     /// Streams matching BAM records in `[start, end)` passing both the raw validated slice
     /// (for 1-copy [`RawRecord`](crate::RawRecord) construction) and zero-copy [`RecordRef`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::{fs::File, sync::Arc};
+    /// use noodles_bam_par::{BlockStream, ParallelReader, PlanConfig, RawRecord, plan_whole_file};
+    ///
+    /// let reader = ParallelReader::open("sample.bam")?;
+    /// let file = Arc::new(File::open("sample.bam")?);
+    /// let file_len = file.metadata()?.len();
+    /// let index = reader.index().expect("sample.bam has an index");
+    /// let chunks = plan_whole_file(reader.header_end(), file_len, index, PlanConfig::default());
+    ///
+    /// let mut stream = BlockStream::new(file, file_len, true)?;
+    /// let mut first = None;
+    /// stream.stream_raw_while(chunks[0].start, chunks[0].end, |raw, _rec| {
+    ///     first = Some(RawRecord::from_raw_bytes(raw)?);
+    ///     Ok(false) // stop after the first record
+    /// })?;
+    /// # let _ = first;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn stream_raw_while<F>(
         &mut self,
         start: VirtualPosition,

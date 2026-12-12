@@ -4,6 +4,20 @@
 
 ### Added
 
+  * bam-par/docs: the crate docs start with a task table ("I want to ...") and a table of the
+    pileup APIs (also on `PileupQuery`), and nearly every public item has a `# Examples` block
+    (runnable where no file is needed, `no_run` on `sample.bam` otherwise); getters of a type
+    link to the example of the type. The depth examples in the README and the crate docs use
+    `RecordFilter::all().exclude_flags(UNMAPPED | SECONDARY | QC_FAIL | DUPLICATE)`, the set of
+    `samtools depth`, `samtools mpileup` and `pysam`, not `mapped_primary()` (which also drops
+    `SUPPLEMENTARY`). Documented: `PileupColumn::aligned_depth` equals `par_depth` only when
+    `max_depth` drops no read and `min_base_quality` is 0 (`par_depth` applies neither);
+    `MultiBamReader` takes its contigs from the header of the first reader; the pileup and
+    depth APIs return the complete windows after a cancel (not always a prefix);
+    `max_depth == 0` keeps one read per start position (it is not `samtools mpileup -d 0`);
+    no column past the end of a contig; `par_depth_windows` skips windows without index data;
+    results of several regions follow the header's contig order, not the order of the input.
+
   * bam-par/docs, examples: `BENCHMARKS.md` holds the benchmark tables, "Under the Hood" and the
     list of optimisations that were in the README, with the source of each number, and a
     Cycle 8 section with numbers copied from the output files of the benchmark runs. New
@@ -301,6 +315,15 @@
     (use `read_raw_record`). They forward to the new names, and return `bool` as before.
 
 ### Fixed
+
+  * bam-par/depth: `par_depth` with a token already cancelled before the call returned an empty
+    `Vec` and did not check the region. Its docs promise one value per base of the region, zero
+    for windows a cancel stops, which a cancel during the run already gave. Now it checks the
+    region first (an unknown contig is `InvalidInput`) and returns one zero per base.
+  * bam-par/plan: `ParallelReader::plan_windows` listed windows without index data when the
+    reader's `PileupConfig::skip_empty` was `false`, although `par_windows`, whose plan it
+    documents, never runs them. It now plans as `par_windows` does. `plan_sites` still follows
+    the reader's `PileupConfig`, as `par_pileup_sites` does with that config; its docs say so.
 
   * bam-par/reader: a cancel that arrived while a pull iterator (`ParallelRawRecords`,
     `ParallelBamRecords`, `Query::records`, `records()`, `query_unmapped()`) was about to

@@ -41,6 +41,29 @@ pub(crate) fn effective_unindexed_target(span: u64, target: u64) -> u64 {
 }
 
 /// Splits an unindexed or unsorted BAM file over `[header_end, eof)` into compressed-byte-balanced chunks.
+///
+/// # Examples
+///
+/// ```no_run
+/// use std::{fs::File, sync::Arc};
+/// use noodles_bam_par::{IoMode, ParallelReader, PlanConfig, plan_unindexed_file};
+///
+/// let reader = ParallelReader::open("sample.bam")?;
+/// let file = Arc::new(File::open("sample.bam")?);
+/// let file_len = file.metadata()?.len();
+///
+/// let chunks = plan_unindexed_file(
+///     reader.header(),
+///     reader.header_end(),
+///     file,
+///     file_len,
+///     IoMode::Pread,
+///     true, // verify the CRC32 of each block
+///     PlanConfig::default(),
+/// )?;
+/// println!("{} chunks", chunks.len());
+/// # Ok::<_, std::io::Error>(())
+/// ```
 pub fn plan_unindexed_file(
     header: &sam::Header,
     header_end: VirtualPosition,

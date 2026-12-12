@@ -16,6 +16,25 @@ use std::sync::{
 /// results (`par_pileup_windows`, `par_pileup_sites`, `par_depth_windows`, the `MultiBamReader`
 /// equivalents) or zeroed (`par_depth`); the per-worker `*_fold` accumulators keep the columns
 /// folded before the cut.
+///
+/// # Examples
+///
+/// ```
+/// use noodles_bam_par::CancelToken;
+///
+/// let token = CancelToken::new();
+/// let for_another_thread = token.clone(); // clones share one flag
+/// assert!(!token.is_cancelled());
+///
+/// for_another_thread.cancel();
+/// assert!(token.is_cancelled());
+///
+/// token.reset(); // only when no call that uses the token is running
+/// assert!(!token.is_cancelled());
+/// ```
+///
+/// To use it, pass it to [`ParallelReaderBuilder::cancel_token`](crate::ParallelReaderBuilder::cancel_token)
+/// and call `cancel()` from any thread.
 #[derive(Clone, Debug, Default)]
 pub struct CancelToken(Arc<TokenState>);
 
@@ -28,11 +47,15 @@ struct TokenState {
 
 impl CancelToken {
     /// Creates a new active (non-cancelled) token.
+    ///
+    /// See the example on [`CancelToken`].
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Signals cancellation to all readers and workers sharing this token.
+    ///
+    /// See the example on [`CancelToken`].
     #[inline]
     pub fn cancel(&self) {
         // Count first: a thread that sees `cancelled` (Acquire) also sees the count.
@@ -41,6 +64,8 @@ impl CancelToken {
     }
 
     /// Returns `true` if cancellation has been requested.
+    ///
+    /// See the example on [`CancelToken`].
     #[inline(always)]
     pub fn is_cancelled(&self) -> bool {
         self.0.cancelled.load(Ordering::Acquire)
@@ -49,6 +74,8 @@ impl CancelToken {
     /// Resets the cancellation flag back to `false`.
     ///
     /// Only call this when no operation using the token is running (see the type docs).
+    ///
+    /// See the example on [`CancelToken`].
     pub fn reset(&self) {
         self.0.cancelled.store(false, Ordering::Release);
     }
@@ -86,6 +113,17 @@ impl CancelWatch {
 }
 
 /// Copy of the [`Progress`] counters; the fields are read independently (see [`Progress::snapshot`]).
+///
+/// # Examples
+///
+/// ```
+/// use noodles_bam_par::Progress;
+///
+/// let progress = Progress::new();
+/// let snapshot = progress.snapshot(); // a plain copy of the counters
+/// assert_eq!(snapshot.blocks_inflated, 0);
+/// assert_eq!(snapshot.records_passed + snapshot.records_filtered, 0);
+/// ```
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ProgressSnapshot {
     /// Total compressed BGZF bytes decoded across all workers.
@@ -103,6 +141,24 @@ pub struct ProgressSnapshot {
 }
 
 /// Thread-safe progress tracker updated once per BGZF block (zero per-record atomic contention).
+///
+/// # Examples
+///
+/// ```no_run
+/// use noodles_bam_par::{ParallelReader, Progress};
+///
+/// let progress = Progress::new();
+/// let reader = ParallelReader::builder("sample.bam")
+///     .progress(progress.clone())
+///     .build()?;
+///
+/// let n = reader.records().count();
+/// let snapshot = progress.snapshot();
+/// println!("{n} records, {} blocks inflated", snapshot.blocks_inflated);
+/// # Ok::<_, std::io::Error>(())
+/// ```
+///
+/// Read `snapshot()` from another thread to show progress while a long call runs.
 #[derive(Debug, Default)]
 pub struct Progress {
     comp_bytes_done: AtomicU64,
@@ -117,6 +173,15 @@ pub struct Progress {
 
 impl Progress {
     /// Allocates a shared [`Progress`] instance wrapped in `Arc`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use noodles_bam_par::Progress;
+    ///
+    /// let progress = Progress::new(); // an `Arc<Progress>`, to share with a reader
+    /// assert_eq!(progress.snapshot().comp_bytes_done, 0);
+    /// ```
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
@@ -170,18 +235,32 @@ impl Progress {
     /// Restarts are rare: they only happen when reads that start before a window's (or site
     /// task's) index leaf reach its columns, or a deep pile makes admission depend on earlier
     /// reads, and `max_depth` is finite. They never change results, only cost.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use noodles_bam_par::Progress;
+    ///
+    /// let progress = Progress::new();
+    /// assert_eq!(progress.pileup_restarts(), 0);
+    /// assert_eq!(progress.pileup_restart_comp_bytes(), 0);
+    /// ```
     pub fn pileup_restarts(&self) -> u64 {
         self.pileup_restarts.load(Ordering::Relaxed)
     }
 
     /// Compressed BGZF bytes spanned by all restart streams counted in [`Self::pileup_restarts`]
     /// (for site tasks the whole restart stream, look-back included).
+    ///
+    /// See [`Progress::pileup_restarts`].
     pub fn pileup_restart_comp_bytes(&self) -> u64 {
         self.pileup_restart_comp_bytes.load(Ordering::Relaxed)
     }
 
     /// Returns a counter snapshot. Each field is read independently (relaxed), so it is not an
     /// atomic snapshot across fields while workers are still running.
+    ///
+    /// See the example on [`Progress`].
     pub fn snapshot(&self) -> ProgressSnapshot {
         ProgressSnapshot {
             comp_bytes_done: self.comp_bytes_done.load(Ordering::Relaxed),
@@ -194,6 +273,16 @@ impl Progress {
     }
 
     /// Resets all counters back to zero.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use noodles_bam_par::Progress;
+    ///
+    /// let progress = Progress::new();
+    /// progress.reset();
+    /// assert_eq!(progress.snapshot(), Default::default());
+    /// ```
     pub fn reset(&self) {
         self.comp_bytes_done.store(0, Ordering::Relaxed);
         self.uncomp_bytes_inflated.store(0, Ordering::Relaxed);

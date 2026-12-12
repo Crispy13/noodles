@@ -282,6 +282,19 @@ impl Failure {
 pub(crate) const MAX_INFLIGHT_BATCHES: usize = 4;
 
 /// Builder for configuring a [`ParallelWriter`].
+///
+/// # Examples
+///
+/// ```
+/// use noodles_bam_par::ParallelWriterBuilder;
+///
+/// let writer = ParallelWriterBuilder::new()
+///     .compression_level(4)
+///     .threads(2)
+///     .build(Vec::new())?; // any `std::io::Write`; `build_from_path` for a file
+/// assert_eq!(writer.compression_level(), 4);
+/// # Ok::<_, std::io::Error>(())
+/// ```
 #[must_use = "a builder does nothing until it is built"]
 #[derive(Clone, Debug)]
 pub struct ParallelWriterBuilder {
@@ -300,6 +313,16 @@ impl Default for ParallelWriterBuilder {
 
 impl ParallelWriterBuilder {
     /// Creates a new [`ParallelWriterBuilder`] with compression level `6`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use noodles_bam_par::ParallelWriterBuilder;
+    ///
+    /// let writer = ParallelWriterBuilder::new().build(Vec::new())?;
+    /// assert_eq!(writer.compression_level(), 6);
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn new() -> Self {
         Self {
             compression_level: 6,
@@ -311,6 +334,19 @@ impl ParallelWriterBuilder {
     }
 
     /// Sets the `libdeflate` compression level (`0..=12`, default `6`).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use noodles_bam_par::ParallelWriterBuilder;
+    ///
+    /// let writer = ParallelWriterBuilder::new().compression_level(1).build(Vec::new())?; // fast
+    /// assert_eq!(writer.compression_level(), 1);
+    ///
+    /// // A level above 12 is rejected when the writer is built.
+    /// assert!(ParallelWriterBuilder::new().compression_level(13).build(Vec::new()).is_err());
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn compression_level(mut self, level: u32) -> Self {
         self.compression_level = level;
         self
@@ -318,6 +354,16 @@ impl ParallelWriterBuilder {
 
     /// Creates a private Rayon thread pool with `threads` workers for this writer
     /// (uses the global Rayon pool if neither `threads` nor `thread_pool` is set).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use noodles_bam_par::ParallelWriterBuilder;
+    ///
+    /// let writer = ParallelWriterBuilder::new().threads(4).build(Vec::new())?; // a private pool
+    /// # let _ = writer;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn threads(mut self, threads: usize) -> Self {
         self.threads = Some(threads.max(1));
         self.thread_pool = None;
@@ -325,6 +371,19 @@ impl ParallelWriterBuilder {
     }
 
     /// Attaches a caller-managed shared [`rayon::ThreadPool`] to this writer.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use noodles_bam_par::{ParallelWriterBuilder, rayon::ThreadPoolBuilder};
+    ///
+    /// // Share one pool with a reader (`ParallelReaderBuilder::thread_pool`) or other writers.
+    /// let pool = Arc::new(ThreadPoolBuilder::new().num_threads(4).build().unwrap());
+    /// let writer = ParallelWriterBuilder::new().thread_pool(pool).build(Vec::new())?;
+    /// # let _ = writer;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn thread_pool(mut self, pool: Arc<rayon::ThreadPool>) -> Self {
         self.thread_pool = Some(pool);
         self.threads = None;
@@ -334,6 +393,17 @@ impl ParallelWriterBuilder {
     /// Sets how many `65,280`-byte uncompressed blocks are staged per compression batch
     /// (defaults to `max(pool_threads * 2, 16)`). Up to four batches are compressed in the
     /// background while the caller keeps encoding.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use noodles_bam_par::ParallelWriterBuilder;
+    ///
+    /// // 32 blocks of 65,280 bytes are compressed per batch.
+    /// let writer = ParallelWriterBuilder::new().batch_blocks(32).build(Vec::new())?;
+    /// # let _ = writer;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn batch_blocks(mut self, batch_blocks: usize) -> Self {
         self.batch_blocks = Some(batch_blocks.max(1));
         self
@@ -354,12 +424,39 @@ impl ParallelWriterBuilder {
     ///
     /// Set `true` to always recompress every record at this writer's level (the output then does
     /// not depend on how the input was blocked).
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::{ParallelReader, ParallelWriterBuilder};
+    ///
+    /// let reader = ParallelReader::open("in.bam")?;
+    /// // Deflate every block at this writer's level, never copy input blocks.
+    /// let mut writer = ParallelWriterBuilder::new().recompress(true).build_from_path("out.bam")?;
+    /// writer.write_header(reader.header())?;
+    /// reader.par_filter_to_writer(&mut writer, |_rec| Ok(true))?;
+    /// assert_eq!(writer.copied_blocks(), 0); // no input block was copied
+    /// writer.finish()?;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn recompress(mut self, recompress: bool) -> Self {
         self.recompress = recompress;
         self
     }
 
     /// Builds a [`ParallelWriter`] wrapping `writer`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use noodles_bam_par::ParallelWriterBuilder;
+    ///
+    /// let mut writer = ParallelWriterBuilder::new().build(Vec::new())?;
+    /// writer.write_header(&noodles_sam::Header::default())?;
+    /// let bytes: Vec<u8> = writer.finish()?;
+    /// assert!(!bytes.is_empty());
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn build<W: Write>(self, writer: W) -> io::Result<ParallelWriter<W>> {
         let compression_lvl = parse_compression_level(self.compression_level)?;
         let pool = match self.thread_pool {
@@ -406,6 +503,19 @@ impl ParallelWriterBuilder {
     }
 
     /// Opens/creates a buffered file at `path` and wraps it in a [`ParallelWriter`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::ParallelWriterBuilder;
+    ///
+    /// let mut writer = ParallelWriterBuilder::new()
+    ///     .compression_level(9)
+    ///     .build_from_path("out.bam")?;
+    /// writer.write_header(&noodles_sam::Header::default())?;
+    /// writer.finish()?;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn build_from_path<P: AsRef<Path>>(
         self,
         path: P,
@@ -493,6 +603,17 @@ impl<W: Write> fmt::Debug for ParallelWriter<W> {
 
 impl ParallelWriter<BufWriter<File>> {
     /// Creates a new buffered [`ParallelWriter`] writing to `path` with default compression level `6`.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::ParallelWriter;
+    ///
+    /// let mut writer = ParallelWriter::from_path("out.bam")?;
+    /// writer.write_header(&noodles_sam::Header::default())?;
+    /// writer.finish()?;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn from_path<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         ParallelWriterBuilder::new().build_from_path(path)
     }
@@ -500,6 +621,16 @@ impl ParallelWriter<BufWriter<File>> {
 
 impl ParallelWriter<Vec<u8>> {
     /// Returns a [`ParallelWriterBuilder`] for custom compression level, threads, and batch size.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use noodles_bam_par::ParallelWriter;
+    ///
+    /// let writer = ParallelWriter::builder().compression_level(3).build(Vec::new())?;
+    /// assert_eq!(writer.compression_level(), 3);
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn builder() -> ParallelWriterBuilder {
         ParallelWriterBuilder::new()
     }
@@ -507,6 +638,15 @@ impl ParallelWriter<Vec<u8>> {
 
 impl<W: Write> ParallelWriter<W> {
     /// Creates a new [`ParallelWriter`] around `writer` using compression level `6`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use noodles_bam_par::ParallelWriter;
+    ///
+    /// let writer = ParallelWriter::new(Vec::new()); // level 6
+    /// assert_eq!(writer.compression_level(), 6);
+    /// ```
     pub fn new(writer: W) -> Self {
         ParallelWriterBuilder::new()
             .build(writer)
@@ -514,6 +654,8 @@ impl<W: Write> ParallelWriter<W> {
     }
 
     /// Returns the configured `libdeflate` compression level (`0..=12`).
+    ///
+    /// See [`ParallelWriterBuilder::compression_level`].
     #[inline]
     pub fn compression_level(&self) -> u32 {
         self.compression_level
@@ -521,6 +663,17 @@ impl<W: Write> ParallelWriter<W> {
 
     /// Returns the number of compressed bytes handed to the underlying sink so far (batches still
     /// being compressed are not counted until [`Self::flush`] or a later write collects them).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use noodles_bam_par::ParallelWriter;
+    ///
+    /// let mut writer = ParallelWriter::new(Vec::new());
+    /// writer.write_header(&noodles_sam::Header::default())?; // flushes the header block
+    /// assert!(writer.bytes_written() > 0);
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     #[inline]
     pub fn bytes_written(&self) -> u64 {
         self.bytes_written
@@ -532,6 +685,20 @@ impl<W: Write> ParallelWriter<W> {
     ///
     /// [`ParallelReader::par_filter_to_writer`]: crate::ParallelReader::par_filter_to_writer
     /// [`ParallelReader::par_query_to_writer`]: crate::ParallelReader::par_query_to_writer
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::{ParallelReader, ParallelWriter};
+    ///
+    /// let reader = ParallelReader::open("in.bam")?;
+    /// let mut writer = ParallelWriter::from_path("out.bam")?;
+    /// writer.write_header(reader.header())?;
+    /// reader.par_filter_to_writer(&mut writer, |_rec| Ok(true))?;
+    /// println!("{} input blocks copied without deflating", writer.copied_blocks());
+    /// writer.finish()?;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     #[inline]
     pub fn copied_blocks(&self) -> u64 {
         self.copied_blocks
@@ -559,6 +726,17 @@ impl<W: Write> ParallelWriter<W> {
     /// # Panics
     ///
     /// Panics if called after [`Self::finish`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use noodles_bam_par::ParallelWriter;
+    ///
+    /// let mut writer = ParallelWriter::new(Vec::new());
+    /// writer.write_header(&noodles_sam::Header::default())?;
+    /// assert!(!writer.get_ref().is_empty()); // the header block reached the sink
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     #[inline]
     pub fn get_ref(&self) -> &W {
         self.inner
@@ -761,6 +939,19 @@ impl<W: Write> ParallelWriter<W> {
 
     /// Writes the BAM binary header (`BAM\x01` magic + SAM header text + binary reference sequence
     /// dictionary) and flushes it cleanly to a BGZF block boundary.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use noodles_bam_par::ParallelWriter;
+    /// use noodles_sam as sam;
+    ///
+    /// let mut writer = ParallelWriter::new(Vec::new());
+    /// writer.write_header(&sam::Header::default())?; // once, before any record
+    /// let bytes = writer.finish()?;
+    /// assert_eq!(&bytes[..2], &[0x1f, 0x8b]); // BGZF (gzip) magic
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn write_header(&mut self, header: &sam::Header) -> io::Result<()> {
         self.ensure_not_finished()?;
         self.encode_and_stage(|enc| enc.write_header(header))?;
@@ -771,6 +962,22 @@ impl<W: Write> ParallelWriter<W> {
     /// [`noodles_bam::RecordRef`] and [`crate::RawRecord`]) directly with zero decode/re-encode.
     ///
     /// Only the length is checked (`>= 32` bytes); the caller must supply a well-formed record.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use noodles_bam_par::{ParallelWriter, RawRecord};
+    /// use noodles_sam as sam;
+    ///
+    /// let mut writer = ParallelWriter::new(Vec::new());
+    /// writer.write_header(&sam::Header::default())?;
+    ///
+    /// // The bytes of a record without its 4-byte length: from a `RawRecord`, `RecordRef` or `par_*` stream.
+    /// let raw = RawRecord::default();
+    /// writer.write_raw_record(raw.as_bytes())?;
+    /// writer.finish()?;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn write_raw_record(&mut self, raw: &[u8]) -> io::Result<()> {
         self.ensure_not_finished()?;
         if raw.len() < 32 {
@@ -790,11 +997,39 @@ impl<W: Write> ParallelWriter<W> {
     }
 
     /// Writes an owned [`noodles_bam::Record`] encoded against `header`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use noodles_bam_par::ParallelWriter;
+    /// use noodles_sam as sam;
+    ///
+    /// let header = sam::Header::default();
+    /// let mut writer = ParallelWriter::new(Vec::new());
+    /// writer.write_header(&header)?;
+    /// writer.write_record(&header, &noodles_bam::Record::default())?;
+    /// writer.finish()?;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn write_record(&mut self, header: &sam::Header, record: &Record) -> io::Result<()> {
         self.write_alignment_record(header, record)
     }
 
     /// Encodes and writes any [`noodles_sam::alignment::Record`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use noodles_bam_par::ParallelWriter;
+    /// use noodles_sam::{self as sam, alignment::RecordBuf};
+    ///
+    /// let header = sam::Header::default();
+    /// let mut writer = ParallelWriter::new(Vec::new());
+    /// writer.write_header(&header)?;
+    /// writer.write_alignment_record(&header, &RecordBuf::default())?; // any alignment record
+    /// writer.finish()?;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn write_alignment_record(
         &mut self,
         header: &sam::Header,
@@ -818,6 +1053,18 @@ impl<W: Write> ParallelWriter<W> {
 
     /// Flushes any staged uncompressed records (waiting for every batch in flight, in order), then
     /// writes pre-compressed BGZF block bytes directly to the underlying sink.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use noodles_bam_par::ParallelWriter;
+    ///
+    /// // Bytes that are already BGZF blocks (for example copied from another file) go to the sink as they are.
+    /// let mut writer = ParallelWriter::new(Vec::new());
+    /// writer.write_compressed_bytes(&[])?;
+    /// assert_eq!(writer.bytes_written(), 0);
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn write_compressed_bytes(&mut self, bgzf_bytes: &[u8]) -> io::Result<()> {
         self.ensure_not_finished()?;
         if !self.staging.is_empty() || !self.pending.is_empty() || !self.inflight().is_empty() {
@@ -846,6 +1093,21 @@ impl<W: Write> ParallelWriter<W> {
 
     /// Compresses all staged records, waits for every batch in flight and flushes them (in order)
     /// to the underlying writer.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use noodles_bam_par::ParallelWriter;
+    /// use noodles_sam as sam;
+    ///
+    /// let header = sam::Header::default();
+    /// let mut writer = ParallelWriter::new(Vec::new());
+    /// writer.write_header(&header)?;
+    /// writer.write_record(&header, &noodles_bam::Record::default())?;
+    /// writer.flush()?; // compress and write what is staged
+    /// assert!(writer.bytes_written() > 0);
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn flush(&mut self) -> io::Result<()> {
         self.ensure_not_finished()?;
         self.flush_inner().map_err(Failure::raise)
@@ -871,11 +1133,35 @@ impl<W: Write> ParallelWriter<W> {
     }
 
     /// Flushes all staged records and appends the 28-byte BGZF EOF marker (idempotent).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use noodles_bam_par::ParallelWriter;
+    ///
+    /// let mut writer = ParallelWriter::new(Vec::new());
+    /// writer.write_header(&noodles_sam::Header::default())?;
+    /// writer.try_finish()?; // writes the EOF marker
+    /// writer.try_finish()?; // does nothing the second time
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn try_finish(&mut self) -> io::Result<()> {
         self.try_finish_inner().map_err(Failure::raise)
     }
 
     /// Finishes the BAM stream (writing the BGZF EOF marker) and returns the underlying writer.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use noodles_bam_par::ParallelWriter;
+    ///
+    /// let mut writer = ParallelWriter::new(Vec::new());
+    /// writer.write_header(&noodles_sam::Header::default())?;
+    /// let bytes: Vec<u8> = writer.finish()?; // the sink, with the EOF marker written
+    /// assert_eq!(&bytes[bytes.len() - 28..][..4], &[0x1f, 0x8b, 0x08, 0x04]); // the 28-byte EOF block
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn finish(mut self) -> io::Result<W> {
         self.try_finish()?;
         self.inner

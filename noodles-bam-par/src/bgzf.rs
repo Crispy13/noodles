@@ -128,6 +128,16 @@ impl Builder {
     ///
     /// Without `threads` or [`Self::thread_pool`] the reader uses the current Rayon pool, which
     /// is the global pool unless the reader is used inside `ThreadPool::install`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use noodles_bam_par::bgzf;
+    ///
+    /// let reader = bgzf::Builder::default().threads(2).build_from_reader(std::io::empty())?;
+    /// # let _ = reader;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn threads(mut self, threads: usize) -> Self {
         self.threads = Some(threads.max(1));
         self.thread_pool = None;
@@ -138,6 +148,18 @@ impl Builder {
     ///
     /// The reader may be used from a worker of this pool: it then runs pool jobs while it
     /// waits, instead of blocking.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use noodles_bam_par::{bgzf, rayon::ThreadPoolBuilder};
+    ///
+    /// let pool = Arc::new(ThreadPoolBuilder::new().num_threads(2).build().unwrap());
+    /// let reader = bgzf::Builder::default().thread_pool(pool).build_from_reader(std::io::empty())?;
+    /// # let _ = reader;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn thread_pool(mut self, pool: Arc<rayon::ThreadPool>) -> Self {
         self.thread_pool = Some(pool);
         self.threads = None;
@@ -145,6 +167,16 @@ impl Builder {
     }
 
     /// Turns the CRC32 check of every block on or off (default: on).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use noodles_bam_par::bgzf;
+    ///
+    /// let reader = bgzf::Builder::default().verify_crc(true).build_from_reader(std::io::empty())?; // the default
+    /// # let _ = reader;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn verify_crc(mut self, verify: bool) -> Self {
         self.verify_crc = verify;
         self
@@ -155,6 +187,16 @@ impl Builder {
     /// The default is the thread count of the pool plus two (at least 2, at most 16). Each batch
     /// holds at most 512 KiB of compressed data. The reader starts with one small batch after
     /// opening and after every seek, and grows to this limit as the data is used.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use noodles_bam_par::bgzf;
+    ///
+    /// let reader = bgzf::Builder::default().read_ahead_batches(4).build_from_reader(std::io::empty())?;
+    /// # let _ = reader;
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn read_ahead_batches(mut self, n: usize) -> Self {
         self.read_ahead_batches = Some(n.max(1));
         self
@@ -186,6 +228,24 @@ impl Builder {
     /// # Errors
     ///
     /// Returns an error if the private thread pool cannot be created.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::Read;
+    /// use noodles_bam_par::bgzf;
+    ///
+    /// // A BGZF stream of an empty file: only the EOF block.
+    /// let eof = [
+    ///     0x1f, 0x8b, 0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x06, 0x00, 0x42, 0x43, 0x02, 0x00,
+    ///     0x1b, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    /// ];
+    /// let mut reader = bgzf::Builder::default().build_from_reader(&eof[..])?;
+    /// let mut data = Vec::new();
+    /// reader.read_to_end(&mut data)?;
+    /// assert!(data.is_empty());
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
     pub fn build_from_reader<R>(self, reader: R) -> io::Result<Reader<R>>
     where
         R: Read,
