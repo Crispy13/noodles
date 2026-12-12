@@ -23,6 +23,14 @@ Read `TESTING.md` before adding or changing tests.
   dirs.
 - Never weaken, `#[ignore]` or delete a test to make it pass.
 
-## Before reporting done
+## Checks
 
-Run `scripts/verify_strict.sh`. Say what you ran, skipped and left untested.
+- While working, run only the related tests, `cargo fmt` and `cargo clippy`.
+- Run the full checks once per change, when it is finished:
+  `scripts/verify_strict.sh`, plus `--sanitizers` for unsafe or threading code.
+  If the code changes afterwards, run them again.
+- For code changes, also run every benchmark before and after. Don't pick only
+  the ones you expect to change.
+- With subagents, the main agent runs the full checks and benchmarks. A subagent
+  runs the related tests and reports what it left unchecked.
+- Say what you ran, skipped and left untested.
