@@ -277,7 +277,7 @@ use noodles_bam_par::{ParallelReader, PileupConfig};
 use noodles_core::Region;
 
 let reader = ParallelReader::open("sample.bam")?;
-let sites: Vec<Region> = vec!["chr20:100000".parse()?, "chr20:250000".parse()?];
+let sites: Vec<Region> = vec!["chr20:100000-100000".parse()?, "chr20:250000-250000".parse()?];
 
 // One `Vec` per task, in genomic order.
 let per_task = reader.par_pileup_sites(&sites, PileupConfig::default(), Vec::new, |acc, col| {

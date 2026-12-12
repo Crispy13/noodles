@@ -151,6 +151,13 @@ Every head-to-head comparison below runs **both engines on 12 threads** with reu
 | VCF variant REF/ALT count (`WES_IL_N_1`, 50,000 sites) | `3,198.7 ms` (Stock `noodles` 12T Rayon) | **`3,045.5 ms`** (`par_fetch_regions`, 12T) | **`1.05×`** · **`148.7 MB` RSS** · exact parity |
 | VCF site-pileup (`WES_IL_N_1`: 9.7k `7.1x` / 20k `38x` / 48.7k `7.7x`, pre-opened 12T) | `13.7 ms` / `107.2 ms` / `49.2 ms` (best `rust-htslib` pre-opened 12T batched `fetch+pileup`) | **`13.4`** / **`26.5`** / **`33.2 ms`** (`par_fetch_regions` batched) · **`15.3`** / **`74.2`** / **`41.8 ms`** (`par_pileup_windows`) · `17.2` / **`54.3`** / **`46.8 ms`** (1-bp `par_pileup_sites`) | **`1.02×`** / **`4.05×`** / **`1.48×`** (`par_fetch_regions`) · **`1.98×`** / **`1.05×`** unbatched `par_pileup_sites` (B, C) · **`3.94×`** / **`1.32×`** unbatched `par_fetch` (B, C) · CRC32 ON · exact parity |
 
+How the site rows batch (`batched_pileup_bench`): rust-htslib gets the sites grouped into
+500, 2,000 and 10,000 bp batches by the same `build_batches` function the `par_pileup_windows`
+and batched `par_fetch_regions` rows use, runs `fetch` + `pileup` per batch on 12 pre-opened
+readers, and the fastest of the three batch sizes is the baseline of every row. Both sides run
+with unlimited `max_depth`. `par_pileup_sites` and the 1-bp `par_fetch_regions` rows get the raw
+1-bp sites and group them themselves.
+
 ### Pileup numbers
 
 These were the bullets under "Choosing the right pileup API" in the README.

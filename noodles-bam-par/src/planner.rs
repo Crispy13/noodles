@@ -43,7 +43,10 @@ pub struct PlanConfig {
     /// Target compressed byte budget per Rayon task (default: 4 MiB).
     pub target_chunk_bytes: u64,
     /// Maximum compressed byte gap across which adjacent BED targets are grouped
-    /// into a single sequential sweep (default: 512 KiB).
+    /// into a single sequential sweep (default: 512 KiB). Site planning
+    /// ([`ParallelReader::par_pileup_sites`](crate::ParallelReader::par_pileup_sites),
+    /// [`plan_regions_for_sites`]) also never groups sites of different index leaves
+    /// (`2^min_shift` bp, 16 kb for a BAI), however close their bytes are.
     pub merge_gap_bytes: u64,
     /// Optional flanking base pairs added on both sides of `WindowTask::fetch_interval`
     /// for pileup callers that need local context (default: 0).
@@ -1284,6 +1287,7 @@ fn coalesce_raw_tiles(
     cfg: PlanConfig,
     split_target_bytes: u64,
     min_parallel_tasks: Option<usize>,
+    task_leaf_bp: Option<u64>,
 ) -> (Vec<RegionTask>, usize, SiteQueries) {
     tiles.sort_by(|a, b| {
         a.ref_id
@@ -1338,6 +1342,7 @@ fn coalesce_raw_tiles(
     let mut cur_min_c = 0u64;
     let mut cur_eff_end_c = 0u64;
     let mut cur_max_end = Position::MIN;
+    let mut cur_start = Position::MIN;
 
     let flush_task = |tasks: &mut Vec<RegionTask>,
                       task_queries: &mut SiteQueries,
@@ -1395,7 +1400,18 @@ fn coalesce_raw_tiles(
                     let new_end_c = cur_eff_end_c.max(tile.eff_end_c);
                     let combined_span = new_end_c.saturating_sub(cur_min_c);
                     let adds_no_bytes = tile.min_c >= cur_min_c && tile.eff_end_c <= cur_eff_end_c;
-                    close_in_file && (adds_no_bytes || combined_span <= eff_target)
+                    // Site planning only: the index query of a site also returns chunks of the
+                    // coarse bins that reach far ahead in the file, so two distant sites can look
+                    // close in bytes. Joined, the task would stream everything between them. A
+                    // site's stream starts at its index leaf anyway, so sites of one leaf share
+                    // a task for free, and a task never reaches into the next leaf.
+                    let close_in_genome = task_leaf_bp.is_none_or(|leaf_bp| {
+                        let leaf = |p: usize| (p - 1) / leaf_bp as usize;
+                        leaf(tile.end.get().max(cur_max_end.get())) == leaf(cur_start.get())
+                    });
+                    close_in_file
+                        && close_in_genome
+                        && (adds_no_bytes || combined_span <= eff_target)
                 }
             }
             _ => false,
@@ -1420,6 +1436,7 @@ fn coalesce_raw_tiles(
             cur_min_c = tile.min_c;
             cur_eff_end_c = tile.eff_end_c;
             cur_max_end = tile.end;
+            cur_start = tile.start;
         } else {
             cur_min_c = cur_min_c.min(tile.min_c);
             cur_eff_end_c = cur_eff_end_c.max(tile.eff_end_c);
@@ -1485,6 +1502,10 @@ pub fn plan_regions(
 /// Plans strictly disjoint site spans coalesced into byte-bounded [`RegionTask`]s for site-jumping
 /// pileup ([`ParallelReader::par_pileup_sites`](crate::ParallelReader::par_pileup_sites)).
 ///
+/// Sites share a task only if they are within [`PlanConfig::merge_gap_bytes`] of each other in
+/// the file, the task stays within the byte target, and the sites lie in one index leaf
+/// (`2^min_shift` bp, 16 kb for a BAI), so a task reads only around its sites.
+///
 /// # Examples
 ///
 /// ```no_run
@@ -1493,7 +1514,7 @@ pub fn plan_regions(
 ///
 /// let reader = ParallelReader::open("sample.bam")?;
 /// let index = reader.index().expect("sample.bam has an index");
-/// let sites: Vec<Region> = vec!["chr20:150".parse()?, "chr20:9000".parse()?];
+/// let sites: Vec<Region> = vec!["chr20:150-150".parse()?, "chr20:9000-9000".parse()?];
 ///
 /// let tasks = plan_regions_for_sites(reader.header(), index, &sites, PlanConfig::default())?;
 /// # let _ = tasks;
@@ -1808,7 +1829,7 @@ pub(crate) fn plan_regions_with_filter(
     };
 
     let (tasks, single_prefix, _) =
-        coalesce_raw_tiles(tiles, cfg, target_bytes, min_parallel_tasks);
+        coalesce_raw_tiles(tiles, cfg, target_bytes, min_parallel_tasks, None);
     Ok((tasks, single_prefix))
 }
 
@@ -1978,11 +1999,13 @@ fn plan_sites_impl(
         out
     };
 
+    // Sites of different index leaves (`2^min_shift` bp) never share a task.
     Ok(coalesce_raw_tiles(
         tiles,
         cfg,
         target_bytes,
         min_parallel_tasks,
+        Some(1u64 << shift),
     ))
 }
 

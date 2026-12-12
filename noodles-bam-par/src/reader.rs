@@ -942,7 +942,7 @@ impl ParallelReader {
     /// use noodles_core::Region;
     ///
     /// let reader = ParallelReader::open("sample.bam")?;
-    /// let sites: Vec<Region> = vec!["chr20:100000".parse()?, "chr20:250000".parse()?];
+    /// let sites: Vec<Region> = vec!["chr20:100000-100000".parse()?, "chr20:250000-250000".parse()?];
     ///
     /// for task in reader.plan_sites(&sites)? {
     ///     println!("task {}: {} sites", task.task_index, task.targets.len());
@@ -2203,7 +2203,8 @@ impl ParallelReader {
     }
 
     /// Streams per-base [`PileupColumn`]s only at the requested target `sites` in parallel,
-    /// coalescing nearby sites via [`crate::plan_regions`] and jumping directly across gap coordinates.
+    /// grouping nearby sites into tasks (only sites of one index leaf, 16 kb for a BAI, share a
+    /// task) and jumping directly across gap coordinates.
     ///
     /// Overlapping or duplicate input intervals in `sites` are merged into strictly disjoint spans
     /// so every covered coordinate is visited at most once, and results are returned in
@@ -2246,8 +2247,8 @@ impl ParallelReader {
     /// use noodles_core::Region;
     ///
     /// let reader = ParallelReader::open("sample.bam")?;
-    /// // Sites of a VCF: `chr:pos` is one base.
-    /// let sites: Vec<Region> = vec!["chr20:100000".parse()?, "chr20:250000".parse()?];
+    /// // A VCF site is one base: `chr:pos-pos` (`chr:pos` alone runs to the contig end).
+    /// let sites: Vec<Region> = vec!["chr20:100000-100000".parse()?, "chr20:250000-250000".parse()?];
     ///
     /// // One `Vec` per task, in genomic order; only the columns at `sites` are visited.
     /// let per_task = reader.par_pileup_sites(&sites, PileupConfig::default(), Vec::new, |acc, col| {
@@ -2330,7 +2331,7 @@ impl ParallelReader {
     /// use noodles_core::Region;
     ///
     /// let reader = ParallelReader::open("sample.bam")?;
-    /// let sites: Vec<Region> = vec!["chr20:100000".parse()?, "chr20:250000".parse()?];
+    /// let sites: Vec<Region> = vec!["chr20:100000-100000".parse()?, "chr20:250000-250000".parse()?];
     ///
     /// let per_thread = reader.par_pileup_sites_fold(&sites, PileupConfig::default(), || 0u64, |n, col| {
     ///     *n += col.depth() as u64;

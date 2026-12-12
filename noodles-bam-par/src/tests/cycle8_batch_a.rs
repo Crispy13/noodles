@@ -48,7 +48,7 @@ pub(super) struct Big {
     /// Stock `noodles-bam` linear scan of the whole file, in file order.
     scan: Vec<Scanned>,
     /// Naive per-base depth (`M`, `=`, `X` only) of every record, index `pos - 1`.
-    depth: Vec<u32>,
+    pub(super) depth: Vec<u32>,
 }
 
 fn make_big_records(rng: &mut TestRng) -> Vec<RecordBuf> {

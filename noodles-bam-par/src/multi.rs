@@ -1227,7 +1227,7 @@ impl MultiBamReader {
     ///     ParallelReader::open("tumor.bam")?,
     ///     ParallelReader::open("normal.bam")?,
     /// ])?;
-    /// let sites: Vec<Region> = vec!["chr20:100000".parse()?, "chr20:250000".parse()?];
+    /// let sites: Vec<Region> = vec!["chr20:100000-100000".parse()?, "chr20:250000-250000".parse()?];
     ///
     /// // One `Vec` per task, in genomic order: (position, tumor depth, normal depth).
     /// let per_task = multi.par_pileup_sites(&sites, PileupConfig::default(), Vec::new, |acc, col| {
@@ -1307,7 +1307,7 @@ impl MultiBamReader {
     ///     ParallelReader::open("tumor.bam")?,
     ///     ParallelReader::open("normal.bam")?,
     /// ])?;
-    /// let sites: Vec<Region> = vec!["chr20:100000".parse()?];
+    /// let sites: Vec<Region> = vec!["chr20:100000-100000".parse()?];
     ///
     /// let per_thread = multi.par_pileup_sites_fold(&sites, PileupConfig::default(), || 0u64, |n, col| {
     ///     *n += col.total_aligned_depth() as u64;

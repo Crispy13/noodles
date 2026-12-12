@@ -107,6 +107,14 @@
 
 ### Changed
 
+  * bam-par/plan: `par_pileup_sites` puts only sites of one index leaf (`2^min_shift` bp, 16 kb
+    for a BAI) into a task, so a task reads only around its sites and no longer streams the
+    file between sites that happen to be close in compressed bytes (the coarse bins' chunks of
+    their index queries reach far ahead). `plan_regions` is unchanged. Results are unchanged.
+    `batched_pileup_bench`, `chr20_slice.bam`, 12T, 2 rounds: 10k sparse sites 32 -> 12 ms
+    (0.57x -> 1.5x rust-htslib), 50k sites 51 -> 21-24 ms (0.95x -> 1.8-2.3x), 19.6k deep
+    sites 36-39 -> 20 ms (2.2-2.5x -> 4.3-4.5x); blocks inflated on the 10k sites 7,154 -> 1,633.
+
   * bam-par/docs: the README and the crate docs of `lib.rs` are rewritten and shortened. They
     start with the noodles API (`use noodles_bam_par as bam;`), then the fast API with one table
     of which method to use and in which order each method returns its results (the `_fold`
