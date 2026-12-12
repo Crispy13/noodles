@@ -1271,7 +1271,7 @@ fn query_cancelled_after_the_last_record_is_a_clean_end() {
 }
 
 /// The compressed `(start, length)` of every BGZF block of `bytes`.
-fn bgzf_blocks(bytes: &[u8]) -> Vec<(usize, usize)> {
+pub(super) fn bgzf_blocks(bytes: &[u8]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut at = 0;
     while at + 18 <= bytes.len() {
@@ -1285,7 +1285,7 @@ fn bgzf_blocks(bytes: &[u8]) -> Vec<(usize, usize)> {
 
 /// The records of `all` (read from `bytes`, which is intact) that end before the block starting
 /// at `block_start`.
-fn records_before_block(bytes: &[u8], block_start: usize) -> usize {
+pub(super) fn records_before_block(bytes: &[u8], block_start: usize) -> usize {
     let mut reader = noodles_bam::io::Reader::new(Cursor::new(bytes));
     reader.read_header().unwrap();
     let mut rec = Record::default();

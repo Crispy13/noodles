@@ -745,6 +745,16 @@ pub struct BlockStream {
     return_to_tls: bool,
 }
 
+impl fmt::Debug for BlockStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BlockStream")
+            .field("file_len", &self.file_len)
+            .field("verify_crc", &self.verify_crc)
+            .field("filter", &self.filter)
+            .finish_non_exhaustive()
+    }
+}
+
 struct StreamBuffers {
     source_id: u64,
     comp_buf: Vec<u8>,

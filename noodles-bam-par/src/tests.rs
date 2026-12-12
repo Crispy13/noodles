@@ -8557,7 +8557,7 @@ fn test_read_at_stream_reader_ordered_regions_pipelines_and_pull_iters() -> io::
     let filt_unidx =
         ParallelReader::from_source_unindexed(Arc::new(filt_bytes.clone()) as Arc<dyn ReadAt>)?;
     let mut got_filtered = Vec::new();
-    for res in filt_unidx.bam_records()? {
+    for res in filt_unidx.records() {
         let rec = res?;
         got_filtered.push((
             rec.name().map(|n| n.to_vec()),
@@ -8568,10 +8568,10 @@ fn test_read_at_stream_reader_ordered_regions_pipelines_and_pull_iters() -> io::
     }
     assert_eq!(got_filtered, seq_filtered);
 
-    // Also test early drop of ParallelRawRecords and next_into reuse.
+    // Also test early drop of ParallelRawRecords and read_raw_record reuse.
     let mut raw_iter = filt_unidx.raw_records()?;
     let mut reusable_raw = RawRecord::default();
-    assert!(raw_iter.next_into(&mut reusable_raw)?);
+    assert!(raw_iter.read_raw_record(&mut reusable_raw)? != 0);
     drop(raw_iter);
 
     // Overlapping and multi-contig regions in par_query_to_writer must emit each overlapping record once in genomic order.
@@ -8627,7 +8627,7 @@ fn test_read_at_stream_reader_ordered_regions_pipelines_and_pull_iters() -> io::
             })?;
         let mut got_sub = Vec::new();
         let mut rec = Record::default();
-        while sr_sub.next_bam_record(&mut rec)? {
+        while sr_sub.read_record(&mut rec)? != 0 {
             let tid = rec.reference_sequence_id().transpose()?.unwrap();
             let s = rec.alignment_start().transpose()?.unwrap().get();
             got_sub.push((tid, s, rec.flags(), rec.name().map(|n| n.to_vec())));
@@ -8716,13 +8716,17 @@ fn test_read_at_stream_reader_ordered_regions_pipelines_and_pull_iters() -> io::
             .batch_blocks(1)
             .build(Cursor::new(&raw_bam))?;
         let mut seen = 0usize;
-        sr_cancel.for_each_record(|_| {
+        let cancelled = sr_cancel.for_each_record(|_| {
             seen += 1;
             if seen == 5 {
                 tok.cancel();
             }
             Ok(())
-        })?;
+        });
+        assert_eq!(
+            cancelled.expect_err("cancelled").kind(),
+            io::ErrorKind::Interrupted
+        );
         assert!(seen < seq_all.len());
     }
 
@@ -9012,7 +9016,7 @@ mod stream_pipeline {
                         let mut sr = mk()?;
                         let mut raw = RawRecord::default();
                         let mut n = 0;
-                        while sr.next_raw_record_into(&mut raw)? {
+                        while sr.read_raw_record(&mut raw)? != 0 {
                             assert_eq!(raw.as_bytes(), expected[n].as_slice(), "{ctx}");
                             n += 1;
                         }
@@ -9211,16 +9215,28 @@ mod stream_pipeline {
                 .read_ahead_batches(read_ahead)
                 .build(Cursor::new(&bytes))?;
             let mut seen = 0usize;
-            sr.for_each_record(|_| {
+            let cancelled = sr.for_each_record(|_| {
                 seen += 1;
                 if seen == 5 {
                     tok.cancel();
                 }
                 Ok(())
-            })?;
+            });
+            // A cancelled reader is an error, not an end of the stream.
+            assert_eq!(
+                cancelled.expect_err("cancelled").kind(),
+                io::ErrorKind::Interrupted
+            );
             assert_eq!(seen, 5);
             // Stays cancelled for the pull API; resetting the token resumes in order.
-            assert!(sr.raw_records().next().is_none());
+            assert_eq!(
+                sr.raw_records()
+                    .next()
+                    .expect("an error item")
+                    .expect_err("cancelled")
+                    .kind(),
+                io::ErrorKind::Interrupted
+            );
             tok.reset();
             let rest = collect_cb(&mut sr)?;
             assert_eq!(rest.len(), fx.records.len() - 5);
@@ -9233,7 +9249,12 @@ mod stream_pipeline {
             .cancel_token(tok.clone())
             .build(Cursor::new(&bytes))?;
         tok.cancel();
-        assert_eq!(sr.records().count(), 0);
+        let items: Vec<io::Result<Record>> = sr.records().collect();
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0].as_ref().expect_err("cancelled").kind(),
+            io::ErrorKind::Interrupted
+        );
         Ok(())
     }
 
@@ -9250,7 +9271,7 @@ mod stream_pipeline {
                 .build(Cursor::new(bytes.clone()))?;
             let mut rec = Record::default();
             for _ in 0..3 {
-                assert!(sr.next_bam_record(&mut rec)?);
+                assert!(sr.read_record(&mut rec)? != 0);
             }
             drop(sr); // 8 batches are in flight; must neither block nor panic.
         }
@@ -9998,7 +10019,7 @@ mod stream_pipeline {
             assert!(got[..] == expected[..want], "k={k} bb={bb}");
             let mut dst = RawRecord::default();
             assert!(
-                !sr.next_raw_record_into(&mut dst)?,
+                sr.read_raw_record(&mut dst)? == 0,
                 "k={k} bb={bb}: not over"
             );
         }
@@ -10182,15 +10203,15 @@ mod stream_pipeline {
         let (mut raw, mut rec) = (RawRecord::default(), Record::default());
         let mut n = 0usize;
         let err = loop {
-            match sr.next_raw_record_into(&mut raw) {
-                Ok(true) => n += 1,
-                Ok(false) => panic!("error expected before the end"),
+            match sr.read_raw_record(&mut raw) {
+                Ok(0) => panic!("error expected before the end"),
+                Ok(_) => n += 1,
                 Err(e) => break e,
             }
         };
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert_eq!(n, ok);
-        assert!(!sr.next_bam_record(&mut rec)?);
+        assert!(sr.read_record(&mut rec)? == 0);
         assert!(sr.for_each_raw_record(|_, _| Ok(())).is_ok());
 
         let mut sr = mk(&bad)?;
@@ -10203,7 +10224,7 @@ mod stream_pipeline {
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert_eq!(seen, ok);
-        assert!(sr.next_bam_record(&mut rec).is_ok_and(|b| !b));
+        assert!(sr.read_record(&mut rec).is_ok_and(|n| n == 0));
 
         // A callback error stops the iteration and is returned unchanged.
         let mut sr = mk(&bytes)?;
@@ -11642,9 +11663,9 @@ mod cycle6_correctness {
 
     const FLAVOURS: [&str; 4] = [
         "raw_records",
-        "bam_records",
-        "raw next_into",
-        "bam next_into",
+        "records",
+        "raw read_raw_record",
+        "bam read_record",
     ];
 
     /// One of the four pull APIs, normalized to "next item as raw payload bytes".
@@ -11659,7 +11680,7 @@ mod cycle6_correctness {
                 Box::new(move || it.next().map(|r| r.map(RawRecord::into_vec)))
             }
             1 => {
-                let mut it = reader.bam_records()?;
+                let mut it = reader.records();
                 Box::new(move || {
                     it.next().map(|r| {
                         r.and_then(|rec| RawRecord::from_alignment_record(header, &rec))
@@ -11670,20 +11691,20 @@ mod cycle6_correctness {
             2 => {
                 let mut it = reader.raw_records()?;
                 let mut dst = RawRecord::default();
-                Box::new(move || match it.next_into(&mut dst) {
-                    Ok(true) => Some(Ok(dst.as_bytes().to_vec())),
-                    Ok(false) => None,
+                Box::new(move || match it.read_raw_record(&mut dst) {
+                    Ok(0) => None,
+                    Ok(_) => Some(Ok(dst.as_bytes().to_vec())),
                     Err(e) => Some(Err(e)),
                 })
             }
             _ => {
-                let mut it = reader.bam_records()?;
+                let mut it = reader.records();
                 let mut dst = Record::default();
-                Box::new(move || match it.next_into(&mut dst) {
-                    Ok(true) => Some(
+                Box::new(move || match it.read_record(&mut dst) {
+                    Ok(0) => None,
+                    Ok(_) => Some(
                         RawRecord::from_alignment_record(header, &dst).map(RawRecord::into_vec),
                     ),
-                    Ok(false) => None,
                     Err(e) => Some(Err(e)),
                 })
             }
@@ -13014,21 +13035,21 @@ mod cycle7_perf {
         }
         all.push(v);
         let mut v = Vec::new();
-        for r in reader.bam_records()? {
+        for r in reader.records() {
             v.push(RawRecord::from_alignment_record(header, &r?)?.into_vec());
         }
         all.push(v);
         let mut v = Vec::new();
         let mut it = reader.raw_records()?;
         let mut dst = RawRecord::default();
-        while it.next_into(&mut dst)? {
+        while it.read_raw_record(&mut dst)? != 0 {
             v.push(dst.as_bytes().to_vec());
         }
         all.push(v);
         let mut v = Vec::new();
-        let mut it = reader.bam_records()?;
+        let mut it = reader.records();
         let mut dst = Record::default();
-        while it.next_into(&mut dst)? {
+        while it.read_record(&mut dst)? != 0 {
             v.push(RawRecord::from_alignment_record(header, &dst)?.into_vec());
         }
         all.push(v);
@@ -13110,7 +13131,7 @@ mod cycle7_perf {
                         it.next().expect("record")?;
                     }
                     drop(it);
-                    let mut it = reader.bam_records()?;
+                    let mut it = reader.records();
                     for _ in 0..stop_after {
                         it.next().expect("record")?;
                     }
@@ -13336,7 +13357,7 @@ mod cycle7_perf {
         let mut sr = StreamReader::new(File::open(&fix.bam_path)?)?;
         let mut dst = Record::default();
         let mut got = Vec::new();
-        while sr.next_bam_record(&mut dst)? {
+        while sr.read_record(&mut dst)? != 0 {
             got.push(RawRecord::from_alignment_record(&header, &dst)?.into_vec());
         }
         assert!(got == want);
@@ -13842,7 +13863,7 @@ mod cycle8_job_panics {
                 let drive = |reader: &ParallelReader| {
                     // Planning (done while creating the iterator) must not hit the panic.
                     let (mut raw, mut bamit) = if bam {
-                        (None, Some(reader.bam_records().unwrap()))
+                        (None, Some(reader.records()))
                     } else {
                         (Some(reader.raw_records().unwrap()), None)
                     };
@@ -13939,8 +13960,8 @@ mod cycle8_job_panics {
                 let mut dst = Record::default();
                 let mut raw = RawRecord::default();
                 let res = catch_unwind(AssertUnwindSafe(|| match style {
-                    0 => while sr.next_bam_record(&mut dst).unwrap() {},
-                    1 => while sr.next_raw_record_into(&mut raw).unwrap() {},
+                    0 => while sr.read_record(&mut dst).unwrap() != 0 {},
+                    1 => while sr.read_raw_record(&mut raw).unwrap() != 0 {},
                     _ => sr.for_each_raw_record(|_, _| Ok(())).unwrap(),
                 }));
                 let payload = res.expect_err("the job panic must reach the caller");
@@ -13952,7 +13973,7 @@ mod cycle8_job_panics {
                 // The reader is finished: no hang, no further records.
                 for _ in 0..3 {
                     assert!(
-                        !sr.next_bam_record(&mut dst).unwrap(),
+                        sr.read_record(&mut dst).unwrap() == 0,
                         "{l2}: yielded again"
                     );
                 }
@@ -13963,7 +13984,7 @@ mod cycle8_job_panics {
                 // The pool survives: later readers on it work (the hook fired exactly once).
                 let mut sr = build(bytes);
                 let mut got = Vec::new();
-                while sr.next_raw_record_into(&mut raw).unwrap() {
+                while sr.read_raw_record(&mut raw).unwrap() != 0 {
                     got.push(raw.as_bytes().to_vec());
                 }
                 assert!(got == *want, "{l2}: pool unusable after the panic");
@@ -14014,7 +14035,7 @@ mod cycle8_job_panics {
                 trigger.store(calls.load(Ordering::SeqCst) + k, Ordering::SeqCst);
                 let mut dst = Record::default();
                 let res = catch_unwind(AssertUnwindSafe(|| {
-                    while sr.next_bam_record(&mut dst).unwrap() {}
+                    while sr.read_record(&mut dst).unwrap() != 0 {}
                 }));
                 let payload = res.expect_err("the Read panic must reach the caller");
                 assert!(
@@ -14025,7 +14046,7 @@ mod cycle8_job_panics {
                 // Poisoned: the half-read frame stream is never resumed (no garbage, no hang).
                 for _ in 0..3 {
                     assert!(
-                        !sr.next_bam_record(&mut dst).unwrap(),
+                        sr.read_record(&mut dst).unwrap() == 0,
                         "{l2}: yielded again"
                     );
                 }
@@ -21468,5 +21489,8 @@ mod cycle7_batch_c;
 mod cycle8_batch_a;
 mod cycle8_bgzf;
 mod cycle8_io;
+mod cycle8_names;
+mod cycle8_open_unindexed;
 mod cycle8_par_records;
 mod cycle8_query;
+mod cycle8_stream_cancel;

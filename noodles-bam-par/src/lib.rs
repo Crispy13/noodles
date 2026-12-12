@@ -20,7 +20,7 @@
 //! | Reading from memory or custom storage (implement [`ReadAt`] for S3/GCS/HTTP ranges) | [`ParallelReader::from_source`] / [`ParallelReader::from_source_unindexed`] / [`ReadAt`] | Pluggable range reads sharing sliding read-ahead & 4-block TLS cache |
 //! | Same names as `noodles-bam`, in parallel: `records()`, `query(&region)?.records()` | [`ParallelReader::records`] / [`ParallelReader::query`] / [`ParallelReader::query_unmapped`] | Bounded-memory parallel inflate and decode ahead of your loop; tiny queries run on your thread |
 //! | Heavy work per record, a normal rayon iterator | [`ParallelReader::par_records`] / [`Query::par_records`] | `collect` keeps file order, `any` and errors stop early; the closures below stay the fastest for light work |
-//! | Pull-based drop-in iteration (`for rec in ...`) | [`ParallelReader::raw_records`] / [`ParallelReader::bam_records`] | Bounded-memory parallel batch decode; safe early drop |
+//! | Pull-based drop-in iteration (`for rec in ...`) | [`ParallelReader::raw_records`] / [`ParallelReader::records`] | Bounded-memory parallel batch decode; safe early drop |
 //! | Many BED intervals or batched VCF sites | [`ParallelReader::par_fetch_regions`] / [`ParallelReader::par_fetch_regions_fold`] / [`ParallelReader::par_fetch_regions_ordered`] | Byte-coalesced BGZF sweep, zero-copy `RecordRef`, skips gap bases |
 //! | Coverage depth or `pysam`-style / Tumor-Normal pileup | [`ParallelReader::par_depth`] / [`ParallelReader::pileup`] / [`MultiBamReader`] | `O(N + L)` depth diff array & 64B `ActiveCursor` slab pileup |
 //!
@@ -36,7 +36,9 @@
 //! A [`CancelToken`] (see [`ParallelReaderBuilder::cancel_token`]) stops a run at the next BGZF
 //! block. The ordered APIs ([`ParallelReader::par_chunks_ordered`], ...) deliver a strict prefix
 //! and latch the cancellation; the writer APIs and pull iterators return
-//! [`std::io::ErrorKind::Interrupted`]. The unordered `par_*` APIs (`par_map_chunks`,
+//! [`std::io::ErrorKind::Interrupted`] (so does a cancelled [`StreamReader`], from `read_record`,
+//! `read_raw_record` and every `for_each_*`, with nothing lost after
+//! [`reset`](CancelToken::reset)). The unordered `par_*` APIs (`par_map_chunks`,
 //! `par_fold_records`, `par_windows*`, `par_unmapped*`, ...) only stop early and may return `Ok`
 //! with an incomplete result, so check [`CancelToken::is_cancelled`] afterwards. Do not
 //! [`reset`](CancelToken::reset) a token while a call using it is running.
@@ -96,7 +98,6 @@
 //! use noodles_bam_par::{ParallelReader, RecordFilter, RecordRefExt};
 //!
 //! let reader = ParallelReader::builder("sample.bam")
-//!     .allow_unindexed(true)
 //!     .filter(RecordFilter::mapped_primary().min_mapq(20))
 //!     .build()?;
 //!
@@ -278,7 +279,12 @@
 //!
 //! Unlike a single-threaded `pysam`/`rust-htslib` `pileup()` iterator, each worker owns a disjoint `task.emit_interval` (`[start, end]`) and reuses a thread-local `scratch[pos - start]` buffer across windows.
 
+#![warn(missing_debug_implementations)]
+
 mod admission;
+// `aux.rs` is a reserved file name on Windows, so the file is `aux_tags.rs`; the path of the module
+// stays `noodles_bam_par::aux`.
+#[path = "aux_tags.rs"]
 pub mod aux;
 pub mod bgzf;
 pub mod block_stream;
@@ -303,6 +309,9 @@ pub mod writer;
 mod tests;
 
 pub use noodles_bam as bam;
+/// The `rayon` that the parallel iterators and the pool arguments of this crate use (the `par_*`
+/// iterators implement its `ParallelIterator`), so that the version never has to be matched.
+pub use rayon;
 // What `use noodles_bam_par as bam;` needs next to `io`: the types and modules of `noodles_bam`.
 pub use noodles_bam::{Index, Record, RecordRef, bai, fs, index, record};
 

@@ -282,6 +282,7 @@ impl Failure {
 pub(crate) const MAX_INFLIGHT_BATCHES: usize = 4;
 
 /// Builder for configuring a [`ParallelWriter`].
+#[must_use = "a builder does nothing until it is built"]
 #[derive(Clone, Debug)]
 pub struct ParallelWriterBuilder {
     compression_level: u32,

@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashMap,
-    io,
+    fmt, io,
     ops::ControlFlow,
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
@@ -113,6 +113,15 @@ impl MultiWindowTask {
 pub struct MultiWindowStreams<'a> {
     streams: &'a mut [BlockStream],
     task: &'a MultiWindowTask,
+}
+
+impl fmt::Debug for MultiWindowStreams<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MultiWindowStreams")
+            .field("streams", &self.streams.len())
+            .field("task", &self.task)
+            .finish()
+    }
 }
 
 impl MultiWindowStreams<'_> {
@@ -2177,6 +2186,16 @@ pub struct MultiPileupColumn<'a> {
     position: Position,
     per_bam: &'a [PerBamWindow],
     engines: &'a [PileupEngine],
+}
+
+impl fmt::Debug for MultiPileupColumn<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MultiPileupColumn")
+            .field("reference_name", &self.reference_name)
+            .field("position", &self.position)
+            .field("samples", &self.per_bam.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'a> MultiPileupColumn<'a> {

@@ -4,6 +4,16 @@
 
 ### Added
 
+  * bam-par: `read_record(&mut bam::Record) -> io::Result<usize>` and
+    `read_raw_record(&mut RawRecord) -> io::Result<usize>` on `StreamReader`,
+    `ParallelBamRecords` (`read_record`), `ParallelRawRecords` (`read_raw_record`) and `Query`
+    (`read_raw_record`; `read_record` existed). They return the block size of the record (its
+    length without the 4-byte length prefix, as `noodles_bam::io::Reader::read_record`) and 0 at
+    the end.
+  * bam-par: `pub use rayon;`, `Debug` for every public type (it shows no record data), and
+    `#[must_use]` on the builders and the lazy types (`Query`, `PileupQuery`, the pull iterators
+    and `ParRecords`).
+
   * bam-par/query: `ParallelReader::query(&region)?` returns a `Query` with `records()`,
     `raw_records()`, `read_record(&mut record)` and `par_records()`. It returns the records of
     stock `noodles_bam::io::Reader::query`, in the same order, limited by the filter of the
@@ -76,6 +86,24 @@
     `bgzf::Builder::build_from_reader` returns an `io::Result`.
 
 ### Changed
+
+  * bam-par/reader: a BAM without an index opens (`open`, `from_path`, `builder(..).build()`, a
+    file and a custom `ReadAt` source). Every call that needs an index (regions, windows,
+    pileups, `query`, `query_unmapped`, `par_unmapped*`, `par_query_to_writer`, ...) returns
+    `NotFound` with a message that says to run `samtools index` or to pass the index with
+    `.index(..)`. `par_query_to_writer` with no regions now also checks for the index first. A
+    damaged or unreadable index is still an error, `MultiBamReader` still requires indexes, and
+    `ignore_index` is unchanged. `allow_unindexed`, `from_path_unindexed` and
+    `from_source_unindexed` still work and are no longer needed.
+  * bam-par/stream_reader: a cancelled `StreamReader` is an error, not an early end. `read_record`,
+    `read_raw_record` and every `for_each_*` return `Interrupted` for as long as the token is
+    cancelled; the iterators yield it once and then end. Nothing is lost or repeated after
+    `CancelToken::reset`, also when the cancel came between a deferred error and its records,
+    with a record pending across two batches, or before the first record. A cancel after the
+    last record was delivered is a clean end. Before, these calls returned `Ok(false)`,
+    `Ok(())` or `None`, which cannot be told from the end of the stream.
+  * bam-par: the module `aux` lives in `src/aux_tags.rs` (`aux.rs` is a reserved name on
+    Windows); the path `noodles_bam_par::aux` is unchanged.
 
   * bam-par/planner: with the default `target_chunk_bytes` and more than one thread, a region
     that is split (one region, a few large ones, or the windows of `par_windows*`,
@@ -246,6 +274,13 @@
 
   * bam-par/block_stream: the per-thread buffer pool keeps at most 4 idle streams
     (was 32) and releases spill buffers larger than 1 MiB.
+
+### Deprecated
+
+  * bam-par: `ParallelReader::bam_records` (use `records`), `ParallelBamRecords::next_into`
+    (use `read_record`), `ParallelRawRecords::next_into` (use `read_raw_record`),
+    `StreamReader::next_bam_record` (use `read_record`) and `StreamReader::next_raw_record_into`
+    (use `read_raw_record`). They forward to the new names, and return `bool` as before.
 
 ### Fixed
 

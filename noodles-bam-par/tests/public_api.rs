@@ -448,7 +448,7 @@ fn public_api_end_to_end_contract() -> io::Result<()> {
     let subset_bytes = pw_sub.finish()?;
     let subset_unindexed =
         ParallelReader::from_source_unindexed(Arc::new(subset_bytes) as Arc<dyn ReadAt>)?;
-    let pulled_sub: usize = subset_unindexed.bam_records()?.count();
+    let pulled_sub: usize = subset_unindexed.records().count();
     assert_eq!(pulled_sub as u64, sub_kept);
 
     let mut ord_reg_cnt = 0usize;

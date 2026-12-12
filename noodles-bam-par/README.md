@@ -4,7 +4,7 @@
 
 ## Features & Integrity
 
-- **Whole-BAM, `.bai`/`.csi` & unindexed**: Auto-discovers `.bam.bai` / `.bai` / `.bam.csi` / `.csi`, or uses O(1) BGZF + 4-record sync (`allow_unindexed(true)`) for unindexed/unsorted BAMs.
+- **Whole-BAM, `.bai`/`.csi` & unindexed**: Auto-discovers `.bam.bai` / `.bai` / `.bam.csi` / `.csi`, or uses O(1) BGZF + 4-record sync for unindexed/unsorted BAMs (a BAM without an index opens; the calls that need one return `NotFound`).
 - **L2-resident I/O & full validation**: Chunk-aware `pread` (or opt-in Unix `mmap`) keeping RSS at `~7–9 MB`, with hardware `libdeflate` CRC32 (`verify_crc: true`) and upstream BAM record bounds checks enabled by default.
 - **Zero-copy BAM extensions**: `RecordRefExt` (also implemented for `RawRecord`) adds allocation-free `alignment_end_fast()` (no `Box<dyn Cigar>`), zero-copy `aux_*` lookups, AVX2 `decode_sequence_into()` / `decode_sequence_string_into()`, direct header/CIGAR/aux accessors on `PileupSegment`, 32B header `RecordFilter` pushdown, and 1-copy `RawRecord`.
 - **BED coalescing, column pileup & telemetry**: Deduplicates overlapping BGZF sweeps (`par_fetch_regions`), runs `pysam`-style per-base column pileups (`par_pileup`, `par_pileup_windows`, `par_pileup_sites`, `MultiBamReader::par_pileup_sites`, zero-copy `PileupSegment::raw_bytes` / `to_raw_record`), computes `O(N_reads + L)` CIGAR depth via in-place difference arrays (`par_depth`), balances exon/intron windows (`par_windows_with`, `MultiBamReader`), and supports bounded ordered streaming, `RecordFilter::require_flags`, `CancelToken`, and `Progress`.
@@ -44,13 +44,12 @@ noodles-sam = { path = "../noodles-sam" }
 
 ### 1. Whole-BAM Parallel Scan (`open`, `par_fold_records`, & `builder`)
 
-Use [`ParallelReader::open`] for simple reads or `ParallelReader::builder` for custom filters / unindexed scans:
+Use [`ParallelReader::open`] for simple reads or `ParallelReader::builder` for custom filters (a BAM without an index opens too; only the calls that need an index fail):
 
 ```rust
 use noodles_bam_par::{ParallelReader, RecordFilter, RecordRefExt};
 
 let reader = ParallelReader::builder("sample.bam")
-    .allow_unindexed(true)
     .filter(RecordFilter::mapped_primary().min_mapq(20))
     .build()?;
 
@@ -171,9 +170,9 @@ Beyond analytics, the crate covers everyday BAM plumbing: writing, BAM-to-BAM fi
 
 - **`ParallelWriter`**: parallel `libdeflate` BGZF writer (`compression_level` `0..=12`, default `6`; `threads` / `thread_pool` / `batch_blocks` / `recompress`). Accepts any `sam::alignment::Record` (and implements `sam::alignment::io::Write`) or raw BAM record bytes (no `block_size`, length-checked only) via `write_raw_record`. Compression is pipelined: full batches are deflated on the pool in the background (a bounded number in flight) while the caller keeps encoding, and are written to the sink in order on the caller's thread (the sink needs no `Send`). A write or compression error can therefore surface on a later call or on `flush`/`finish`. Always call `finish()`; `Drop` only finalizes best-effort and ignores errors. After an error the writer refuses further writes.
 - **Filtering / subsetting**: `ParallelReader::par_filter_to_writer` (whole file) and `par_query_to_writer` (regions; overlapping regions are merged so each record is written once, needs `.bai`/`.csi`) apply the reader's `RecordFilter` plus your predicate in parallel and write records in file order without decoding them. An input BGZF block whose whole payload is kept (contiguously, in order) is copied verbatim instead of being deflated again (it is still inflated and CRC-checked); such blocks keep the input's compression level, and each parallel chunk and each end of a copied run adds a short BGZF block. Use `ParallelWriterBuilder::recompress(true)` to always recompress at the writer's level instead (`ParallelWriter::copied_blocks()` reports how many blocks were copied). Both return `io::ErrorKind::Interrupted` when the reader's `CancelToken` fires, and any cancellation or error leaves the `ParallelWriter` failed (writes error, `Drop` appends no EOF marker), so a truncated output is never sealed as a complete BAM. The callback-style `par_*_ordered` APIs instead return `Ok` after delivering a strict prefix on cancel.
-- **`StreamReader`** for `stdin`, pipes and sockets: any `std::io::Read` (need not be `Send`); inflate runs `read_ahead_batches` (default `3`) batches ahead on the global or a private Rayon pool. Push (`for_each_record` / `for_each_raw_record`) or pull (`raw_records()` / `records()` / `next_raw_record_into`).
+- **`StreamReader`** for `stdin`, pipes and sockets: any `std::io::Read` (need not be `Send`); inflate runs `read_ahead_batches` (default `3`) batches ahead on the global or a private Rayon pool. Push (`for_each_record` / `for_each_raw_record`) or pull (`raw_records()` / `records()` / `read_raw_record` / `read_record`). A cancelled reader returns `Interrupted` instead of an early end.
 - **Custom sources**: implement `ReadAt` (`len` + `read_at`, short reads allowed) and use `ParallelReader::from_source(src, index)` / `from_source_unindexed(src)` / `ParallelReaderBuilder::from_source(src)`. Only `Vec<u8>` and `Arc<[u8]>` are provided; object-store readers are yours to implement.
-- **Ordered streaming & pull iterators**: `par_fetch_regions_ordered` / `par_query_ordered` (and `par_chunks_ordered`) deliver results to a consumer in planning order with at most `max_in_flight` buffered; `ParallelReader::raw_records()` / `bam_records()` iterate the whole file in order with bounded memory.
+- **Ordered streaming & pull iterators**: `par_fetch_regions_ordered` / `par_query_ordered` (and `par_chunks_ordered`) deliver results to a consumer in planning order with at most `max_in_flight` buffered; `ParallelReader::raw_records()` / `records()` iterate the whole file in order with bounded memory.
 - **`RecordRefExt` decoding**: `decode_sequence_into`, `decode_quality_ascii_into` (Phred+33, empty if qualities are missing; `*_string_into` variants), `query_alignment_span_fast`; AVX2 with a scalar fallback.
 
 ```rust
@@ -223,8 +222,8 @@ stream.for_each_record(|rec| {
 | BAM subset by 1,000 regions (3,154,163 records, level 6, `par_query_to_writer`) | `~1,730-1,800 ms` `rust-htslib` `fetch` + write (12 + 12 threads) | **`~390-500 ms`** | **`3.5-4.4×`**, mostly from copying unchanged BGZF blocks while `rust-htslib` re-deflates everything |
 | Streaming read from a `File` + filter | `514-545 ms` stock `noodles_bgzf::io::MultithreadedReader` + `noodles_bam::io::Reader::read_record` | **`250-261 ms`** (`StreamReader`) | **`1.9-2.2×`** |
 | Streaming read from a pipe (`cat file \|`) + filter | `~770-850 ms` stock (same as above) | **`~330-380 ms`** (`StreamReader`) | **`2.2-2.4×`** |
-| Pull iteration, whole file, `ParallelReader::raw_records()` (owned `RawRecord` / `next_into` reused buffer) | `~550-570 ms` stock `MultithreadedReader` + `read_record` | **`~150-170 ms`** | **`3.4-3.8×`** |
-| Pull iteration, whole file, `ParallelReader::bam_records()` (owned `bam::Record` / `next_into` reused record) | `~550-570 ms` (same) | **`~160-200 ms`** | **`2.8×`** owned · **`3.2-3.5×`** `next_into` |
+| Pull iteration, whole file, `ParallelReader::raw_records()` (owned `RawRecord` / `read_raw_record` reused buffer) | `~550-570 ms` stock `MultithreadedReader` + `read_record` | **`~150-170 ms`** | **`3.4-3.8×`** |
+| Pull iteration, whole file, `ParallelReader::records()` (owned `bam::Record` / `read_record` reused record) | `~550-570 ms` (same) | **`~160-200 ms`** | **`2.8×`** owned · **`3.2-3.5×`** `read_record` |
 | Sequence + quality ASCII decoding (FASTQ-style), inside `par_fold_records` | `237.1 ms` `Sequence::iter` + `QualityScores::iter` | **`123.3 ms`** (`RecordRefExt` AVX2 `decode_sequence_into` + `decode_quality_ascii_into`) | **`1.92×`** |
 
 The decoding row measures decoding only: both sides run inside the same `ParallelReader::par_fold_records`, so it isolates the record-decoding cost, not I/O.

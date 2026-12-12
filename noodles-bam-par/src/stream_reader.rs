@@ -546,6 +546,7 @@ pub(crate) fn wait_pool_job<T>(
 }
 
 /// Builder for configuring a [`StreamReader`].
+#[must_use = "a builder does nothing until it is built"]
 #[derive(Clone, Debug)]
 pub struct StreamReaderBuilder {
     verify_crc: bool,
@@ -623,6 +624,11 @@ impl StreamReaderBuilder {
     }
 
     /// Attaches a cooperative [`CancelToken`].
+    ///
+    /// While it is cancelled, `read_record`, `read_raw_record` and every `for_each_*` return
+    /// [`io::ErrorKind::Interrupted`] (the iterators yield it once and then end), unless the end of
+    /// the stream was reached and every record delivered. Nothing is lost: after
+    /// [`CancelToken::reset`] reading continues with the record that was next.
     pub fn cancel_token(mut self, token: CancelToken) -> Self {
         self.cancel_token = Some(token);
         self
@@ -751,7 +757,7 @@ pub struct StreamReader<R: Read> {
     pending_err: Option<io::Error>,
     /// Set after an error: the reader yields no further records.
     finished: bool,
-    /// Allocation-free decoder behind [`Self::next_bam_record`] and [`Self::records`].
+    /// Allocation-free decoder behind [`Self::read_record`] and [`Self::records`].
     decoder: BamRecordDecoder,
 }
 
@@ -792,6 +798,12 @@ impl<R: Read> StreamReader<R> {
     #[inline]
     pub fn into_inner(self) -> R {
         self.inner
+    }
+
+    /// Whether a completed cross-batch record waits to be delivered.
+    #[cfg(test)]
+    pub(crate) fn stitch_pending(&self) -> bool {
+        self.stitch_ready
     }
 
     #[inline]
@@ -920,15 +932,54 @@ impl<R: Read> StreamReader<R> {
         Err(e)
     }
 
-    /// Ensures at least one record is available. Returns `Ok(false)` at end of stream or on
-    /// cancellation.
+    /// Whether the stream is at its end and nothing is left to deliver: the end of the source was
+    /// seen, every batch with data was delivered, nothing is deferred, and no record is cut off.
+    /// (A batch in flight that holds no data, such as the final BGZF EOF block, does not count.)
+    /// A reader that has not seen the end yet cannot know that no record follows.
+    fn at_clean_end(&self) -> bool {
+        self.read_done
+            && !self.has_record()
+            && self.inflight.iter().all(|b| b.uncomp_bytes == 0)
+            && self.head_tail.is_none()
+            && self.pending_err.is_none()
+            && self.partial.is_empty()
+    }
+
+    /// The state of a cancelled reader that is asked for a record: `Ok(false)` when the stream has
+    /// ended (a cancel after the last record is a clean end), else `Interrupted`. Nothing is taken
+    /// from the stream, so reading continues without loss after [`CancelToken::reset`].
+    #[cold]
+    #[inline(never)]
+    fn cancelled_ready(&mut self) -> io::Result<bool> {
+        if !self.has_record() && (self.finished || self.at_clean_end()) {
+            self.finished = true;
+            return Ok(false);
+        }
+        Err(cancelled_err())
+    }
+
+    /// Whether a record is ready to be taken: `Ok(false)` at the end of the stream, an error if
+    /// the stream failed or the reader is cancelled.
+    #[inline]
+    fn record_ready(&mut self) -> io::Result<bool> {
+        if self.is_cancelled() {
+            return self.cancelled_ready();
+        }
+        Ok(self.has_record() || self.advance()?)
+    }
+
+    /// Ensures at least one record is available. Returns `Ok(false)` at the end of the stream and
+    /// `Interrupted` if the reader is cancelled before the end.
     fn advance(&mut self) -> io::Result<bool> {
         loop {
             if self.has_record() {
                 return Ok(true);
             }
-            if self.finished || self.is_cancelled() {
+            if self.finished {
                 return Ok(false);
+            }
+            if self.is_cancelled() {
+                return self.cancelled_ready();
             }
 
             // Return the exhausted batch's buffers to the free list.
@@ -955,8 +1006,9 @@ impl<R: Read> StreamReader<R> {
             }
             let Some(inf) = self.inflight.pop_front() else {
                 if !self.read_done {
-                    // Nothing could be submitted: cancellation arrived while refilling.
-                    return Ok(false);
+                    // Nothing could be submitted: cancellation arrived while refilling (nothing
+                    // was taken from the stream, so reading goes on after a reset).
+                    return self.cancelled_ready();
                 }
                 if let Some(e) = self.pending_err.take() {
                     return self.fail(e);
@@ -1070,7 +1122,7 @@ impl<R: Read> StreamReader<R> {
         loop {
             if self.stitch_ready {
                 if self.is_cancelled() {
-                    return Ok(());
+                    return Err(cancelled_err());
                 }
                 self.stitch_ready = false;
                 let raw = &self.stitch[4..];
@@ -1079,7 +1131,7 @@ impl<R: Read> StreamReader<R> {
             }
             while self.record_cursor < self.record_ranges.len() {
                 if self.is_cancelled() {
-                    return Ok(());
+                    return Err(cancelled_err());
                 }
                 let (s, e) = self.record_ranges[self.record_cursor];
                 self.record_cursor += 1;
@@ -1123,7 +1175,7 @@ impl<R: Read> StreamReader<R> {
 
     #[inline]
     fn next_validated_slice(&mut self) -> io::Result<Option<&[u8]>> {
-        if self.is_cancelled() || (!self.has_record() && !self.advance()?) {
+        if !self.record_ready()? {
             return Ok(None);
         }
         if self.stitch_ready {
@@ -1135,21 +1187,35 @@ impl<R: Read> StreamReader<R> {
         Ok(Some(&self.cur.out[s..e]))
     }
 
-    /// Pulls the next matching validated BAM record into `dst` (reusing `dst`'s allocation).
-    /// Returns `Ok(false)` at EOF or cancellation.
-    pub fn next_raw_record_into(&mut self, dst: &mut RawRecord) -> io::Result<bool> {
+    /// Pulls the next matching validated BAM record into `dst` (reusing `dst`'s allocation) and
+    /// returns its block size (the length of the record without its 4-byte length prefix, as
+    /// `noodles_bam::io::Reader::read_record` does), or 0 at the end of the stream.
+    ///
+    /// # Errors
+    ///
+    /// A damaged or truncated stream (the records before the damage are returned first, then the
+    /// error once, then 0) and a failing source. While the reader's [`CancelToken`] is cancelled
+    /// the error is [`io::ErrorKind::Interrupted`] on every call, and nothing is lost: after
+    /// [`CancelToken::reset`] reading continues with the record that was next. A cancel after the
+    /// last record was delivered is a clean end (0).
+    pub fn read_raw_record(&mut self, dst: &mut RawRecord) -> io::Result<usize> {
         let Some(slice) = self.next_validated_slice()? else {
-            return Ok(false);
+            return Ok(0);
         };
         dst.copy_from_validated_slice(slice);
-        Ok(true)
+        Ok(slice.len())
     }
 
-    /// Pulls the next matching record into `dst` (reusing `dst`'s buffer).
-    /// Returns `Ok(false)` at EOF or cancellation.
-    pub fn next_bam_record(&mut self, dst: &mut Record) -> io::Result<bool> {
-        if self.is_cancelled() || (!self.has_record() && !self.advance()?) {
-            return Ok(false);
+    /// Pulls the next matching record into `dst` (reusing `dst`'s buffer) and returns its block
+    /// size (the length of the record without its 4-byte length prefix, as
+    /// `noodles_bam::io::Reader::read_record` does), or 0 at the end of the stream.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`Self::read_raw_record`], and a record that cannot be decoded.
+    pub fn read_record(&mut self, dst: &mut Record) -> io::Result<usize> {
+        if !self.record_ready()? {
+            return Ok(0);
         }
         let slice = Self::take_validated(
             &mut self.stitch_ready,
@@ -1158,13 +1224,35 @@ impl<R: Read> StreamReader<R> {
             &self.record_ranges,
             &self.cur.out,
         );
+        let len = slice.len();
         self.decoder.decode_into(slice, dst)?;
-        Ok(true)
+        Ok(len)
+    }
+
+    /// Pulls the next matching validated BAM record into `dst`. Returns `Ok(false)` at the end of
+    /// the stream.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::read_raw_record`]: a cancelled reader returns `Interrupted`, not `Ok(false)`.
+    #[deprecated(since = "0.1.0", note = "Use `StreamReader::read_raw_record` instead.")]
+    pub fn next_raw_record_into(&mut self, dst: &mut RawRecord) -> io::Result<bool> {
+        self.read_raw_record(dst).map(|n| n != 0)
+    }
+
+    /// Pulls the next matching record into `dst`. Returns `Ok(false)` at the end of the stream.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::read_record`]: a cancelled reader returns `Interrupted`, not `Ok(false)`.
+    #[deprecated(since = "0.1.0", note = "Use `StreamReader::read_record` instead.")]
+    pub fn next_bam_record(&mut self, dst: &mut Record) -> io::Result<bool> {
+        self.read_record(dst).map(|n| n != 0)
     }
 
     /// Pulls the next matching record as a freshly owned, exactly sized [`Record`].
     fn next_owned_bam_record(&mut self) -> io::Result<Option<Record>> {
-        if self.is_cancelled() || (!self.has_record() && !self.advance()?) {
+        if !self.record_ready()? {
             return Ok(None);
         }
         let slice = Self::take_validated(
@@ -1179,47 +1267,106 @@ impl<R: Read> StreamReader<R> {
 
     /// Returns a pull-based iterator over owned [`RawRecord`]s.
     pub fn raw_records(&mut self) -> StreamRawRecords<'_, R> {
-        StreamRawRecords { reader: self }
+        StreamRawRecords {
+            reader: self,
+            ended: false,
+        }
     }
 
     /// Returns a pull-based iterator over owned [`noodles_bam::Record`]s.
     pub fn records(&mut self) -> StreamBamRecords<'_, R> {
-        StreamBamRecords { reader: self }
+        StreamBamRecords {
+            reader: self,
+            ended: false,
+        }
     }
 }
 
 /// Iterator over owned [`RawRecord`]s produced by [`StreamReader::raw_records`].
+///
+/// If the reader's [`CancelToken`] is cancelled, the iterator yields an
+/// [`io::ErrorKind::Interrupted`] error once and then ends for good; a new iterator after
+/// [`CancelToken::reset`] continues with the next record.
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct StreamRawRecords<'a, R: Read> {
     reader: &'a mut StreamReader<R>,
+    /// The cancellation was reported.
+    ended: bool,
+}
+
+impl<R: Read> fmt::Debug for StreamRawRecords<'_, R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StreamRawRecords")
+            .field("reader", &self.reader)
+            .field("ended", &self.ended)
+            .finish()
+    }
 }
 
 impl<R: Read> Iterator for StreamRawRecords<'_, R> {
     type Item = io::Result<RawRecord>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if self.ended {
+            return None;
+        }
         match self.reader.next_validated_slice() {
             Ok(Some(slice)) => Some(Ok(RawRecord::from_validated_slice(slice))),
             Ok(None) => None,
-            Err(e) => Some(Err(e)),
+            Err(e) => {
+                self.ended = e.kind() == io::ErrorKind::Interrupted;
+                Some(Err(e))
+            }
         }
     }
 }
 
 /// Iterator over owned [`noodles_bam::Record`]s produced by [`StreamReader::records`].
+///
+/// If the reader's [`CancelToken`] is cancelled, the iterator yields an
+/// [`io::ErrorKind::Interrupted`] error once and then ends for good; a new iterator after
+/// [`CancelToken::reset`] continues with the next record.
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct StreamBamRecords<'a, R: Read> {
     reader: &'a mut StreamReader<R>,
+    /// The cancellation was reported.
+    ended: bool,
+}
+
+impl<R: Read> fmt::Debug for StreamBamRecords<'_, R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StreamBamRecords")
+            .field("reader", &self.reader)
+            .field("ended", &self.ended)
+            .finish()
+    }
 }
 
 impl<R: Read> Iterator for StreamBamRecords<'_, R> {
     type Item = io::Result<Record>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if self.ended {
+            return None;
+        }
         match self.reader.next_owned_bam_record() {
             Ok(Some(rec)) => Some(Ok(rec)),
             Ok(None) => None,
-            Err(e) => Some(Err(e)),
+            Err(e) => {
+                self.ended = e.kind() == io::ErrorKind::Interrupted;
+                Some(Err(e))
+            }
         }
     }
+}
+
+/// The error of a cancelled reader.
+#[cold]
+fn cancelled_err() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Interrupted,
+        "the stream reader was cancelled (reset the cancel token to continue)",
+    )
 }
 
 #[cold]

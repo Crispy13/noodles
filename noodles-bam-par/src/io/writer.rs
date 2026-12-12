@@ -1,6 +1,7 @@
 //! BAM writer.
 
 use std::{
+    fmt,
     fs::File,
     io::{self, Write},
     path::Path,
@@ -20,6 +21,7 @@ use crate::writer::ParallelWriter;
 /// let writer = Builder::default().build_from_path("out.bam")?;
 /// # Ok::<_, std::io::Error>(())
 /// ```
+#[must_use = "a builder does nothing until it is built"]
 #[derive(Debug, Default)]
 pub struct Builder;
 
@@ -91,6 +93,12 @@ impl Builder {
 /// ```
 pub struct Writer<W: Write> {
     inner: ParallelWriter<W>,
+}
+
+impl<W: Write> fmt::Debug for Writer<W> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Writer").finish_non_exhaustive()
+    }
 }
 
 impl<W> Writer<W>

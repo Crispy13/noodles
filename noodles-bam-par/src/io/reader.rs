@@ -1,6 +1,7 @@
 //! BAM reader.
 
 use std::{
+    fmt,
     fs::File,
     io::{self, Read},
     path::Path,
@@ -32,6 +33,7 @@ use noodles_bgzf as stock_bgzf;
 /// let reader = Builder::default().build_from_path("sample.bam")?;
 /// # Ok::<_, std::io::Error>(())
 /// ```
+#[must_use = "a builder does nothing until it is built"]
 #[derive(Debug, Default)]
 pub struct Builder;
 
@@ -114,6 +116,14 @@ impl Builder {
 pub struct Reader<R> {
     inner: bam::io::Reader<R>,
     hints: Option<Arc<Hints>>,
+}
+
+impl<R> fmt::Debug for Reader<R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Reader")
+            .field("hints", &self.hints.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl<R> Reader<R> {

@@ -72,11 +72,11 @@ impl fmt::Debug for ReaderInput {
 }
 
 /// Builder for configuring a [`ParallelReader`].
+#[must_use = "a builder does nothing until it is built"]
 #[derive(Debug)]
 pub struct ParallelReaderBuilder {
     input: ReaderInput,
     index: Option<Arc<BamIndex>>,
-    allow_unindexed: bool,
     ignore_index: bool,
     threads: Option<usize>,
     thread_pool: Option<Arc<rayon::ThreadPool>>,
@@ -90,12 +90,12 @@ pub struct ParallelReaderBuilder {
 }
 
 impl ParallelReaderBuilder {
-    /// Creates a builder for the BAM file at `path` (auto-discovers `.bai` or `.csi` unless [`Self::allow_unindexed`] is set).
+    /// Creates a builder for the BAM file at `path` (auto-discovers `.bai` or `.csi` next to it;
+    /// a file without an index opens too, and the calls that need an index return `NotFound`).
     pub fn new<P: Into<PathBuf>>(path: P) -> Self {
         Self {
             input: ReaderInput::Path(path.into()),
             index: None,
-            allow_unindexed: false,
             ignore_index: false,
             threads: None,
             thread_pool: None,
@@ -111,20 +111,19 @@ impl ParallelReaderBuilder {
 
     /// Creates a builder from an open file. The file is read by position, so on Unix the shared
     /// file offset of `file` (and of every handle cloned from it) never moves. No index is
-    /// discovered, as there is no path: supply [`Self::index`] or [`Self::allow_unindexed`].
+    /// discovered, as there is no path: supply [`Self::index`] for the calls that need one.
     pub(crate) fn from_file(file: Arc<File>) -> Self {
         let mut builder = Self::new(PathBuf::new());
         builder.input = ReaderInput::File(file);
         builder
     }
 
-    /// Creates a builder from a pluggable [`ReadAt`] source (supply `.index(...)` for region queries
-    /// or `.allow_unindexed(true)` for whole-stream scans).
+    /// Creates a builder from a pluggable [`ReadAt`] source (supply `.index(...)` for the calls that
+    /// need an index: regions, windows, pileups and unmapped reads).
     pub fn from_source(source: Arc<dyn ReadAt>) -> Self {
         Self {
             input: ReaderInput::Source(source),
             index: None,
-            allow_unindexed: false,
             ignore_index: false,
             threads: None,
             thread_pool: None,
@@ -154,20 +153,19 @@ impl ParallelReaderBuilder {
         self
     }
 
-    /// Enables whole-file parallel scanning without requiring a `.bai`/`.csi` index.
+    /// Enables whole-file parallel scanning without a `.bai`/`.csi` index.
     ///
-    /// Also supports unsorted BAM files. Region/window/unmapped queries still require an index.
-    pub fn allow_unindexed(mut self, allow: bool) -> Self {
-        self.allow_unindexed = allow;
+    /// This is no longer needed: a reader opens without an index whether or not this is set, and
+    /// the calls that need an index (regions, windows, pileups and unmapped reads) return
+    /// `NotFound` when there is none. It is kept so that existing code compiles and behaves as
+    /// before. Unsorted BAM files are supported by the whole-file scans.
+    pub fn allow_unindexed(self, _allow: bool) -> Self {
         self
     }
 
     /// Ignores any on-disk index and forces speculative record-boundary sync.
     pub fn ignore_index(mut self, ignore: bool) -> Self {
         self.ignore_index = ignore;
-        if ignore {
-            self.allow_unindexed = true;
-        }
         self
     }
 
@@ -288,32 +286,16 @@ impl ParallelReaderBuilder {
             }
         };
 
+        // No index is not an error: the whole-file scans do not need one, and every call that does
+        // returns `NotFound` that says how to get one. A damaged or unreadable index is an error.
         let index = if self.ignore_index {
             None
         } else {
             match self.index {
                 Some(idx) => Some(idx),
                 None => match path_for_idx {
-                    Some(ref path) => match discover_associated_index(path)? {
-                        Some(idx) => Some(Arc::new(idx)),
-                        None if self.allow_unindexed => None,
-                        None => {
-                            return Err(io::Error::new(
-                                io::ErrorKind::NotFound,
-                                format!(
-                                    "no associated .bai or .csi index found for {} (use allow_unindexed(true) for unindexed scans)",
-                                    path.display()
-                                ),
-                            ));
-                        }
-                    },
-                    None if self.allow_unindexed => None,
-                    None => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::NotFound,
-                            "no .bai or .csi index provided for custom ReadAt source (supply .index(...) or allow_unindexed(true))",
-                        ));
-                    }
+                    Some(ref path) => discover_associated_index(path)?.map(Arc::new),
+                    None => None,
                 },
             }
         };
@@ -420,7 +402,9 @@ impl fmt::Debug for ParallelReader {
 }
 
 impl ParallelReader {
-    /// Opens an indexed BAM file at `path` (auto-loads `.bai` or `.csi`) with default settings.
+    /// Opens a BAM file at `path` (auto-loads `.bai` or `.csi` if there is one) with default
+    /// settings. A file without an index opens too: the whole-file scans work, and the calls that
+    /// need an index return `NotFound`.
     ///
     /// Alias for [`Self::from_path`].
     ///
@@ -432,7 +416,9 @@ impl ParallelReader {
         Self::from_path(path)
     }
 
-    /// Opens an indexed BAM file at `path` (auto-loads `.bai` or `.csi`) with default settings.
+    /// Opens a BAM file at `path` (auto-loads `.bai` or `.csi` if there is one) with default
+    /// settings. A file without an index opens too: the whole-file scans work, and the calls that
+    /// need an index return `NotFound`.
     ///
     /// # Performance
     ///
@@ -443,10 +429,10 @@ impl ParallelReader {
     }
 
     /// Opens an indexed or unindexed (even unsorted) BAM file for whole-file parallel scanning.
+    ///
+    /// This is no longer needed: [`Self::from_path`] opens a file without an index as well.
     pub fn from_path_unindexed<P: AsRef<Path>>(path: P) -> io::Result<Self> {
-        ParallelReaderBuilder::new(path.as_ref())
-            .allow_unindexed(true)
-            .build()
+        ParallelReaderBuilder::new(path.as_ref()).build()
     }
 
     /// Creates a [`ParallelReader`] over a pluggable [`ReadAt`] source with an explicit index.
@@ -456,11 +442,13 @@ impl ParallelReader {
             .build()
     }
 
-    /// Creates an unindexed [`ParallelReader`] over a pluggable [`ReadAt`] source for whole-stream scans.
+    /// Creates an unindexed [`ParallelReader`] over a pluggable [`ReadAt`] source for whole-stream
+    /// scans.
+    ///
+    /// This is no longer needed: a reader built by [`ParallelReaderBuilder::from_source`] without
+    /// an index opens as well.
     pub fn from_source_unindexed(source: Arc<dyn ReadAt>) -> io::Result<Self> {
-        ParallelReaderBuilder::from_source(source)
-            .allow_unindexed(true)
-            .build()
+        ParallelReaderBuilder::from_source(source).build()
     }
 
     /// Returns a [`ParallelReaderBuilder`].
@@ -1848,6 +1836,7 @@ impl ParallelReader {
     where
         F: Fn(RecordRef<'_>) -> io::Result<bool> + Sync,
     {
+        let _ = self.require_index()?;
         if regions.is_empty() {
             if self.cancel_token.is_cancelled() {
                 writer.mark_failed();
@@ -1855,7 +1844,6 @@ impl ParallelReader {
             }
             return Ok(0);
         }
-        let _ = self.require_index()?;
 
         let mut spans: Vec<(usize, usize, usize)> = Vec::with_capacity(regions.len());
         for region in regions {
@@ -1986,12 +1974,17 @@ impl ParallelReader {
     /// Returns a pull-based iterator yielding owned [`noodles_bam::Record`]s across the whole file
     /// in strict file order, decoding chunks in parallel ahead of the consumer (zero leaked threads
     /// if dropped early).
+    ///
+    /// # Errors
+    ///
+    /// An error while planning the chunks (reading the index or the file).
+    #[deprecated(since = "0.1.0", note = "Use `ParallelReader::records` instead.")]
     pub fn bam_records(&self) -> io::Result<ParallelBamRecords<'_>> {
         Ok(ParallelBamRecords::new(self.raw_records()?))
     }
 
-    /// Returns an iterator over every record of the file in file order, like
-    /// [`Self::bam_records`] but without the `?`: an error while setting up (reading the index
+    /// Returns an iterator over every record of the file in file order, like the deprecated
+    /// `bam_records` but without the `?`: an error while setting up (reading the index
     /// or the file to plan the chunks) is the first item of the iterator, and the iterator then
     /// ends.
     ///
@@ -2483,7 +2476,9 @@ impl ParallelReader {
         self.index.as_deref().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
-                "a .bai or .csi index is required for region/window/unmapped queries",
+                "this call needs a .bai or .csi index and the reader has none: create one with \
+                 `samtools index`, or pass it with `ParallelReaderBuilder::index(...)` (or \
+                 `ParallelReader::from_source`)",
             )
         })
     }
@@ -2518,6 +2513,14 @@ impl ParallelReader {
 pub struct ChunkStream<'a> {
     stream: &'a mut BlockStream,
     chunk: ByteChunk,
+}
+
+impl fmt::Debug for ChunkStream<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChunkStream")
+            .field("chunk", &self.chunk)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ChunkStream<'_> {
@@ -2578,6 +2581,14 @@ impl ChunkStream<'_> {
 pub struct RegionRecordStream<'a> {
     stream: &'a mut BlockStream,
     task: &'a RegionTask,
+}
+
+impl fmt::Debug for RegionRecordStream<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RegionRecordStream")
+            .field("task", &self.task)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RegionRecordStream<'_> {
@@ -2774,6 +2785,14 @@ impl RegionRecordStream<'_> {
 pub struct WindowRecordStream<'a> {
     stream: &'a mut BlockStream,
     task: &'a WindowTask,
+}
+
+impl fmt::Debug for WindowRecordStream<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WindowRecordStream")
+            .field("task", &self.task)
+            .finish_non_exhaustive()
+    }
 }
 
 impl WindowRecordStream<'_> {
@@ -3167,6 +3186,7 @@ pub(crate) fn finalize_depth_diff(depths: &mut [u32]) {
 
 /// Fluent builder-style handle returned by [`ParallelReader::pileup`] and
 /// [`ParallelReader::pileup_regions`].
+#[must_use = "a pileup query reads nothing until it is run"]
 #[derive(Clone, Copy, Debug)]
 pub struct PileupQuery<'a> {
     reader: &'a ParallelReader,
@@ -3794,6 +3814,7 @@ pub(crate) fn plan_pull_tail(
 /// [`io::ErrorKind::Interrupted`] once (never a partial or gappy batch) and then `None` forever.
 /// Cancelling after the last record was delivered is a clean end of iteration. A new iterator
 /// created after [`CancelToken::reset`] starts from the beginning.
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct ParallelRawRecords<'a> {
     reader: &'a ParallelReader,
     factory: Arc<PullFactory>,
@@ -3841,6 +3862,12 @@ pub struct ParallelRawRecords<'a> {
     pending_err: Option<io::Error>,
     /// Set after the error / cancellation was reported or the end was reached.
     finished: bool,
+}
+
+impl fmt::Debug for ParallelRawRecords<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ParallelRawRecords").finish_non_exhaustive()
+    }
 }
 
 impl<'a> ParallelRawRecords<'a> {
@@ -4316,16 +4343,32 @@ impl<'a> ParallelRawRecords<'a> {
         }
     }
 
-    /// Pulls the next matching validated record into `dst` (reusing `dst`'s allocation).
+    /// Pulls the next matching validated record into `dst` (reusing `dst`'s allocation) and
+    /// returns its block size (the length of the record without its 4-byte length prefix, as
+    /// `noodles_bam::io::Reader::read_record` does), or 0 at the end.
     ///
-    /// Returns `Ok(false)` at the end of the file; see [the type docs](Self) for the error and
-    /// cancellation contract.
-    pub fn next_into(&mut self, dst: &mut RawRecord) -> io::Result<bool> {
+    /// # Errors
+    ///
+    /// See [the type docs](Self) for the error and cancellation contract.
+    pub fn read_raw_record(&mut self, dst: &mut RawRecord) -> io::Result<usize> {
         let Some(slice) = self.next_raw_slice()? else {
-            return Ok(false);
+            return Ok(0);
         };
         dst.copy_from_validated_slice(slice);
-        Ok(true)
+        Ok(slice.len())
+    }
+
+    /// Pulls the next matching validated record into `dst`. Returns `Ok(false)` at the end.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::read_raw_record`].
+    #[deprecated(
+        since = "0.1.0",
+        note = "Use `ParallelRawRecords::read_raw_record` instead."
+    )]
+    pub fn next_into(&mut self, dst: &mut RawRecord) -> io::Result<bool> {
+        self.read_raw_record(dst).map(|n| n != 0)
     }
 }
 
@@ -4351,15 +4394,22 @@ impl Iterator for ParallelRawRecords<'_> {
 /// Pull-based bounded-memory iterator yielding owned [`noodles_bam::Record`]s in strict file
 /// order, decoding chunks in parallel ahead of the consumer (zero leaked threads on early drop).
 ///
-/// It is returned by [`ParallelReader::bam_records`], [`ParallelReader::records`],
+/// It is returned by [`ParallelReader::records`],
 /// [`ParallelReader::query_unmapped`] and [`Query::records`](crate::Query::records).
 ///
 /// Errors, cancellation, memory bound and pool re-entrancy behave exactly like
 /// [`ParallelRawRecords`]: the exact file-order prefix is delivered, then one `Err`
 /// (`Interrupted` on cancellation), then `None` forever.
+#[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct ParallelBamRecords<'a> {
     inner: ParallelRawRecords<'a>,
     decoder: BamRecordDecoder,
+}
+
+impl fmt::Debug for ParallelBamRecords<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ParallelBamRecords").finish_non_exhaustive()
+    }
 }
 
 impl<'a> ParallelBamRecords<'a> {
@@ -4387,10 +4437,15 @@ impl<'a> ParallelBamRecords<'a> {
         self.inner.parts_counter()
     }
 
-    /// Pulls the next matching record into `dst` like [`Self::next_into`] and returns its block
-    /// size (the length of the record without its 4-byte length prefix, as `noodles-bam`'s
-    /// `read_record` does), or 0 at the end.
-    pub(crate) fn read_record_into(&mut self, dst: &mut bam::Record) -> io::Result<usize> {
+    /// Pulls the next matching record into `dst` (reusing `dst`'s buffer; no allocation per
+    /// record once `dst` has grown to the largest record) and returns its block size (the length
+    /// of the record without its 4-byte length prefix, as `noodles_bam::io::Reader::read_record`
+    /// does), or 0 at the end.
+    ///
+    /// # Errors
+    ///
+    /// See [`ParallelRawRecords`] for the error and cancellation contract.
+    pub fn read_record(&mut self, dst: &mut bam::Record) -> io::Result<usize> {
         let Some(slice) = self.inner.next_raw_slice()? else {
             return Ok(0);
         };
@@ -4398,17 +4453,24 @@ impl<'a> ParallelBamRecords<'a> {
         self.decoder.decode_into(slice, dst)?;
         Ok(len)
     }
-}
 
-impl ParallelBamRecords<'_> {
-    /// Pulls the next matching record into `dst` (reusing `dst`'s buffer; no allocation per
-    /// record once `dst` has grown to the largest record).
+    /// Pulls the next matching record into `dst`. Returns `Ok(false)` at the end.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::read_record`].
+    #[deprecated(
+        since = "0.1.0",
+        note = "Use `ParallelBamRecords::read_record` instead."
+    )]
     pub fn next_into(&mut self, dst: &mut bam::Record) -> io::Result<bool> {
-        let Some(slice) = self.inner.next_raw_slice()? else {
-            return Ok(false);
-        };
-        self.decoder.decode_into(slice, dst)?;
-        Ok(true)
+        self.read_record(dst).map(|n| n != 0)
+    }
+
+    /// Pulls the next matching record into `dst` as a [`RawRecord`] (reusing its buffer) and
+    /// returns its block size, or 0 at the end.
+    pub(crate) fn read_raw_record(&mut self, dst: &mut RawRecord) -> io::Result<usize> {
+        self.inner.read_raw_record(dst)
     }
 }
 

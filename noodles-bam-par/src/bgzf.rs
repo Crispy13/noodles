@@ -103,6 +103,7 @@ impl Hints {
 ///     .build_from_reader(std::io::empty())?;
 /// # Ok::<_, std::io::Error>(())
 /// ```
+#[must_use = "a builder does nothing until it is built"]
 #[derive(Clone, Debug)]
 pub struct Builder {
     threads: Option<usize>,

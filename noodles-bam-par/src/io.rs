@@ -54,10 +54,9 @@ pub(crate) fn parallel_reader(
     if let Some(pool) = reader.pool() {
         builder = builder.thread_pool(Arc::clone(pool));
     }
-    builder = match index {
-        Some(index) => builder.index(index),
-        None => builder.allow_unindexed(true),
-    };
+    if let Some(index) = index {
+        builder = builder.index(index);
+    }
     builder.build()
 }
 

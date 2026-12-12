@@ -2,6 +2,7 @@
 
 use std::{
     any::Any,
+    fmt,
     fs::File,
     io::{self, Read},
     path::Path,
@@ -89,9 +90,18 @@ impl Held {
 /// let index = bai::Index::default();
 /// let builder = Builder::default().set_index(index);
 /// ```
+#[must_use = "a builder does nothing until it is built"]
 #[derive(Default)]
 pub struct Builder {
     index: Option<Held>,
+}
+
+impl fmt::Debug for Builder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Builder")
+            .field("index", &self.index.is_some())
+            .finish()
+    }
 }
 
 impl Builder {
@@ -196,6 +206,12 @@ impl Builder {
 pub struct IndexedReader<R> {
     inner: Reader<R>,
     index: Held,
+}
+
+impl<R> fmt::Debug for IndexedReader<R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IndexedReader").finish_non_exhaustive()
+    }
 }
 
 impl<R> IndexedReader<R> {

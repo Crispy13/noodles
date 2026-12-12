@@ -1,6 +1,6 @@
 //! Streaming per-base column pileup (`pysam`/`htslib`-style) parallelized across byte-weighted windows.
 
-use std::{cell::RefCell, io, iter::FusedIterator, ops::Range};
+use std::{cell::RefCell, fmt, io, iter::FusedIterator, ops::Range};
 
 use noodles_bam::{Index as BamIndex, RecordRef};
 use noodles_core::Position;
@@ -204,6 +204,16 @@ pub struct PileupColumn<'a> {
     entries: &'a [SegmentEntry],
 }
 
+impl fmt::Debug for PileupColumn<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PileupColumn")
+            .field("reference_sequence_id", &self.reference_sequence_id)
+            .field("position", &self.position)
+            .field("depth", &self.entries.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl<'a> PileupColumn<'a> {
     #[inline]
     pub(crate) fn empty(reference_sequence_id: usize, position: Position) -> Self {
@@ -279,6 +289,14 @@ pub struct PileupSegments<'a> {
     entries: std::slice::Iter<'a, SegmentEntry>,
 }
 
+impl fmt::Debug for PileupSegments<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PileupSegments")
+            .field("remaining", &self.entries.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl<'a> Iterator for PileupSegments<'a> {
     type Item = PileupSegment<'a>;
 
@@ -324,6 +342,12 @@ struct RawSectionOffsets<'a> {
 pub struct PileupSegment<'a> {
     slab: &'a [u8],
     entry: &'a SegmentEntry,
+}
+
+impl fmt::Debug for PileupSegment<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PileupSegment").finish_non_exhaustive()
+    }
 }
 
 impl<'a> PileupSegment<'a> {

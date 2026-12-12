@@ -127,7 +127,34 @@ impl<'a> Query<'a> {
     /// source, a cancelled [`CancelToken`](crate::CancelToken) as `Interrupted`). The records
     /// before the failure are returned first, then the error once, then 0.
     pub fn read_record(&mut self, record: &mut bam::Record) -> io::Result<usize> {
-        self.start().read_record_into(record)
+        self.start().read_record(record)
+    }
+
+    /// Reads the next record into `record` as a [`RawRecord`](crate::RawRecord), which is cheaper
+    /// to fill than a [`bam::Record`], and returns the block size of the record. It returns 0 at
+    /// the end of the region. It goes on from where [`Self::read_record`] stopped.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use noodles_bam_par::{ParallelReader, RawRecord};
+    ///
+    /// let fast = ParallelReader::open("sample.bam")?;
+    /// let region = "sq0:8-13".parse()?;
+    /// let mut query = fast.query(&region)?;
+    /// let mut record = RawRecord::default();
+    ///
+    /// while query.read_raw_record(&mut record)? != 0 {
+    ///     // ...
+    /// }
+    /// # Ok::<_, Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The same as [`Self::read_record`].
+    pub fn read_raw_record(&mut self, record: &mut crate::RawRecord) -> io::Result<usize> {
+        self.start().read_raw_record(record)
     }
 
     /// Returns an iterator over the records, in file order.
