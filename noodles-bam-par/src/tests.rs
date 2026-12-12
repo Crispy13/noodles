@@ -21483,6 +21483,7 @@ mod cycle7_batch_a {
     }
 }
 
+mod audit_c8;
 mod csi_loffset;
 mod cycle7_batch_b;
 mod cycle7_batch_c;

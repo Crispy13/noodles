@@ -628,7 +628,10 @@ impl StreamReaderBuilder {
     /// While it is cancelled, `read_record`, `read_raw_record` and every `for_each_*` return
     /// [`io::ErrorKind::Interrupted`] (the iterators yield it once and then end), unless the end of
     /// the stream was reached and every record delivered. Nothing is lost: after
-    /// [`CancelToken::reset`] reading continues with the record that was next.
+    /// [`CancelToken::reset`] reading continues with the record that was next. A cancel never
+    /// hides damage: before that clean end is reported, the empty blocks still in flight (the
+    /// BGZF EOF block) are inflated and CRC32-checked, and a failure is returned as the error of
+    /// that call.
     pub fn cancel_token(mut self, token: CancelToken) -> Self {
         self.cancel_token = Some(token);
         self
@@ -934,8 +937,10 @@ impl<R: Read> StreamReader<R> {
 
     /// Whether the stream is at its end and nothing is left to deliver: the end of the source was
     /// seen, every batch with data was delivered, nothing is deferred, and no record is cut off.
-    /// (A batch in flight that holds no data, such as the final BGZF EOF block, does not count.)
-    /// A reader that has not seen the end yet cannot know that no record follows.
+    /// (A batch in flight that holds no data, such as the final BGZF EOF block, does not count
+    /// here, but it is not yet known to be intact: [`Self::cancelled_ready`] checks it before it
+    /// reports the end.) A reader that has not seen the end yet cannot know that no record
+    /// follows.
     fn at_clean_end(&self) -> bool {
         self.read_done
             && !self.has_record()
@@ -945,13 +950,39 @@ impl<R: Read> StreamReader<R> {
             && self.partial.is_empty()
     }
 
+    /// Waits for the batches in flight that hold no data (an empty block, such as the BGZF EOF
+    /// marker, whose inflate and CRC32 check may still fail) and checks their results. The first
+    /// failure is returned (the reader is then finished, as after any stream error); the batches
+    /// are only dropped once they are known to be intact. They need no source I/O, so waiting
+    /// takes nothing from the stream, and [`wait_pool_job`] keeps a worker of the reader's own
+    /// pool executing pool work meanwhile.
+    fn verify_empty_batches(&mut self) -> io::Result<()> {
+        while let Some(inf) = self.inflight.pop_front() {
+            let done = match self.wait_done(&inf.rx) {
+                Ok(d) => d,
+                Err(e) => return self.fail(e),
+            };
+            let Done { bufs, result } = done;
+            if let Err(BatchFailure { err, .. }) = result {
+                return self.fail(err);
+            }
+            self.free.push(bufs);
+        }
+        Ok(())
+    }
+
     /// The state of a cancelled reader that is asked for a record: `Ok(false)` when the stream has
     /// ended (a cancel after the last record is a clean end), else `Interrupted`. Nothing is taken
     /// from the stream, so reading continues without loss after [`CancelToken::reset`].
+    ///
+    /// A cancel never hides damage: before the end is reported, the empty batches still in flight
+    /// (the EOF block) are waited for and checked, and a failed one is the error of the call (once,
+    /// as any stream error).
     #[cold]
     #[inline(never)]
     fn cancelled_ready(&mut self) -> io::Result<bool> {
         if !self.has_record() && (self.finished || self.at_clean_end()) {
+            self.verify_empty_batches()?;
             self.finished = true;
             return Ok(false);
         }
@@ -1197,7 +1228,8 @@ impl<R: Read> StreamReader<R> {
     /// error once, then 0) and a failing source. While the reader's [`CancelToken`] is cancelled
     /// the error is [`io::ErrorKind::Interrupted`] on every call, and nothing is lost: after
     /// [`CancelToken::reset`] reading continues with the record that was next. A cancel after the
-    /// last record was delivered is a clean end (0).
+    /// last record was delivered is a clean end (0), unless the empty blocks that follow it (the
+    /// EOF block) are damaged: that error is returned once instead.
     pub fn read_raw_record(&mut self, dst: &mut RawRecord) -> io::Result<usize> {
         let Some(slice) = self.next_validated_slice()? else {
             return Ok(0);

@@ -3812,8 +3812,9 @@ pub(crate) fn plan_pull_tail(
 /// then the error is returned exactly once and the iterator yields `None` forever. When the
 /// reader's [`CancelToken`] is cancelled the iterator stops delivering immediately: it returns
 /// [`io::ErrorKind::Interrupted`] once (never a partial or gappy batch) and then `None` forever.
-/// Cancelling after the last record was delivered is a clean end of iteration. A new iterator
-/// created after [`CancelToken::reset`] starts from the beginning.
+/// Cancelling after the last record was delivered is a clean end of iteration; a cancel before
+/// that, also one that arrives while the first jobs are dispatched, is never a clean end. A new
+/// iterator created after [`CancelToken::reset`] starts from the beginning.
 #[must_use = "iterators are lazy and do nothing unless consumed"]
 pub struct ParallelRawRecords<'a> {
     reader: &'a ParallelReader,
@@ -4322,7 +4323,12 @@ impl<'a> ParallelRawRecords<'a> {
             if self.current.is_none() {
                 self.fill_inflight();
                 let Some(rx) = self.inflight.pop_front() else {
-                    // Unreachable in practice (cancellation was ruled out above).
+                    // `fill_inflight` dispatched nothing although jobs are left: a cancel
+                    // landed after the check above (it checks the token again). That is not an
+                    // end, so the caller gets `Interrupted`, not a silent `None`.
+                    if self.is_cancelled() || self.has_undispatched() {
+                        return self.fail(interrupted_err());
+                    }
                     self.finished = true;
                     return Ok(false);
                 };

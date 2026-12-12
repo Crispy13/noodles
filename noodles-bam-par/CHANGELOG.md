@@ -302,6 +302,26 @@
 
 ### Fixed
 
+  * bam-par/reader: a cancel that arrived while a pull iterator (`ParallelRawRecords`,
+    `ParallelBamRecords`, `Query::records`, `records()`, `query_unmapped()`) was about to
+    dispatch its first jobs ended the iteration as a clean end: the pull returned `None`, with
+    no record and no error, instead of `Interrupted`, so a cancelled run looked like an empty
+    or complete one. The iterator checked the token, then dispatched, and the dispatch checks
+    the token again; a cancel in between left nothing in flight, which the iterator took for
+    "no more jobs". Now it is `Interrupted` (once, then `None`) whenever jobs are left. The
+    defect has been there since the pipelined pull iterators (commit `1466c3d65`, before
+    Cycle 8); it needs a cancel inside a window of a few nanoseconds, so it was never seen
+    in practice.
+
+  * bam-par/stream_reader: a cancel after the last record of a `StreamReader` no longer
+    hides a damaged end of the stream. The reader ended cleanly (`Ok(0)` / `Ok(())`), also after
+    `CancelToken::reset`, when the only batches left in flight were empty blocks (the BGZF EOF
+    block) that had not been inflated and CRC32-checked yet, so a bad CRC32 or ISIZE of the EOF
+    block was never reported. Now the empty batches in flight are waited for and checked before
+    the clean end is reported, and a failure is returned once as the error of that call (as any
+    stream error; then the reader is finished). A cancel after the last record of an intact
+    stream is still a clean end. Introduced with the visible cancellation of Cycle 8.
+
   * bam-par/block_stream: a read of the source that failed (or panicked) while the compressed
     window of a stream was being refilled left the thread-local stream buffers claiming a
     window they no longer held. The next read of the same file on that thread (a retry after a
