@@ -4,6 +4,12 @@
 
 ### Added
 
+  * bam-par/docs, examples: `BENCHMARKS.md` holds the benchmark tables, "Under the Hood" and the
+    list of optimisations that were in the README, with the source of each number, and a
+    Cycle 8 section with numbers copied from the output files of the benchmark runs. New
+    examples `noodles_api` (`io::IndexedReader` whole file and region, `io::Writer`) and
+    `fast_query` (`ParallelReader::query`, `read_record`, `par_records`).
+
   * bam-par: `read_record(&mut bam::Record) -> io::Result<usize>` and
     `read_raw_record(&mut RawRecord) -> io::Result<usize>` on `StreamReader`,
     `ParallelBamRecords` (`read_record`), `ParallelRawRecords` (`read_raw_record`) and `Query`
@@ -86,6 +92,18 @@
     `bgzf::Builder::build_from_reader` returns an `io::Result`.
 
 ### Changed
+
+  * bam-par/docs: the README and the crate docs of `lib.rs` are rewritten and shortened. They
+    start with the noodles API (`use noodles_bam_par as bam;`), then the fast API with one table
+    of which method to use and in which order each method returns its results (the `_fold`
+    methods: `par_fold_records` one value per chunk in file order, `par_query_fold` and
+    `par_fetch_regions` one per task in genomic order, `par_fetch_regions_fold` and
+    `par_pileup_sites_fold` one per worker thread in no fixed order), then other tasks (filter to
+    BAM, `stdin`, many regions, depth, pileup, tumor/normal), "Coming from noodles-bam" (the
+    differences from stock `noodles-bam`, `ParallelReader::records()` always starting at the
+    first record, `par_unmapped` against `query_unmapped`, and the deprecated names with their
+    new names), "Errors and cancellation" and a list of the advanced APIs. `bam_par_count` uses
+    `ParallelReader::open`.
 
   * bam-par/reader: a BAM without an index opens (`open`, `from_path`, `builder(..).build()`, a
     file and a custom `ReadAt` source). Every call that needs an index (regions, windows,

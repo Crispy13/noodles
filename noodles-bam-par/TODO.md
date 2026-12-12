@@ -18,3 +18,10 @@
 ## Verification
 
 - **TSan has not been run**: needs `rustup component add rust-src --toolchain nightly`, then `scripts/verify_strict.sh --sanitizers`.
+
+## Before release
+
+- **`#[non_exhaustive]` on the public config structs and enums**, so that adding a field or a variant is not a breaking change: `PlanConfig`, `PileupConfig`, `RecordFilter`, `PlanStats`, `ProgressSnapshot`, `IoMode`, `Indel`, `AuxValueRef` (check each one against the builder or `Default` it is made with; `ByteChunk`, `TargetRegion`, `RegionTask` and `WindowTask` carry plan data that callers read, so decide for each).
+- **Pin the dependency versions.** `rayon = "1.12.0"` and `libc = "0.2"` accept every later minor version, and `rayon` is re-exported (`noodles_bam_par::rayon`), so its version is part of this crate's API. The `noodles-*` path dependencies need a `version` to publish.
+- **Remove the deprecated names in the next breaking release**: `ParallelReader::bam_records`, `ParallelBamRecords::next_into`, `ParallelRawRecords::next_into`, `StreamReader::next_bam_record` and `StreamReader::next_raw_record_into` (use `records`, `read_record` and `read_raw_record`).
+- **Run TSan** (see Verification above) and fix what it reports before the first release.

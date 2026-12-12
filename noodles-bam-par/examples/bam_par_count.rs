@@ -1,4 +1,4 @@
-//! Counts BAM records in parallel (works on indexed, unindexed, and unsorted BAMs).
+//! Counts BAM records in parallel (no index is needed).
 //!
 //! Run with: `cargo run --release -p noodles-bam-par --example bam_par_count <src.bam>`
 
@@ -8,7 +8,7 @@ use noodles_bam_par::ParallelReader;
 
 fn main() -> io::Result<()> {
     let src = env::args().nth(1).expect("usage: bam_par_count <src.bam>");
-    let reader = ParallelReader::from_path_unindexed(src)?;
+    let reader = ParallelReader::open(src)?;
 
     let count = reader.par_reduce_records(
         || 0u64,

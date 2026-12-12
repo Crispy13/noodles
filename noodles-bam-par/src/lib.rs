@@ -1,233 +1,219 @@
-//! **noodles-bam-par** is a high-throughput parallel BAM I/O extension built alongside
-//! [`noodles_bam`] with **0 modifications** to upstream `noodles-bam`.
+//! **noodles-bam-par** reads and writes BAM files on all cores. It sits next to [`noodles_bam`]
+//! (which it does not change), has its API, and returns the same records.
 //!
-//! # Key Capabilities
+//! # The noodles API
 //!
-//! - **Parallel BAM Reading & Writing**: End-to-end per-core `libdeflate` inflate + CRC32 + filter + deflate ([`ParallelReader`], [`ParallelWriter`]), supporting whole-file, `.bai`/`.csi` indexed, and unindexed/unsorted BAMs ([`plan_unindexed_file`]).
-//! - **Streaming & Pluggable I/O**: Pipelined multi-threaded [`StreamReader`] (read-ahead batches overlap stream I/O, inflate and your callback) for unseekable `std::io::Read` streams (`stdin`, pipes, sockets), plus pluggable [`ReadAt`] byte sources (implemented for `Vec<u8>` and `Arc<[u8]>`; implement it yourself for object stores such as S3/HTTP range readers) alongside L2-resident adaptive `32–256 KiB` `pread` / `mmap` ([`IoMode`]).
-//! - **Parallel BAM→BAM Filtering & Subsetting**: [`ParallelReader::par_filter_to_writer`] and [`ParallelReader::par_query_to_writer`] run inflate, 32-byte header filtering, overlap checks, and BGZF compression in parallel across cores with ordered block output and zero-decode raw-record passthrough (records are copied as raw bytes, never decoded or re-encoded).
-//! - **Zero-Copy BAM Record Extensions**: [`RecordRefExt`] (implemented for [`noodles_bam::RecordRef`], [`noodles_bam::Record`], and [`RawRecord`]) provides allocation-free `alignment_end_fast`, `query_alignment_span_fast`, 32-byte [`RecordFilter`] pushdown, zero-copy `aux_*` lookups, and AVX2-accelerated (runtime-detected, scalar fallback) sequence + Phred+33 quality ASCII decoding.
-//! - **Ergonomic Consumption Models & Analytics**: Pull-based bounded-memory [`ParallelRawRecords`] / [`ParallelBamRecords`] (and [`StreamRawRecords`] / [`StreamBamRecords`] on [`StreamReader`]) iterators, bounded-memory ordered chunk/region streaming ([`ParallelReader::par_chunks_ordered`], [`ParallelReader::par_fetch_regions_ordered`]), BED coalescing (`par_fetch_regions`), `O(N + L)` [`ParallelReader::par_depth`], and column/multi-BAM pileup ([`ParallelReader::par_pileup`], [`MultiBamReader`]).
+//! Write `use noodles_bam_par as bam;` where you wrote `use noodles_bam as bam;`.
+//! [`io::Reader`], [`io::IndexedReader`], [`io::Writer`] and [`bgzf::Reader`] have the methods of the
+//! types of the same names in `noodles_bam::io` and `noodles_bgzf::io`. They inflate and deflate on a
+//! thread pool (the global rayon pool, unless you choose another).
 //!
-//! # Which API Should I Use?
-//!
-//! | Workload | Recommended API | Why |
-//! |---|---|---|
-//! | Whole-BAM parallel scan / stats / export | [`ParallelReader::par_fold_records`] / [`ParallelReader::par_chunks_ordered`] | End-to-end per-core inflate + filter (`~7–9 MB` RSS) |
-//! | Parallel BAM filtering / region subsetting to BAM | [`ParallelReader::par_filter_to_writer`] / [`ParallelReader::par_query_to_writer`] + [`ParallelWriter`] | Parallel inflate + filter + `libdeflate` deflate (fully kept input blocks are copied, not re-deflated) with zero-decode raw passthrough |
-//! | Writing BAM from scratch or decoded records | [`ParallelWriter`] / [`ParallelWriterBuilder`] | Parallel BGZF compression (`libdeflate`) + `sam::alignment::io::Write` + `write_raw_record` |
-//! | Streaming from `stdin` / Unix pipes / sockets | [`StreamReader`] / [`StreamReaderBuilder`] | Sequential frame read + parallel batch `libdeflate` inflate + CRC32 + filtering |
-//! | Reading from memory or custom storage (implement [`ReadAt`] for S3/GCS/HTTP ranges) | [`ParallelReader::from_source`] / [`ParallelReader::from_source_unindexed`] / [`ReadAt`] | Pluggable range reads sharing sliding read-ahead & 4-block TLS cache |
-//! | Same names as `noodles-bam`, in parallel: `records()`, `query(&region)?.records()` | [`ParallelReader::records`] / [`ParallelReader::query`] / [`ParallelReader::query_unmapped`] | Bounded-memory parallel inflate and decode ahead of your loop; tiny queries run on your thread |
-//! | Heavy work per record, a normal rayon iterator | [`ParallelReader::par_records`] / [`Query::par_records`] | `collect` keeps file order, `any` and errors stop early; the closures below stay the fastest for light work |
-//! | Pull-based drop-in iteration (`for rec in ...`) | [`ParallelReader::raw_records`] / [`ParallelReader::records`] | Bounded-memory parallel batch decode; safe early drop |
-//! | Many BED intervals or batched VCF sites | [`ParallelReader::par_fetch_regions`] / [`ParallelReader::par_fetch_regions_fold`] / [`ParallelReader::par_fetch_regions_ordered`] | Byte-coalesced BGZF sweep, zero-copy `RecordRef`, skips gap bases |
-//! | Coverage depth or `pysam`-style / Tumor-Normal pileup | [`ParallelReader::par_depth`] / [`ParallelReader::pileup`] / [`MultiBamReader`] | `O(N + L)` depth diff array & 64B `ActiveCursor` slab pileup |
-//!
-//! # Performance Checklist (Avoid Common Traps)
-//!
-//! 1. **Build [`ParallelReader`] once and share ONE pool across multi-BAM jobs** — `open`/`build` parses `.bai`/`.csi` from disk, and reusing the reader keeps worker [`BlockStream`] & engine pools warm. For many concurrent BAMs, omit `.threads(N)` or share a single [`ParallelReaderBuilder::thread_pool`].
-//! 2. **Use `write_raw_record` or `par_filter_to_writer` / `par_query_to_writer` when transforming BAMs** — avoids decoding CIGAR/sequence/aux tags only to re-encode them identically.
-//! 3. **Never call `par_query` or `par_pileup` inside a tight loop over thousands of small BED/VCF intervals** — pass the entire `&[Region]` slice once to [`ParallelReader::par_fetch_regions`], [`ParallelReader::par_query_to_writer`], or [`ParallelReader::par_pileup_sites`] to coalesce shared BGZF blocks.
-//! 4. **Keep BGZF CRC32 enabled (`verify_crc(true)`, the default)** in production across both [`ParallelReader`] and [`StreamReader`] to preserve end-to-end decompression integrity checks.
-//!
-//! # Cancellation
-//!
-//! A [`CancelToken`] (see [`ParallelReaderBuilder::cancel_token`]) stops a run at the next BGZF
-//! block. The ordered APIs ([`ParallelReader::par_chunks_ordered`], ...) deliver a strict prefix
-//! and latch the cancellation; the writer APIs and pull iterators return
-//! [`std::io::ErrorKind::Interrupted`] (so does a cancelled [`StreamReader`], from `read_record`,
-//! `read_raw_record` and every `for_each_*`, with nothing lost after
-//! [`reset`](CancelToken::reset)). The unordered `par_*` APIs (`par_map_chunks`,
-//! `par_fold_records`, `par_windows*`, `par_unmapped*`, ...) only stop early and may return `Ok`
-//! with an incomplete result, so check [`CancelToken::is_cancelled`] afterwards. Do not
-//! [`reset`](CancelToken::reset) a token while a call using it is running.
-//!
-//! # Examples
-//!
-//! ## 1. Parallel BAM filter & subset to BAM ([`ParallelWriter`])
+//! Read a whole file:
 //!
 //! ```no_run
-//! use noodles_bam_par::{ParallelReader, ParallelWriter, RecordFilter};
-//! use noodles_core::Region;
+//! use std::fs::File;
+//! use noodles_bam_par as bam;
 //!
-//! let reader = ParallelReader::builder("input.bam")
-//!     .filter(RecordFilter::mapped_primary().min_mapq(20))
-//!     .build()?;
+//! let mut reader = File::open("sample.bam").map(bam::io::Reader::new)?;
+//! let header = reader.read_header()?;
 //!
-//! let mut writer = ParallelWriter::from_path("filtered.bam")?;
-//! writer.write_header(reader.header())?;
-//! let kept = reader.par_filter_to_writer(&mut writer, |_rec| Ok(true))?;
-//! writer.finish()?;
+//! for result in reader.records() {
+//!     let record = result?;
+//!     // ...
+//! }
+//! # Ok::<_, std::io::Error>(())
+//! ```
 //!
-//! let mut chr20_writer = ParallelWriter::from_path("chr20.bam")?;
-//! chr20_writer.write_header(reader.header())?;
-//! let regions: Vec<Region> = vec!["chr20:1-1000000".parse()?];
-//! reader.par_query_to_writer(&regions, &mut chr20_writer, |_rec| Ok(true))?;
-//! chr20_writer.finish()?;
-//! # let _ = kept;
+//! Read a region (needs a `.bai` or `.csi` next to the file) and write it to a new file:
+//!
+//! ```no_run
+//! use std::fs::File;
+//! use noodles_bam_par as bam;
+//!
+//! let mut reader = bam::io::indexed_reader::Builder::default().build_from_path("in.bam")?;
+//! let header = reader.read_header()?;
+//! let region = "chr20:100000-200000".parse()?;
+//!
+//! let mut writer = bam::io::Writer::new(File::create("out.bam")?);
+//! writer.write_header(&header)?;
+//! for result in reader.query(&header, &region)?.records() {
+//!     writer.write_record(&header, &result?)?;
+//! }
+//! writer.try_finish()?;
 //! # Ok::<_, Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! ## 2. Pipelined streaming from `stdin`/pipes ([`StreamReader`]) & pull iteration
+//! # Going faster
+//!
+//! [`ParallelReader`] has the same names (`records`, `query`, `read_record`). It reads and decodes
+//! ahead on the pool. Open it from a path, or call `parallel()` on an `io`
+//! reader of a file (Unix). It needs no index to open; calls that need one return `NotFound`.
 //!
 //! ```no_run
-//! use noodles_bam_par::{ParallelReader, RecordRefExt, StreamReader};
+//! use noodles_bam_par::{ParallelReader, bam};
 //!
-//! // Pipelined parallel BGZF inflate from any std::io::Read (e.g. stdin / pipe):
-//! let mut stream = StreamReader::new(std::io::stdin().lock())?;
-//! let (mut seq, mut qual) = (Vec::new(), Vec::new());
-//! stream.for_each_record(|rec| {
-//!     rec.decode_sequence_into(&mut seq);
-//!     rec.decode_quality_ascii_into(&mut qual);
-//!     Ok(())
-//! })?;
+//! let fast = ParallelReader::open("sample.bam")?;
 //!
-//! // Or pull owned records in strict file order with bounded-memory parallel batching:
-//! let reader = ParallelReader::from_path_unindexed("sample.bam")?;
-//! let first_ten = reader.raw_records()?.take(10).collect::<std::io::Result<Vec<_>>>()?;
-//! # let _ = first_ten;
+//! // The whole file, in file order. Always starts at the first record.
+//! for result in fast.records() {
+//!     let record = result?;
+//!     // ...
+//! }
+//!
+//! // A region, in file order. Reuse one record with `read_record`, as in noodles-bam.
+//! let region = "chr20:100000-200000".parse()?;
+//! let mut query = fast.query(&region)?;
+//! let mut record = bam::Record::default();
+//! while query.read_record(&mut record)? != 0 {
+//!     // ...
+//! }
 //! # Ok::<_, Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! ## 3. Read a whole BAM in parallel
-//!
-//! [`ParallelReader::open`] (or [`ParallelReader::builder`] for custom threads/filters/unindexed/[`ReadAt`] mode) pairs with `par_fold_records` and `par_fetch_regions`:
+//! `records()` hands records to one thread, so heavy work per record does not speed up. For that, use
+//! [`ParallelReader::par_records`]: a rayon `ParallelIterator` over `io::Result<bam::Record>` (rayon
+//! is re-exported as `noodles_bam_par::rayon`). `collect` returns the records in file order, and `any`,
+//! `try_for_each` and an error stop the reading early. Errors are items: collect into
+//! `io::Result<_>` or use `try_for_each`, and do not `filter` or `flatten` them away.
 //!
 //! ```no_run
-//! use noodles_bam_par::{ParallelReader, RecordFilter, RecordRefExt};
+//! use std::io;
+//! use noodles_bam_par::{ParallelReader, rayon::prelude::*};
+//!
+//! let fast = ParallelReader::open("sample.bam")?;
+//! let lengths: Vec<usize> = fast
+//!     .par_records()
+//!     .map(|result| Ok(result?.sequence().len()))
+//!     .collect::<io::Result<_>>()?;
+//! # Ok::<_, io::Error>(())
+//! ```
+//!
+//! For light work per record, the closures are usually the fastest: they get a zero-copy [`RecordRef`] and
+//! copy nothing. They return one value per chunk, task or thread, which you merge.
+//!
+//! ```no_run
+//! use noodles_bam_par::{ParallelReader, RecordFilter};
 //!
 //! let reader = ParallelReader::builder("sample.bam")
 //!     .filter(RecordFilter::mapped_primary().min_mapq(20))
 //!     .build()?;
 //!
-//! let totals = reader.par_fold_records(
-//!     || (0u64, 0i64),
-//!     |(reads, nm_sum), rec| {
+//! let per_chunk = reader.par_fold_records(
+//!     || (0u64, 0u64),
+//!     |(reads, bases), rec| {
 //!         *reads += 1;
-//!         if let Some(nm) = rec.aux_int(*b"NM")? {
-//!             *nm_sum += nm;
-//!         }
+//!         *bases += rec.sequence().len() as u64;
 //!         Ok(())
 //!     },
 //! )?;
-//! # let _ = totals;
+//! let (reads, bases) = per_chunk.iter().fold((0u64, 0u64), |a, b| (a.0 + b.0, a.1 + b.1));
+//! # let _ = (reads, bases);
 //! # Ok::<_, std::io::Error>(())
 //! ```
 //!
-//! ## 4. Query a region & fetch BED intervals
+//! ## Which to use
 //!
-//! [`ParallelReader::par_query`] queries a single region directly, while `par_fetch_regions` coalesces nearby BED intervals so shared BGZF blocks inflate once (`RawRecord::from_raw_bytes` clones kept slices):
+//! | You want | Use | Order of the results |
+//! |---|---|---|
+//! | A loop, as in `noodles-bam` | [`ParallelReader::records`], [`ParallelReader::query`] (`.records()`, `read_record`) | file order |
+//! | Heavy work per record, with rayon | [`ParallelReader::par_records`], [`Query::par_records`] | `collect` keeps file order; closures run in no fixed order |
+//! | Light work, whole file (usually fastest) | [`ParallelReader::par_fold_records`] | one value per chunk, in file order |
+//! | Light work, one region (usually fastest) | [`ParallelReader::par_query_fold`] | one value per task, in genomic order |
+//! | Light work, many regions (usually fastest) | [`ParallelReader::par_fetch_regions`] | one value per task, sorted by contig and start (not in the order of your slice; [`TargetRegion::original_index`] is the index in it) |
+//! | The same, one accumulator per thread | [`ParallelReader::par_fetch_regions_fold`] | one value per worker thread; which records each holds is not fixed, so merge in any order |
+//!
+//! The number of chunks and tasks depends on the file, the region and the thread count: merge the
+//! values, do not index them. `par_query_fold` and `par_fetch_regions` take zero-copy closures like
+//! `par_fold_records`.
+//!
+//! Common mistakes:
+//!
+//! 1. Open one [`ParallelReader`] and reuse it: opening reads the index. `.threads(n)` makes a
+//!    private pool for that reader; to read many BAMs, share one pool with
+//!    [`ParallelReaderBuilder::thread_pool`].
+//! 2. Do not call `par_query` or `par_pileup` in a loop over many small regions. Pass all regions
+//!    once to [`ParallelReader::par_fetch_regions`] or [`ParallelReader::par_pileup_sites`].
+//! 3. Keep the CRC32 check on (`verify_crc(true)` is the default).
+//!
+//! # Other tasks
+//!
+//! Filter to a new BAM without decoding the records ([`ParallelWriter`] is the parallel writer; use
+//! `par_query_to_writer` for regions, and `write_raw_record` to copy records yourself). Input blocks
+//! that are kept whole are copied without deflating again:
 //!
 //! ```no_run
-//! use noodles_bam_par::{ParallelReader, RawRecord, RecordFilter, RecordRefExt};
+//! use noodles_bam_par::{ParallelReader, ParallelWriter, RecordFilter};
+//!
+//! let reader = ParallelReader::builder("in.bam")
+//!     .filter(RecordFilter::mapped_primary().min_mapq(20))
+//!     .build()?;
+//! let mut writer = ParallelWriter::from_path("out.bam")?;
+//! writer.write_header(reader.header())?;
+//! let kept = reader.par_filter_to_writer(&mut writer, |_rec| Ok(true))?; // your test instead of `true`
+//! writer.finish()?;
+//! # let _ = kept;
+//! # Ok::<_, std::io::Error>(())
+//! ```
+//!
+//! Read from `stdin`, a pipe or a socket ([`StreamReader`], any `std::io::Read`):
+//!
+//! ```no_run
+//! use noodles_bam_par::StreamReader;
+//!
+//! let mut stream = StreamReader::new(std::io::stdin().lock())?;
+//! let mut n = 0u64;
+//! stream.for_each_record(|_rec| {
+//!     n += 1;
+//!     Ok(())
+//! })?;
+//! # Ok::<_, std::io::Error>(())
+//! ```
+//!
+//! Many regions (a BED file, batched VCF sites) in one call, so shared BGZF blocks inflate once:
+//!
+//! ```no_run
+//! use noodles_bam_par::ParallelReader;
 //! use noodles_core::Region;
 //!
 //! let reader = ParallelReader::open("sample.bam")?;
-//! reader.par_query(&"chr20:100000-200000".parse()?, |_rec| Ok(()))?;
-//!
 //! let regions: Vec<Region> = vec!["chr20:100000-101000".parse()?, "chr20:101500-102000".parse()?];
-//! let filtered = ParallelReader::builder("sample.bam").filter(RecordFilter::mapped_primary()).build()?;
-//! let hits = filtered.par_fetch_regions(&regions, |_task, stream| {
-//!     let mut local = Vec::new();
-//!     stream.for_each_raw_record(|orig_idx, raw, rec| {
-//!         let _end = rec.alignment_end_fast().transpose()?;
-//!         local.push((orig_idx, RawRecord::from_raw_bytes(raw)?));
+//! let per_thread = reader.par_fetch_regions_fold(&regions, || 0u64, |n, _task, stream| {
+//!     stream.for_each_record(|_region_index, _rec| {
+//!         *n += 1;
 //!         Ok(())
-//!     })?;
-//!     Ok(local)
+//!     })
 //! })?;
-//! # let _ = hits;
+//! let total: u64 = per_thread.iter().sum();
+//! # let _ = total;
 //! # Ok::<_, Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! A region that starts beyond the end of its contig selects nothing (as with stock `noodles-bam`
-//! `query` and `htslib` `fetch`) and is skipped by every region API (the other regions of the
-//! call are processed, [`TargetRegion::original_index`] still indexes the input slice;
-//! [`ParallelReader::par_depth`] returns an empty `Vec`). An end past the contig is clamped. An
-//! unknown contig name and a reversed interval (start > end) are `InvalidInput` errors.
-//!
-//! ## 5. Parallel `pysam`-style column pileup & per-base depth
-//!
-//! [`ParallelReader::pileup`] builds a fluent [`PileupQuery`] yielding `pysam`-style per-base
-//! columns (`pos`, `depth`, inline base/qual, indels) across parallel byte-weighted windows, while
-//! [`ParallelReader::par_depth`] computes `samtools depth`-style coverage (`M`/`=`/`X`, skipping
-//! `D`/`N`):
+//! Depth (as `samtools depth`) and `pysam`-style pileup columns:
 //!
 //! ```no_run
 //! use noodles_bam_par::{ParallelReader, RecordFilter};
 //! use noodles_core::Region;
 //!
 //! let region: Region = "chr20:1-1000000".parse()?;
-//! let reader = ParallelReader::builder("sample.bam").filter(RecordFilter::mapped_primary()).build()?;
+//! let reader = ParallelReader::builder("sample.bam")
+//!     .filter(RecordFilter::mapped_primary())
+//!     .build()?;
 //!
-//! let mut non_ref_sites = reader
+//! let depths: Vec<u32> = reader.par_depth(&region)?; // one value per base of the region
+//!
+//! let columns = reader
 //!     .pileup(&region)
 //!     .min_base_quality(20)
 //!     .skip_empty(true)
-//!     .map(|col| {
-//!         let high_q = col.segments().filter(|s| s.base().is_some()).count();
-//!         Ok((col.pos(), high_q))
-//!     })?;
-//!
-//! let depths = reader.par_depth(&region)?;
-//! # let _ = (&mut non_ref_sites, depths);
+//!     .map(|col| Ok((col.pos(), col.depth())))?;
+//! # let _ = (depths, columns);
 //! # Ok::<_, Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! ## 6. VCF-site counting & site-jumping pileup (`chr1:100`, `chr1:103`, ...)
+//! `PileupConfig::max_depth` follows htslib's rule exactly, so a column can be deeper than
+//! `max_depth` (see [`PileupConfig`]).
 //!
-//! Pass raw 1-bp VCF coordinates directly to [`ParallelReader::par_pileup_sites`] (auto-coalesces
-//! same-16kb-bin queries and jumps gap coordinates), or pre-batch clustered sites into `2–10 kb`
-//! intervals with [`ParallelReader::par_fetch_regions`] for peak zero-copy throughput:
-//!
-//! ```no_run
-//! use noodles_bam_par::{ParallelReader, PileupConfig, PlanConfig, RecordFilter};
-//! use noodles_core::Region;
-//!
-//! let reader = ParallelReader::builder("sample.bam")
-//!     .filter(RecordFilter::mapped_primary())
-//!     .plan_config(PlanConfig::default().with_target_chunk_bytes(1024 * 1024))
-//!     .build()?;
-//!
-//! // Option A: unbatched 1-bp VCF sites -> site-jumping PileupColumn (CRC32 ON):
-//! let sites: Vec<Region> = vec!["chr1:100-100".parse()?, "chr1:103-103".parse()?];
-//! let site_depths = reader.par_pileup_sites(
-//!     &sites,
-//!     PileupConfig::default().with_min_base_quality(20),
-//!     Vec::new,
-//!     |local, col| {
-//!         local.push((col.pos(), col.aligned_depth()));
-//!         Ok(())
-//!     },
-//! )?;
-//!
-//! // Option B: greedy 2–10 kb batches -> zero-copy par_fetch_regions:
-//! let batch_regions: Vec<Region> = vec!["chr1:100-103".parse()?, "chr1:5000-5120".parse()?];
-//! let batch_sites: Vec<Vec<usize>> = vec![vec![100, 103], vec![5000, 5042, 5120]];
-//! let per_task_depths = reader.par_fetch_regions(&batch_regions, |_task, stream| {
-//!     let mut local = Vec::new();
-//!     stream.for_each_record(|orig_batch_idx, rec| {
-//!         let _sites_in_batch = &batch_sites[orig_batch_idx];
-//!         if let Some(start) = rec.alignment_start().transpose()? {
-//!             local.push((orig_batch_idx, start.get()));
-//!         }
-//!         Ok(())
-//!     })?;
-//!     Ok(local)
-//! })?;
-//! # let _ = (site_depths, per_task_depths);
-//! # Ok::<_, Box<dyn std::error::Error>>(())
-//! ```
-//!
-//! ## 7. Synchronized Tumor / Normal streaming & `mpileup`
-//!
-//! [`MultiBamReader`] balances windows by joint compressed bytes (`tumor + normal`), provides
-//! `O(depth)` lockstep column pileup over regions ([`MultiBamReader::par_pileup`],
-//! [`MultiBamReader::par_pileup_windows`]) and clustered VCF sites
-//! ([`MultiBamReader::par_pileup_sites`]) yielding [`MultiPileupColumn`] over pooled worker
-//! streams/engines without whole-window buffering, and exposes `task.emit_range()` /
-//! `task.emit_len()` on custom windowed passes:
+//! Tumor and normal, or any cohort, in lockstep ([`MultiBamReader`]):
 //!
 //! ```no_run
 //! use noodles_bam_par::{MultiBamReader, ParallelReader, PileupConfig, RecordFilter};
@@ -237,10 +223,9 @@
 //! let filter = RecordFilter::mapped_primary();
 //! let tumor = ParallelReader::builder("tumor.bam").filter(filter).build()?;
 //! let normal = ParallelReader::builder("normal.bam").filter(filter).build()?;
-//! let multi = MultiBamReader::new(vec![tumor, normal])?; // index 0 = tumor, 1 = normal
+//! let multi = MultiBamReader::new(vec![tumor, normal])?; // sample 0 = tumor, 1 = normal
 //!
 //! multi.par_pileup(&region, PileupConfig::default().with_min_base_quality(20), |col| {
-//!     let _pos = col.pos();
 //!     let _tumor_depth = col.sample(0).depth();
 //!     let _normal_depth = col.sample(1).depth();
 //!     Ok(())
@@ -248,36 +233,96 @@
 //! # Ok::<_, Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! # Under the Hood: How It Makes BAM Loading Faster
+//! # Coming from noodles-bam
 //!
-//! Stock queue-based BGZF readers only parallelize decompression while funnelling all records through **1 thread**. `noodles-bam-par` runs the entire pipeline per core in L2-resident 64 KiB blocks:
+//! The `io` readers and writer are the same in these things: the method names and signatures, the
+//! records and their order, and the iterator types (`Query`, `Records` and `RecordBufs` are
+//! `noodles-bam`'s own). What differs:
 //!
-//! ```text
-//! Stock queue reader:  [BGZF Workers] ──► [Bounded Queue] ──► [1 Consumer: parse + filter + user code]  (1-core bottleneck)
-//! noodles-bam-par:     [Worker 0..N: pread/mmap ─► inflate+CRC32 ─► 32B filter ─► zero-copy callback]   (scales linearly)
-//! ```
+//! | | `noodles-bam` | `noodles-bam-par` |
+//! |---|---|---|
+//! | File ends inside a BGZF block header (1 to 17 bytes) | clean end | `UnexpectedEof` |
+//! | Random bytes that are not BGZF | `InvalidData` or `UnexpectedEof` | `InvalidData` |
+//! | Reading after a read error | may keep returning errors | reports the end until the next seek |
+//! | `seek_with_index` with a `SeekFrom` other than `Start` | panics | `Unsupported` |
+//! | `io::Writer<W>` | generic over the BGZF writer | generic over the sink `W`; `get_ref`, `get_mut` and `into_inner` return a [`ParallelWriter`], and `into_inner().finish()` returns the sink |
+//! | `Writer::finish` of `sam::alignment::io::Write` | does nothing | seals the file |
+//! | A writer that failed, then dropped | n/a | never writes the EOF marker |
+//! | `io::writer::Builder::build_from_path` | wraps the file in a `BufWriter` | `Writer<File>` without one |
+//! | Threads | no setting in the `io` builders | none either: build a [`bgzf::Reader`] with [`bgzf::Builder`] and use `Reader::from`, or call inside `ThreadPool::install` |
+//! | Query over a CSI built by `noodles-csi` | can lose reads | `IndexedReader::query` finds them; `Reader::query` takes any `BinningIndex` and loses them like stock |
+//! | `parallel()` (new) | none | Unix only; `Unsupported` for an index that is not a BAI, a CSI or a `noodles_bam::Index` |
+//! | `bgzf::Builder::build_from_reader` | n/a | returns `io::Result` |
 //!
-//! All **9 optimizations**, ranked by measured runtime reduction:
+//! `ParallelReader` is not a stream with a position, so:
 //!
-//! 1. **End-to-end per-core pipeline (`−84%`, `6.22×` whole-BAM 12T scalar)**: Eliminates the serial consumer thread and cross-thread queue churn; I/O, `libdeflate` inflate+CRC32, validation, filtering, and callbacks run per core (`chrom20` 12T: `1,214.7 ms -> 195.3 ms`; `16.2 GB` WGS unindexed: `9.1 s` / `9.2 MB` RSS).
-//! 2. **Compressed-byte-weighted windows + pooled workers + 64B `ActiveCursor` slab & 16B `SegmentEntry` (`2.53×` dense vs pre-opened 12T `rust-htslib`, `4.05×` batched hotspot VCF)**: Splits pileup and [`MultiBamReader`] cohorts by compressed bytes instead of fixed bp, pools warm worker streams & engines with a 4-block decompressed LRU cache, streams `MultiBamReader::par_pileup_windows` in `O(depth)` memory, jumps gap bases in [`ParallelReader::par_pileup_sites`], uses a 2-branch interior match fast path, and packs `base`/`qual`/2-bit `indel_kind` inline in 16-byte `SegmentEntry` (`WES chr20:1-20M`: `142.0 ms` vs `360.0 ms` pre-opened 12T `rust-htslib`).
-//! 3. **`O(depth)` `.bai`/`.csi` query + `[min_off, max_off]` clamping + same-bin dedup & LPT scheduling (`−64%`, `2.81×` on 10k BEDs)**: Looks up candidate bins in `O(depth)`, trims trailing parent-bin chunks via `max_off`, deduplicates same-16kb-bin queries (`48.7k` 1-bp `par_pileup_sites`: `107.1 -> 46.8 ms` / `1.05×` vs batched `rust-htslib`; `20k` 1-bp `par_fetch_regions`: `75.6 -> 27.2 ms` / `3.94×`), schedules heavy tasks via hybrid LPT, and merges nearby BED intervals into one BGZF sweep (`781 ms -> 277.7 ms`).
-//! 4. **Adaptive `32–256 KiB` gap-aware `pread` + 4-block LRU cache (`−62%` vs `mmap` on 16.2 GB WGS)**: Fits hot worker buffers inside L2 cache (`~8–9 MB` RSS vs `13.15 GB` mapped RSS), avoids multi-GB minor page-fault/dTLB shootdowns, and clamps read-ahead across chunk gaps (`--tlen 90-150`: `104.1 ms`, `min 100.5 ms` = `2.97 GB/s`).
-//! 5. **Zero-allocation raw CIGAR & O(1) raw `aux_*` scanning ([`RecordRefExt`], `−29%` on CIGAR-heavy loops)**: `alignment_end_fast()` reads packed 4-byte CIGAR words inline (1-op fast path + AVX2 8-op path; no `Box<dyn Cigar>` heap allocation; `1,216 ms -> 862 ms`) and `aux_*()` skips tags in O(1) pointer steps with SIMD NUL scan.
-//! 6. **Zero-copy `RecordRef<'_>` over the sliding inflate buffer (+ 1-copy [`RawRecord`])**: Eliminates per-record `memcpy` into `bam::Record` (bundled in #1; only cross-block straddling records touch a reusable `spill_buf`).
-//! 7. **32-byte header [`RecordFilter`] pushdown + branchless validation**: Rejects non-matching reads directly from the raw 32-byte BAM header inside [`BlockStream`] before full bounds validation or callback dispatch (`--tlen 90-150`: `195.3 ms -> 104.1 ms`, `min 100.5 ms` = `2.97 GB/s`).
-//! 8. **O(1) BGZF framing + 4-record sync ([`plan_unindexed_file`], `−99.7%` open time)**: Skips `.bai` parsing (`16.2 GB` WGS open: `458 ms -> 1.1 ms`, `9.2 MB` RSS) and unlocks full multi-core scaling on unindexed or unsorted BAMs.
-//! 9. **Per-block atomics & bounded sliding-window ordering (`~180×` fewer atomics)**: Updates [`Progress`] / checks [`CancelToken`] once per BGZF block (not per record) and preserves strict genomic order via `max_in_flight` backpressure (`6.9 MB` RSS).
+//! | | `noodles-bam` | `noodles-bam-par` |
+//! |---|---|---|
+//! | `records()` | continues from the current position | always starts at the first record |
+//! | `query_unmapped()` | records flagged unmapped from the last index position | the same records ([`ParallelReader::query_unmapped`]) |
+//! | `par_unmapped*` | n/a | only records with no reference sequence |
+//! | Open without an index | `IndexedReader` needs one | opens; calls that need an index return `NotFound` |
+//! | Cancelled run | n/a | `Interrupted` |
+//! | `RecordFilter` of the reader | n/a | limits `records`, `query`, `par_records` and every `par_*` |
 //!
-//! **Example — why byte-weighted windows beat fixed-bp splits and 1T `pileup()`:**
+//! Old names still work (they are deprecated, and forward to the new ones):
 //!
-//! ```text
-//! Exon (1000x depth)     Intron (2x depth)               Exon (800x depth)
-//! [w0][w1][w2][w3]       [             w4             ]  [w5][w6][w7]
-//! └─── ~4 MiB compressed each; strictly disjoint emit_interval [start, end] ───┘
-//! ```
+//! | Old | New |
+//! |---|---|
+//! | `ParallelReader::bam_records()?` | [`ParallelReader::records`] (no `?`: a setup error is the first item) |
+//! | `ParallelBamRecords::next_into(&mut rec)` (`bool`) | `read_record(&mut rec)` (block size, 0 at the end) |
+//! | `ParallelRawRecords::next_into(&mut rec)` (`bool`) | `read_raw_record(&mut rec)` |
+//! | `StreamReader::next_bam_record(&mut rec)` (`bool`) | [`StreamReader::read_record`] |
+//! | `StreamReader::next_raw_record_into(&mut rec)` (`bool`) | [`StreamReader::read_raw_record`] |
 //!
-//! Unlike a single-threaded `pysam`/`rust-htslib` `pileup()` iterator, each worker owns a disjoint `task.emit_interval` (`[start, end]`) and reuses a thread-local `scratch[pos - start]` buffer across windows.
+//! # Errors and cancellation
+//!
+//! Every call returns `io::Result`. A damaged BGZF block or a bad CRC32 is `InvalidData`, a cut file
+//! is `UnexpectedEof`, a missing index is `NotFound`. A region with an unknown contig name, or with
+//! start after end, is `InvalidInput`; a region that starts past the end of its contig selects
+//! nothing (as in `noodles-bam` and htslib), and an end past the contig is clamped.
+//!
+//! The iterators (`records`, `query(..).records()`, `raw_records`) deliver every record before a
+//! failure, then the error once, then end. [`ParallelReader::par_records`] cannot fail up front:
+//! a planning error is its first item, and a failing part of the file is one `Err` item.
+//!
+//! A [`CancelToken`] (give it to the builder with [`ParallelReaderBuilder::cancel_token`]) stops a
+//! run at the next BGZF block.
+//!
+//! - The iterators, [`StreamReader`] and the writer APIs return [`std::io::ErrorKind::Interrupted`]
+//!   (the iterators first deliver the exact records before it). `par_records` yields
+//!   `Interrupted` items.
+//! - The ordered APIs (`par_chunks_ordered`, ...) deliver a strict prefix and return `Ok`.
+//! - The other `par_*` closure APIs only stop early and may return `Ok` with an incomplete
+//!   result, so check [`CancelToken::is_cancelled`] afterwards.
+//! - Do not [`reset`](CancelToken::reset) a token while a call that uses it is running.
+//!
+//! A panic in your closure is re-raised in the thread that made the call; the reader stays usable.
+//!
+//! # Advanced
+//!
+//! - Planning: [`ParallelReader::plan_regions`], [`ParallelReader::plan_sites`],
+//!   [`ParallelReader::plan_windows`] show the tasks, and [`PlanConfig`] tunes chunk sizes.
+//! - Windows: [`ParallelReader::par_windows`] and [`ParallelReader::par_windows_with`] give you
+//!   byte-balanced windows ([`WindowTask`]) with disjoint emit intervals.
+//! - Ordered streaming: [`ParallelReader::par_chunks_ordered`],
+//!   [`ParallelReader::par_fetch_regions_ordered`], [`ParallelReader::par_query_ordered`] and
+//!   [`ParallelReader::par_windows_ordered`] give results to your consumer in order, with at most
+//!   `max_in_flight` buffered.
+//! - Your own byte source (S3, HTTP ranges, memory): implement [`ReadAt`] and use
+//!   [`ParallelReader::from_source`].
+//! - [`IoMode`]: `Pread` (the default) or `Mmap`.
+//! - [`Progress`]: counters of a run (blocks inflated, records passed and filtered, pileup restarts).
+//! - Pileup: [`ParallelReader::par_pileup_sites`] and [`ParallelReader::par_pileup_windows`] return one
+//!   value per task or window, in genomic order; their `_fold` versions (also on [`MultiBamReader`])
+//!   return one value per worker thread, in no fixed order. See [`PileupConfig`].
+//! - Records: [`RecordRefExt`] (alignment end, aux tags, sequence and quality decoding),
+//!   [`RecordFilter`] (checked on the raw record header), [`RawRecord`].
+//! - Writing: [`ParallelWriterBuilder`] (compression level, threads, pool, `recompress`).
+//! - BGZF: [`bgzf::Reader`] and [`bgzf::Builder`] (threads, pool, CRC check, read-ahead).
+//! - Tails: [`ParallelReader::par_unmapped`] reads the records with no reference sequence.
+//!
+//! Speed numbers and how the pipeline works are in `BENCHMARKS.md` next to this crate's `Cargo.toml`.
 
 #![warn(missing_debug_implementations)]
 
