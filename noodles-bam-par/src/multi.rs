@@ -3,7 +3,7 @@
 use std::{
     collections::HashMap,
     fmt, io,
-    ops::ControlFlow,
+    ops::{ControlFlow, Range},
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
@@ -15,19 +15,19 @@ use rayon::prelude::*;
 
 use crate::{
     PlanConfig, RawRecord,
-    admission::{Admission, Complete, Verdict},
+    admission::{FetchAdmission, Seg},
     block_stream::BlockStream,
     ordered::run_ordered_bounded,
     pileup::{
-        AdmitCtx, PileupColumn, PileupConfig, PileupEngine, checkout_local_pileup_engine_raw,
-        normalize_intervals, read_ref_span, return_local_pileup_engine,
+        AdmitCtx, Piece, PileupColumn, PileupConfig, PileupEngine,
+        checkout_local_pileup_engine_raw, read_ref_span, return_local_pileup_engine,
     },
     planner::{
-        MIN_ADAPTIVE_TARGET_BYTES, MIN_COALESCE_TARGET_BYTES, PILEUP_SPLIT_OFFSET_BP,
+        MIN_ADAPTIVE_TARGET_BYTES, MIN_COALESCE_TARGET_BYTES, PILEUP_SPLIT_OFFSET_BP, WindowSegs,
         adaptive_target_allowed, adaptive_target_bytes, collect_bin_compressed_points,
-        effective_compressed_end, index_shift, leaf_end, leaf_floor, merge_bgzf_chunks, pos_or_err,
-        push_capped_range, query_index_fast, resolve_regions_parallel, sum_chunk_comp_bytes,
-        tile_compressed_span,
+        effective_compressed_end, index_shift, leaf_floor, merge_bgzf_chunks, merge_fetch_regions,
+        pos_or_err, push_capped_range, query_index_fast, resolve_regions_parallel,
+        sum_chunk_comp_bytes, tile_compressed_span, window_segs_of,
     },
     progress::{CancelToken, CancelWatch},
     reader::{ParallelReader, chunk_readahead_hint, parse_raw_ref_and_pos},
@@ -41,6 +41,13 @@ type SplitItem<'a> = (&'a [Option<usize>], Position, Position);
 
 /// One merged span of `plan_windows_in_order_impl`: contig id and name, bounds, contig length.
 type MergedSpan = (usize, BString, Position, Position, usize);
+
+/// One merged span of the window planner with its per-BAM contig ids, its index events and the
+/// range of fetch regions inside it.
+type SpanWork<'a> = (
+    ((&'a MergedSpan, &'a Vec<Option<usize>>), Option<Events>),
+    Range<usize>,
+);
 
 /// Compressed bytes spanned by `events`, summed over BAMs (events are sorted by bin, and offsets
 /// grow with the bin within one BAM).
@@ -411,19 +418,23 @@ impl MultiBamReader {
         &self,
         regions: Option<&[Region]>,
     ) -> io::Result<Vec<MultiWindowTask>> {
-        self.plan_windows_in_order_impl(regions, false, 0)
+        self.plan_windows_in_order_impl(regions, false, 0, false)
+            .map(|(windows, _)| windows)
     }
 
     /// [`Self::plan_windows_in_order`] for the pileup engines: internal byte-balanced split points
     /// are placed at `leaf start + PILEUP_SPLIT_OFFSET_BP` of the coarsest index leaf of all
     /// readers (leaves nest, so the finer leaves of the other readers start at or before it), so
     /// short reads never need a `max_depth` certificate restart at an internal boundary.
+    ///
+    /// Also returns, per window (indexed by [`MultiWindowTask::window_index`]), the fetch regions
+    /// that intersect its emit interval (see `plan_windows_for_pileup_segs`).
     pub(crate) fn plan_windows_for_pileup(
         &self,
         regions: Option<&[Region]>,
         include_empty: bool,
-    ) -> io::Result<Vec<MultiWindowTask>> {
-        self.plan_windows_in_order_impl(regions, include_empty, PILEUP_SPLIT_OFFSET_BP)
+    ) -> io::Result<(Vec<MultiWindowTask>, WindowSegs)> {
+        self.plan_windows_in_order_impl(regions, include_empty, PILEUP_SPLIT_OFFSET_BP, true)
     }
 
     /// Task count the planner aims for (`2 x threads`), `None` for a single thread.
@@ -507,7 +518,8 @@ impl MultiBamReader {
         regions: Option<&[Region]>,
         include_empty: bool,
         split_offset_bp: usize,
-    ) -> io::Result<Vec<MultiWindowTask>> {
+        with_segs: bool,
+    ) -> io::Result<(Vec<MultiWindowTask>, WindowSegs)> {
         let primary = &self.readers[0];
         let cfg = primary.plan_config();
 
@@ -530,7 +542,7 @@ impl MultiBamReader {
         };
 
         if resolved.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
 
         resolved.sort_by(|a, b| {
@@ -539,14 +551,21 @@ impl MultiBamReader {
                 .then_with(|| a.2.cmp(&b.2))
         });
         let ref_seqs = primary.header().reference_sequences();
-        let mut merged_spans: Vec<MergedSpan> = Vec::with_capacity(resolved.len());
-        for (ref_id, start, end, contig_len) in resolved {
+        // Fetch regions (overlapping ones merged, touching ones apart); touching ones still
+        // share a planning span, with the range of `fetches` inside.
+        let fetches = merge_fetch_regions(resolved);
+        let mut merged_spans: Vec<MergedSpan> = Vec::with_capacity(fetches.len());
+        let mut span_fetches: Vec<Range<usize>> = Vec::with_capacity(fetches.len());
+        for (i, &(ref_id, start, end, contig_len)) in fetches.iter().enumerate() {
             if let Some(last) = merged_spans.last_mut()
                 && last.0 == ref_id
                 && start.get() <= last.3.get().saturating_add(1)
             {
                 if end > last.3 {
                     last.3 = end;
+                }
+                if let Some(range) = span_fetches.last_mut() {
+                    range.end = i + 1;
                 }
                 continue;
             }
@@ -555,6 +574,7 @@ impl MultiBamReader {
                 .map(|(n, _)| n.clone())
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing contig"))?;
             merged_spans.push((ref_id, name, start, end, contig_len));
+            span_fetches.push(i..i + 1);
         }
 
         let common_shift = self
@@ -589,13 +609,12 @@ impl MultiBamReader {
             .iter()
             .zip(&per_span_tids)
             .zip(span_events)
+            .zip(span_fetches)
             .collect();
 
-        let build_span_windows = |((span, per_bam_tids), events): (
-            (&MergedSpan, &Vec<Option<usize>>),
-            Option<Events>,
-        )|
-         -> io::Result<Vec<MultiWindowTask>> {
+        let build_span_windows = |(((span, per_bam_tids), events), fetch_range): SpanWork<'_>|
+         -> io::Result<Vec<(MultiWindowTask, Vec<Seg>)>> {
+            let span_fetch_regions = &fetches[fetch_range];
             let (contig_name, span_start, span_end, contig_len) = (&span.1, span.2, span.3, span.4);
             let events = match events {
                 Some(events) => events,
@@ -661,19 +680,27 @@ impl MultiBamReader {
                     continue;
                 }
 
-                local.push(MultiWindowTask {
-                    window_index: 0,
-                    reference_name: contig_name.clone(),
-                    emit_interval,
-                    fetch_interval,
-                    per_bam,
-                    estimated_comp_bytes: total_bytes.max(1),
-                });
+                let segs = if with_segs {
+                    window_segs_of(span_fetch_regions, emit_start, emit_end)
+                } else {
+                    Vec::new()
+                };
+                local.push((
+                    MultiWindowTask {
+                        window_index: 0,
+                        reference_name: contig_name.clone(),
+                        emit_interval,
+                        fetch_interval,
+                        per_bam,
+                        estimated_comp_bytes: total_bytes.max(1),
+                    },
+                    segs,
+                ));
             }
             Ok(local)
         };
 
-        let mut windows: Vec<MultiWindowTask> =
+        let pairs: Vec<(MultiWindowTask, Vec<Seg>)> =
             if merged_spans.len() >= 64 || (merged_spans.len() >= 2 && self.readers.len() >= 2) {
                 let run = || {
                     span_inputs
@@ -694,11 +721,13 @@ impl MultiBamReader {
                 out
             };
 
+        let (mut windows, segs_table): (Vec<MultiWindowTask>, WindowSegs) =
+            pairs.into_iter().unzip();
         for (idx, w) in windows.iter_mut().enumerate() {
             w.window_index = idx;
         }
 
-        Ok(windows)
+        Ok((windows, segs_table))
     }
 
     /// Per-sample context of the `max_depth` admission restarts (index, leaf size, stats).
@@ -1019,10 +1048,12 @@ impl MultiBamReader {
     /// # `max_depth`
     ///
     /// Every sample's part of a column is exactly the column `htslib` yields for that BAM alone
-    /// ([`PileupConfig::max_depth`]), over the reads its reader's
+    /// when it fetches the region ([`PileupConfig::max_depth`]), over the reads its reader's
     /// [`RecordFilter`](crate::RecordFilter) accepts, whatever the other BAMs contain and however
-    /// the windows are cut. A sample whose index stream cannot decide a read's admission is
-    /// re-read from further back on its own ([`Progress::pileup_restarts`](crate::Progress::pileup_restarts)
+    /// the windows are cut. Overlapping or identical `regions` are one fetch; regions that only
+    /// touch are separate fetches. A sample whose index stream cannot decide a read's admission
+    /// is re-read from further back on its own, at most to the start of its region
+    /// ([`Progress::pileup_restarts`](crate::Progress::pileup_restarts)
     /// of its reader). Internal byte-balanced window boundaries are placed `1024` bp inside an
     /// index leaf (`leaf start + 1024`, of the reader with the coarsest index), so the
     /// `&MultiWindowTask` handed to `f` can differ from [`Self::plan_windows_in_order`] by that
@@ -1089,7 +1120,7 @@ impl MultiBamReader {
         for r in &self.readers {
             r.source_ref().advise_sequential();
         }
-        let mut windows = self.plan_windows_for_pileup(regions, !config.skip_empty)?;
+        let (mut windows, segs) = self.plan_windows_for_pileup(regions, !config.skip_empty)?;
         if windows.is_empty() {
             return Ok(Vec::new());
         }
@@ -1109,7 +1140,15 @@ impl MultiBamReader {
                 let mut acc = init();
                 // A window cut short by cancellation is dropped, not returned partly filled.
                 if run_multi_pileup_window_into(
-                    task, &ctxs, streams, engines, samples, config, &mut acc, &f,
+                    task,
+                    &segs[task.window_index],
+                    &ctxs,
+                    streams,
+                    engines,
+                    samples,
+                    config,
+                    &mut acc,
+                    &f,
                 )? {
                     local.push((task.window_index, acc));
                 }
@@ -1168,7 +1207,7 @@ impl MultiBamReader {
         for r in &self.readers {
             r.source_ref().advise_sequential();
         }
-        let mut windows = self.plan_windows_for_pileup(regions, !config.skip_empty)?;
+        let (mut windows, segs) = self.plan_windows_for_pileup(regions, !config.skip_empty)?;
         if windows.is_empty() {
             return Ok(Vec::new());
         }
@@ -1186,7 +1225,15 @@ impl MultiBamReader {
             |acc, streams, engines, samples, w_idx| {
                 let task = &windows[w_idx];
                 run_multi_pileup_window_into(
-                    task, &ctxs, streams, engines, samples, config, acc, &f,
+                    task,
+                    &segs[task.window_index],
+                    &ctxs,
+                    streams,
+                    engines,
+                    samples,
+                    config,
+                    acc,
+                    &f,
                 )
                 .map(drop)
             },
@@ -1201,8 +1248,11 @@ impl MultiBamReader {
     /// Returns per-task accumulators sorted in deterministic genomic order.
     ///
     /// Every sample follows `htslib` exactly for [`PileupConfig::max_depth`] (see
-    /// [`Self::par_pileup_windows`]), however the sites are batched into tasks. Internal splits of
-    /// sites spanning several index leaves are placed `1024` bp inside a leaf.
+    /// [`Self::par_pileup_windows`]), however the sites are batched into tasks: every site is a
+    /// fetch of its own and a site never needs a re-read. Overlapping or identical sites are
+    /// merged into one fetch; sites that only touch (`chr1:100` and `chr1:101`) are separate
+    /// fetches. Internal splits of sites spanning several index leaves are placed `1024` bp
+    /// inside a leaf.
     ///
     /// # When to Use
     ///
@@ -1379,9 +1429,11 @@ impl MultiBamReader {
 
         let mut merged: Vec<(usize, Position, Position)> = Vec::with_capacity(resolved.len());
         for (ref_id, start, end) in resolved {
+            // Every site is one fetch: overlapping or identical sites are merged, sites that only
+            // touch stay separate.
             if let Some(last) = merged.last_mut()
                 && last.0 == ref_id
-                && start.get() <= last.2.get().saturating_add(1)
+                && start.get() <= last.2.get()
             {
                 if end > last.2 {
                     last.2 = end;
@@ -1410,7 +1462,7 @@ impl MultiBamReader {
                 contig_idx: usize,
                 min_start: Position,
                 max_end: Position,
-                targets: Vec<(usize, usize)>,
+                targets: Vec<MultiTarget>,
             },
             MultiBin {
                 contig_idx: usize,
@@ -1420,9 +1472,7 @@ impl MultiBamReader {
         }
         struct RawMultiTile {
             contig_idx: usize,
-            targets: Vec<(usize, usize)>,
-            /// The 1-based inclusive interval whose index query produced the chunks (all BAMs).
-            query: (Position, Position),
+            targets: Vec<MultiTarget>,
             per_bam_chunks: Vec<Vec<Chunk>>,
             per_bam_ranges: Vec<Option<(u64, u64)>>,
             any_chunks: bool,
@@ -1467,7 +1517,7 @@ impl MultiBamReader {
             let bin0 = (s0.get() - 1) >> common_shift;
             let ebin0 = (e0.get() - 1) >> common_shift;
             if bin0 == ebin0 {
-                let mut group_targets = vec![(s0.get(), e0.get())];
+                let mut group_targets = vec![MultiTarget::new(s0.get(), e0.get())];
                 let mut max_end = e0;
                 i += 1;
                 while i < merged.len() {
@@ -1476,7 +1526,7 @@ impl MultiBamReader {
                         && ((si.get() - 1) >> common_shift) == bin0
                         && ((ei.get() - 1) >> common_shift) == bin0
                     {
-                        group_targets.push((si.get(), ei.get()));
+                        group_targets.push(MultiTarget::new(si.get(), ei.get()));
                         if ei > max_end {
                             max_end = ei;
                         }
@@ -1505,7 +1555,7 @@ impl MultiBamReader {
                              contig_idx: usize,
                              query_start: Position,
                              query_end: Position,
-                             targets: Vec<(usize, usize)>|
+                             targets: Vec<MultiTarget>|
          -> io::Result<()> {
             let meta = &contig_meta[contig_idx];
             let mut per_bam_chunks = Vec::with_capacity(num_bams);
@@ -1543,7 +1593,6 @@ impl MultiBamReader {
             tiles.push(RawMultiTile {
                 contig_idx,
                 targets,
-                query: (query_start, query_end),
                 per_bam_chunks,
                 per_bam_ranges,
                 any_chunks,
@@ -1583,8 +1632,9 @@ impl MultiBamReader {
                     } => {
                         if let Some(cap) = cfg.max_targets_per_task.filter(|&c| targets.len() > c) {
                             for slice in targets.chunks(cap) {
-                                let qs = pos_or_err(slice.first().map(|t| t.0).unwrap_or(1))?;
-                                let qe = pos_or_err(slice.iter().map(|t| t.1).max().unwrap_or(1))?;
+                                let qs = pos_or_err(slice.first().map(|t| t.start).unwrap_or(1))?;
+                                let qe =
+                                    pos_or_err(slice.iter().map(|t| t.end).max().unwrap_or(1))?;
                                 push_raw_tile(
                                     &mut local_tiles,
                                     contig_idx,
@@ -1623,14 +1673,14 @@ impl MultiBamReader {
                             None,
                             PILEUP_SPLIT_OFFSET_BP,
                         )?;
-                        for (ss, se) in subs {
-                            push_raw_tile(
-                                &mut local_tiles,
-                                contig_idx,
-                                ss,
-                                se,
-                                vec![(ss.get(), se.get())],
-                            )?;
+                        for (piece_idx, (ss, se)) in subs.into_iter().enumerate() {
+                            // A piece after the first continues the fetch that began at `s0`.
+                            let target = MultiTarget {
+                                start: ss.get(),
+                                end: se.get(),
+                                fetch_start: (piece_idx > 0).then_some(s0.get()),
+                            };
+                            push_raw_tile(&mut local_tiles, contig_idx, ss, se, vec![target])?;
                         }
                     }
                 }
@@ -1674,25 +1724,20 @@ impl MultiBamReader {
         let mut tasks: Vec<MultiSiteTask> = Vec::new();
         let mut cur_contig: Option<usize> = None;
         let mut cur_empty = false;
-        let mut cur_targets: Vec<(usize, usize)> = Vec::new();
-        let mut cur_queries: Vec<(Position, Position)> = Vec::new();
+        let mut cur_targets: Vec<MultiTarget> = Vec::new();
         let mut cur_chunks: Vec<Vec<Chunk>> = Vec::new();
         let mut cur_ranges: Vec<Option<(u64, u64)>> = Vec::new();
 
         let flush = |tasks: &mut Vec<MultiSiteTask>,
                      meta: &ContigMeta,
-                     cur_targets: &mut Vec<(usize, usize)>,
-                     cur_queries: &mut Vec<(Position, Position)>,
+                     cur_targets: &mut Vec<MultiTarget>,
                      cur_chunks: &mut Vec<Vec<Chunk>>,
                      cur_ranges: &[Option<(u64, u64)>]| {
             if cur_targets.is_empty() {
                 return;
             }
             let targets = std::mem::take(cur_targets);
-            let mut queries = std::mem::take(cur_queries);
-            queries.sort_unstable();
-            queries.dedup();
-            let max_target_end = targets.iter().map(|&(_, e)| e).max().unwrap_or(1);
+            let max_target_end = targets.iter().map(|t| t.end).max().unwrap_or(1);
             let mut per_bam = Vec::with_capacity(num_bams);
             let mut total_bytes = 0u64;
             for ((&tid_opt, raw_c), &range_opt) in meta
@@ -1721,7 +1766,6 @@ impl MultiBamReader {
                 task_index: tasks.len(),
                 reference_name: meta.reference_name.clone(),
                 targets,
-                queries,
                 max_target_end,
                 per_bam,
                 estimated_comp_bytes: total_bytes.max(1),
@@ -1775,7 +1819,6 @@ impl MultiBamReader {
                         &mut tasks,
                         &contig_meta[prev_c],
                         &mut cur_targets,
-                        &mut cur_queries,
                         &mut cur_chunks,
                         &cur_ranges,
                     );
@@ -1783,12 +1826,10 @@ impl MultiBamReader {
                 cur_contig = Some(tile.contig_idx);
                 cur_empty = tile_empty;
                 cur_targets = tile.targets;
-                cur_queries = vec![tile.query];
                 cur_chunks = tile.per_bam_chunks;
                 cur_ranges = tile.per_bam_ranges;
             } else {
                 cur_targets.extend(tile.targets);
-                cur_queries.push(tile.query);
                 for b in 0..num_bams {
                     cur_chunks[b].extend(tile.per_bam_chunks[b].iter().copied());
                     cur_ranges[b] = match (cur_ranges[b], tile.per_bam_ranges[b]) {
@@ -1805,7 +1846,6 @@ impl MultiBamReader {
                 &mut tasks,
                 &contig_meta[prev_c],
                 &mut cur_targets,
-                &mut cur_queries,
                 &mut cur_chunks,
                 &cur_ranges,
             );
@@ -1815,13 +1855,31 @@ impl MultiBamReader {
     }
 }
 
+/// A target of a multi-BAM site task: a 1-based inclusive interval that is (a piece of) one fetch.
+#[derive(Clone, Copy, Debug)]
+struct MultiTarget {
+    start: usize,
+    end: usize,
+    /// For a piece of a long site that the planner split: the start of the whole site, which lies
+    /// before `start` (every piece after the first of the site).
+    fetch_start: Option<usize>,
+}
+
+impl MultiTarget {
+    fn new(start: usize, end: usize) -> Self {
+        Self {
+            start,
+            end,
+            fetch_start: None,
+        }
+    }
+}
+
 struct MultiSiteTask {
     task_index: usize,
     reference_name: BString,
-    targets: Vec<(usize, usize)>,
-    /// Sorted, deduplicated 1-based inclusive intervals whose index queries make up every BAM's
-    /// `per_bam[..].bgzf_chunks` (see `SampleState::begin_task`).
-    queries: Vec<(Position, Position)>,
+    /// Sorted by start.
+    targets: Vec<MultiTarget>,
     max_target_end: usize,
     per_bam: Vec<PerBamWindow>,
     estimated_comp_bytes: u64,
@@ -1874,36 +1932,30 @@ impl BamPeekCursor {
     }
 }
 
-/// Stream of a restarted sample (see [`SampleState::restart_once`]).
-struct SampleRestart {
-    /// 0-based start of the look-back leaf; `0` means an exact stream from the contig's start.
-    l: u64,
-    /// End (exclusive, 0-based) of the look-back's complete range `[l + 1, e)`.
-    e: u64,
-    chunks: Vec<Chunk>,
-}
-
 /// Everything one sample (BAM) of a multi-BAM pileup carries through a task: the lazy stream
-/// cursor, its own `htslib` read admission and, after a certificate failure, its restarted stream.
+/// cursor, its own per-fetch `htslib` read admission and, after a certificate failure, its
+/// restarted stream.
 ///
 /// A sample is checked and restarted on its own: the other samples keep their streams.
 struct SampleState {
     cursor: BamPeekCursor,
-    admission: Admission,
-    restart: Option<SampleRestart>,
-    /// Complete-start intervals of the task's own chunks (see [`Self::begin_task`]).
-    ivs: Vec<(u64, u64)>,
-    scratch: Vec<(u64, u64)>,
+    fa: FetchAdmission,
+    /// The sample's restarted stream, after a certificate failure.
+    restart: Option<Vec<Chunk>>,
+    /// 0-based start of the index leaf (of this BAM's own index) the current stream begins at.
+    leaf: u64,
+    /// First leaf at which the stream holds every read of the task's first fetch region.
+    l1: u64,
 }
 
 impl Default for SampleState {
     fn default() -> Self {
         Self {
             cursor: BamPeekCursor::default(),
-            admission: Admission::new(PileupConfig::default().max_depth),
+            fa: FetchAdmission::new(),
             restart: None,
-            ivs: Vec::new(),
-            scratch: Vec::new(),
+            leaf: 0,
+            l1: 0,
         }
     }
 }
@@ -1915,48 +1967,48 @@ struct TaskView<'a> {
     per_bam: &'a [PerBamWindow],
     /// Per sample: index and stats needed to restart its stream.
     ctxs: &'a [AdmitCtx<'a>],
-    /// 1-based inclusive intervals whose index queries make up every sample's chunks.
-    queries: &'a [(Position, Position)],
-    /// Last position any stream of the task is read up to (end of a restart's contig-start query).
-    task_end: Position,
+    /// The pieces of the task's fetch regions that are emitted.
+    pieces: &'a [Piece],
+    /// Last position any stream of the task is read up to.
+    max_end: usize,
+    /// End of the last piece of the first fetch region: a restart's look-back query reads up to
+    /// there.
+    first_end: usize,
 }
 
 impl SampleState {
     /// Resets the sample for a task on its contig `tid` (`None`: the BAM lacks the contig).
     ///
-    /// `queries` are the 1-based inclusive intervals whose index queries produced the sample's
-    /// chunks. For each, the stream holds every read that overlaps the leaf-widened interval, so
-    /// the read starts in `[leaf_floor(a - 1) + 1, leaf_end(b - 1))` (of this BAM's own index) are
-    /// complete: [`Admission`] decides them exactly and reports the others as unknown.
+    /// `stream_start` is the 1-based position at which the index query behind the sample's chunks
+    /// starts (the fetch start of a window, the first target of a site task). The stream holds
+    /// every read that ends after the start of that position's leaf (of this BAM's own index), so
+    /// it holds every read of every fetch region that starts at or after the leaf; only the first
+    /// region can start before it, and then its admission is exact only for starts above the leaf
+    /// ([`FetchAdmission`]).
     fn begin_task(
         &mut self,
         tid: Option<usize>,
         ctx: &AdmitCtx<'_>,
-        queries: &[(Position, Position)],
+        stream_start: usize,
+        segs: &[Seg],
         max_depth: usize,
     ) {
         self.cursor.reset();
         self.restart = None;
-        self.admission.set_maxcnt(max_depth);
-        let Some(tid) = tid else {
-            self.ivs.clear();
-            self.admission.begin_contig(0, Complete::All);
+        let (Some(tid), Some(first)) = (tid, segs.first()) else {
+            self.leaf = 0;
+            self.l1 = 0;
+            self.fa.begin(0, &[], max_depth, None);
             return;
         };
-        self.ivs.clear();
-        for &(a, b) in queries {
-            let y = leaf_floor((a.get() - 1) as u64, ctx.min_shift);
-            let lo = if y == 0 { 0 } else { y + 1 };
-            self.ivs
-                .push((lo, leaf_end((b.get() - 1) as u64, ctx.min_shift)));
-        }
-        normalize_intervals(&mut self.ivs);
-        let complete = match (queries.len(), self.ivs.first()) {
-            // One query from the contig's first leaf: the stream starts at its first record.
-            (1, Some(&(0, _))) => Complete::All,
-            _ => Complete::Intervals(&self.ivs),
-        };
-        self.admission.begin_contig(tid, complete);
+        self.leaf = leaf_floor((stream_start - 1) as u64, ctx.min_shift);
+        self.l1 = leaf_floor((first.start - 1) as u64, ctx.min_shift);
+        self.fa.begin(
+            tid,
+            segs,
+            max_depth,
+            (self.leaf > self.l1).then_some(self.leaf + 1),
+        );
     }
 
     /// Admits every read of the stream whose start is `<= cur_pos` (and peeks the first one that
@@ -1973,23 +2025,16 @@ impl SampleState {
     ) -> io::Result<()> {
         let Self {
             cursor,
-            admission,
+            fa,
             restart,
             ..
         } = self;
-        let chunks: &[Chunk] = restart.as_ref().map_or(orig_chunks, |r| &r.chunks);
+        let chunks: &[Chunk] = restart.as_deref().unwrap_or(orig_chunks);
         if let Some((as_, span)) = cursor.peeked {
             if as_ > cur_pos {
                 return Ok(());
             }
-            admit_and_push(
-                admission,
-                engine,
-                cursor.peek_raw.as_bytes(),
-                as_,
-                span,
-                cur_pos,
-            )?;
+            admit_and_push(fa, engine, cursor.peek_raw.as_bytes(), as_, span, cur_pos)?;
             cursor.peeked = None;
         }
         if cursor.exhausted {
@@ -2050,7 +2095,7 @@ impl SampleState {
                     }
                     let span = read_ref_span(raw)?;
                     if align_start <= cur_pos {
-                        admit_and_push(admission, engine, raw, align_start, span, cur_pos)?;
+                        admit_and_push(fa, engine, raw, align_start, span, cur_pos)?;
                         return Ok(ControlFlow::Continue(()));
                     }
                     peek_raw.copy_from_validated_slice(raw);
@@ -2074,13 +2119,13 @@ impl SampleState {
         Ok(())
     }
 
-    /// Restarts the stream of this sample until column `cur_pos` is certain (see
-    /// [`Admission::is_certain`]); stops early if the stream is cancelled.
+    /// Restarts the stream of this sample until column `cur_pos` of fetch region `seg` is certain
+    /// (see [`FetchAdmission::is_certain`]); stops early if the stream is cancelled.
     ///
     /// Each restart re-reads the sample from an earlier index leaf (4x longer look-back each time,
-    /// ending at the contig's first record, which is always exact) and replays the admission of
-    /// every read with a start `<= cur_pos`, so the engine holds exactly the kept reads that cover
-    /// `cur_pos`. Nothing is emitted; only this sample is touched.
+    /// at most to the leaf of the first region's start, which is complete) and replays the
+    /// admission of every read with a start `<= cur_pos`, so the engine holds exactly the kept
+    /// reads that cover `cur_pos`. Nothing is emitted; only this sample is touched.
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
@@ -2092,32 +2137,19 @@ impl SampleState {
         view: &TaskView<'_>,
         orig_chunks: &[Chunk],
         cur_pos: usize,
-        max_end: usize,
-        seg_end: Position,
+        seg: u32,
         engine: &mut PileupEngine,
     ) -> io::Result<()> {
-        let c0 = (cur_pos - 1) as u64;
-        while !self.admission.is_certain(c0) {
+        while !self.fa.is_certain(seg, cur_pos) {
             if self.cursor.cancelled {
                 return Ok(());
             }
-            self.restart_once(
-                stream,
-                tid,
-                ctx,
-                view,
-                orig_chunks,
-                cur_pos,
-                max_end,
-                seg_end,
-                engine,
-            )?;
+            self.restart_once(stream, tid, ctx, view, orig_chunks, cur_pos, engine)?;
         }
         Ok(())
     }
 
-    /// Mirrors the site-mode restart of the single-BAM pileup (`run_sites_with_restarts`); the
-    /// window mode is the case of a single query.
+    /// Mirrors the restart of the single-BAM pileup (`PileupEngine::run_task_passes`).
     #[allow(clippy::too_many_arguments)]
     fn restart_once(
         &mut self,
@@ -2127,113 +2159,72 @@ impl SampleState {
         view: &TaskView<'_>,
         orig_chunks: &[Chunk],
         cur_pos: usize,
-        max_end: usize,
-        seg_end: Position,
         engine: &mut PileupEngine,
     ) -> io::Result<()> {
         let shift = ctx.min_shift;
         let c0 = (cur_pos - 1) as u64;
-        // New stream start `l` (an index leaf start, 0-based).
-        let in_restart = self.restart.as_ref().filter(|r| r.l <= c0 && c0 < r.e);
-        let l = if let Some(r) = in_restart {
+        debug_assert!(self.leaf > self.l1, "a complete stream is always certain");
+        let back = if self.restart.is_some() {
             // Already restarted for this column: 4x longer look-back.
-            debug_assert!(r.l > 0, "an exact stream is always certain");
-            let dist = c0 - r.l;
-            leaf_floor(
-                c0.saturating_sub(dist.saturating_mul(4)).min(r.l - 1),
-                shift,
-            )
+            c0.saturating_sub(4u64.saturating_mul(c0.saturating_sub(self.leaf)))
         } else {
-            // Leaf start `y` of the query interval containing the column.
-            let y = view
-                .queries
-                .iter()
-                .filter_map(|&(a, b)| {
-                    let y = leaf_floor((a.get() - 1) as u64, shift);
-                    (y <= c0 && c0 < leaf_end((b.get() - 1) as u64, shift)).then_some(y)
-                })
-                .max()
-                .unwrap_or_else(|| leaf_floor(c0, shift));
-            if y == 0 {
-                0
-            } else {
-                // Strictly before the query leaf and before the first undecided read that covers
-                // the column, so that read becomes a complete start of the new stream.
-                let first_unknown = self.admission.first_unknown_start_covering(c0).unwrap_or(y);
-                leaf_floor(first_unknown.saturating_sub(1).min(y - 1), shift)
-            }
+            // Strictly before the query leaf and before the first undecided read, so that read
+            // becomes a complete start of the new stream.
+            self.fa
+                .unknown_min_start0()
+                .map_or(u64::MAX, |s| s.saturating_sub(1))
         };
-        let chunks = if l == 0 {
-            // Exact fallback: a contiguous stream from the contig's first record.
-            query_index_fast(
-                ctx.index,
-                tid,
-                Position::MIN,
-                view.task_end,
-                ctx.exclude_unmapped,
-            )?
-        } else {
-            // The look-back query up to the end of the current segment (target / window), plus the
-            // task's original chunks (from the look-back's first record on) which cover the rest.
-            let mut chunks = query_index_fast(
-                ctx.index,
-                tid,
-                pos_or_err(l as usize + 1)?,
-                seg_end,
-                ctx.exclude_unmapped,
-            )?;
-            let first = chunks.iter().map(|c| c.start()).min();
-            for c in orig_chunks {
-                match first {
-                    Some(f) if c.end() <= f => {}
-                    Some(f) => chunks.push(Chunk::new(c.start().max(f), c.end())),
-                    None => chunks.push(*c),
-                }
+        self.leaf = leaf_floor(back.min(self.leaf - 1), shift).max(self.l1);
+        // The look-back query up to the end of the first region's pieces, plus the task's
+        // original chunks (from the look-back's first record on) which cover the rest.
+        let mut chunks = query_index_fast(
+            ctx.index,
+            tid,
+            pos_or_err(self.leaf as usize + 1)?,
+            pos_or_err(view.first_end)?,
+            ctx.exclude_unmapped,
+        )?;
+        let first = chunks.iter().map(|c| c.start()).min();
+        for c in orig_chunks {
+            match first {
+                Some(f) if c.end() <= f => {}
+                Some(f) => chunks.push(Chunk::new(c.start().max(f), c.end())),
+                None => chunks.push(*c),
             }
-            merge_bgzf_chunks(chunks, 0)
-        };
-        let e = leaf_end((seg_end.get() - 1) as u64, shift);
-        self.scratch.clear();
-        if l > 0 {
-            self.scratch.push((l + 1, e));
-            for &(lo, hi) in &self.ivs {
-                if hi > l + 1 {
-                    self.scratch.push((lo.max(l + 1), hi));
-                }
-            }
-            normalize_intervals(&mut self.scratch);
         }
+        let chunks = merge_bgzf_chunks(chunks, 0);
         if let Some(stats) = ctx.stats {
             stats.add_pileup_restart(sum_chunk_comp_bytes(&chunks));
         }
-        self.restart = Some(SampleRestart { l, e, chunks });
+        self.restart = Some(chunks);
         engine.clear_active();
         self.cursor.reset();
-        self.admission.begin_contig(
-            tid,
-            if l == 0 {
-                Complete::All
-            } else {
-                Complete::Intervals(&self.scratch)
-            },
-        );
-        self.pump(stream, Some(tid), orig_chunks, cur_pos, max_end, engine)
+        self.fa
+            .reset((self.leaf > self.l1).then_some(self.leaf + 1));
+        self.pump(
+            stream,
+            Some(tid),
+            orig_chunks,
+            cur_pos,
+            view.max_end,
+            engine,
+        )
     }
 }
 
 /// Admits the read (`span` = reference span of its effective CIGAR) in file order and, if it is
-/// kept and reaches `cur_pos`, pushes it to `engine` with its cursor initialised at `cur_pos`.
+/// kept for at least one fetch region and reaches `cur_pos`, pushes it to `engine` with its
+/// cursor initialised at `cur_pos`.
 #[inline(always)]
 fn admit_and_push(
-    admission: &mut Admission,
+    fa: &mut FetchAdmission,
     engine: &mut PileupEngine,
     raw: &[u8],
     align_start: usize,
     span: u64,
     cur_pos: usize,
 ) -> io::Result<()> {
-    let start0 = (align_start - 1) as u64;
-    if admission.admit(start0, start0 + span) == Verdict::Keep && span > 0 {
+    if fa.admit(align_start, span) {
         let align_end = align_start.checked_add(span as usize - 1).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -2241,34 +2232,35 @@ fn admit_and_push(
             )
         })?;
         if align_end >= cur_pos {
-            engine.push_admitted(raw, align_start, align_end, cur_pos.max(align_start))?;
+            engine.push_admitted(
+                raw,
+                align_start,
+                align_end,
+                cur_pos.max(align_start),
+                &fa.not_kept,
+            )?;
         }
     }
     Ok(())
 }
 
-/// Advances all samples over `[range_start, range_end]` column by column.
+/// Advances all samples over the columns of `piece` one by one.
 ///
 /// Per column and sample: (1) every read that starts at or before the column is admitted (reads
 /// are admitted in file order, exactly when the column reaches their start); (2) the sample's
-/// `max_depth` certificate is checked for the column (`Admission::is_certain`: cheap, a few
+/// `max_depth` certificate is checked for the column (`FetchAdmission::is_certain`: cheap, a few
 /// compares, so it is done for every visited column rather than tracking when it can change) and,
 /// if it fails, only this sample's stream is restarted from further back; (3) the sample's column
-/// is stepped. `seg_end` is the end of the current segment (window fetch end / target end): the
-/// look-back query of a restart reads up to there.
+/// is stepped, leaving out the reads that were not kept for the piece's fetch region.
 ///
 /// Returns `false` if cancellation cut a sample's stream short: the columns emitted before are
 /// exact, but none is emitted from reads admitted so far only.
-#[allow(clippy::too_many_arguments)]
 fn step_multi_pileup_interval<F>(
     view: &TaskView<'_>,
     streams: &mut [BlockStream],
     engines: &mut [PileupEngine],
     samples: &mut [SampleState],
-    range_start: usize,
-    range_end: usize,
-    max_end: usize,
-    seg_end: Position,
+    piece: Piece,
     config: PileupConfig,
     mut on_column: F,
 ) -> io::Result<bool>
@@ -2277,7 +2269,8 @@ where
 {
     let num_bams = streams.len();
     let per_bam = view.per_bam;
-    let mut cur_pos = range_start;
+    let (range_end, max_end) = (piece.end, view.max_end);
+    let mut cur_pos = piece.start;
     while cur_pos <= range_end {
         let mut any_active = false;
         let mut any_entries = false;
@@ -2297,7 +2290,7 @@ where
                     return Ok(false);
                 }
             }
-            if !sample.admission.is_certain((cur_pos - 1) as u64)
+            if !sample.fa.is_certain(piece.seg, cur_pos)
                 && let Some(tid) = per_bam[i].reference_sequence_id
             {
                 sample.restart_until_certain(
@@ -2307,15 +2300,14 @@ where
                     view,
                     &per_bam[i].bgzf_chunks,
                     cur_pos,
-                    max_end,
-                    seg_end,
+                    piece.seg,
                     engine,
                 )?;
                 if sample.cursor.cancelled {
                     return Ok(false);
                 }
             }
-            if engine.step_pos(cur_pos, config.min_base_quality)? {
+            if engine.step_pos(cur_pos, config.min_base_quality, piece.seg)? {
                 any_entries = true;
             }
             if engine.has_active() {
@@ -2349,9 +2341,84 @@ where
     Ok(true)
 }
 
+/// Runs the pieces of one task (see [`step_multi_pileup_interval`]); the engines keep the reads
+/// that are active between pieces.
+#[allow(clippy::too_many_arguments)]
+fn run_multi_pieces<F>(
+    view: &TaskView<'_>,
+    streams: &mut [BlockStream],
+    engines: &mut [PileupEngine],
+    samples: &mut [SampleState],
+    config: PileupConfig,
+    mut on_column: F,
+) -> io::Result<bool>
+where
+    F: FnMut(MultiPileupColumn<'_>) -> io::Result<()>,
+{
+    let mut complete = true;
+    for &piece in view.pieces {
+        for engine in engines.iter_mut() {
+            if engine.has_active() {
+                engine.prune_expired(piece.start);
+            }
+        }
+        complete = step_multi_pileup_interval(
+            view,
+            streams,
+            engines,
+            samples,
+            piece,
+            config,
+            &mut on_column,
+        )?;
+        if !complete {
+            break;
+        }
+    }
+    for engine in engines.iter_mut() {
+        engine.clear_active();
+    }
+    Ok(complete)
+}
+
+/// The fetch regions of a window and the pieces of them it emits (see
+/// `PileupEngine::run_window`).
+fn window_pieces(
+    segs: &[Seg],
+    emit_start: usize,
+    emit_end: usize,
+    out_segs: &mut Vec<Seg>,
+    pieces: &mut Vec<Piece>,
+) {
+    for s in segs {
+        let (start, end) = (s.start.max(emit_start), s.end.min(emit_end));
+        if start <= end {
+            pieces.push(Piece {
+                start,
+                end,
+                seg: out_segs.len() as u32,
+            });
+            out_segs.push(*s);
+        }
+    }
+    if out_segs.is_empty() {
+        // Not planned by the pileup planner: the emit interval is one fetch.
+        out_segs.push(Seg {
+            start: emit_start,
+            end: emit_end,
+        });
+        pieces.push(Piece {
+            start: emit_start,
+            end: emit_end,
+            seg: 0,
+        });
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_multi_pileup_window_into<T, F>(
     task: &MultiWindowTask,
+    window_segs: &[Seg],
     ctxs: &[AdmitCtx<'_>],
     streams: &mut [BlockStream],
     engines: &mut [PileupEngine],
@@ -2366,44 +2433,37 @@ where
     let num_bams = streams.len();
     let (start, end) = task.emit_range();
     let fetch_start = task.fetch_interval.start().unwrap_or(Position::MIN);
-    let fetch_end = task.fetch_interval.end().unwrap_or(Position::MAX);
-    // The chunks of every BAM are the index query of the fetch interval.
-    let queries = [(fetch_start, fetch_end)];
+    let mut segs = Vec::new();
+    let mut pieces = Vec::new();
+    window_pieces(window_segs, start, end, &mut segs, &mut pieces);
     for i in 0..num_bams {
         engines[i].clear_active();
+        // The chunks of every BAM are the index query of the fetch interval.
         samples[i].begin_task(
             task.per_bam[i].reference_sequence_id,
             &ctxs[i],
-            &queries,
+            fetch_start.get(),
+            &segs,
             config.max_depth,
         );
     }
+    let first_end = pieces
+        .iter()
+        .take_while(|p| p.seg == 0)
+        .map(|p| p.end)
+        .max()
+        .unwrap_or(end);
     let view = TaskView {
         reference_name: task.reference_name.as_ref(),
         per_bam: &task.per_bam,
         ctxs,
-        queries: &queries,
-        task_end: fetch_end,
+        pieces: &pieces,
+        max_end: end,
+        first_end,
     };
-
-    let complete = step_multi_pileup_interval(
-        &view,
-        streams,
-        engines,
-        samples,
-        start,
-        end,
-        end,
-        fetch_end,
-        config,
-        |col| f(acc, task, col),
-    )?;
-
-    for engine in engines.iter_mut() {
-        engine.clear_active();
-    }
-
-    Ok(complete)
+    run_multi_pieces(&view, streams, engines, samples, config, |col| {
+        f(acc, task, col)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2421,58 +2481,57 @@ where
     F: Fn(&mut T, MultiPileupColumn<'_>) -> io::Result<()>,
 {
     let num_bams = streams.len();
-    if task.targets.is_empty() {
+    let Some(first) = task.targets.first() else {
         return Ok(true);
+    };
+    // Every target is a fetch of its own; a piece after the first of a split site continues the
+    // fetch of the previous piece (see `PileupEngine::run_region_task_sites`).
+    let mut segs: Vec<Seg> = Vec::with_capacity(task.targets.len());
+    let mut pieces: Vec<Piece> = Vec::with_capacity(task.targets.len());
+    for (i, t) in task.targets.iter().enumerate() {
+        match t.fetch_start {
+            Some(_) if i > 0 => {
+                debug_assert_eq!(pieces[i - 1].end + 1, t.start);
+                if let Some(seg) = segs.last_mut() {
+                    seg.end = t.end;
+                }
+            }
+            fetch_start => segs.push(Seg {
+                start: fetch_start.unwrap_or(t.start),
+                end: t.end,
+            }),
+        }
+        pieces.push(Piece {
+            start: t.start,
+            end: t.end,
+            seg: (segs.len() - 1) as u32,
+        });
     }
-    let max_end = task.max_target_end;
-    let task_end = pos_or_err(max_end)?;
-
     for i in 0..num_bams {
         engines[i].clear_active();
         samples[i].begin_task(
             task.per_bam[i].reference_sequence_id,
             &ctxs[i],
-            &task.queries,
+            first.start,
+            &segs,
             config.max_depth,
         );
     }
+    let first_end = pieces
+        .iter()
+        .take_while(|p| p.seg == 0)
+        .map(|p| p.end)
+        .max()
+        .unwrap_or(first.end);
     let view = TaskView {
         reference_name: task.reference_name.as_ref(),
         per_bam: &task.per_bam,
         ctxs,
-        queries: &task.queries,
-        task_end,
+        pieces: &pieces,
+        max_end: task.max_target_end,
+        first_end,
     };
-
-    let mut complete = true;
-    for &(t_start, t_end) in &task.targets {
-        for engine in engines.iter_mut() {
-            if engine.has_active() {
-                engine.prune_expired(t_start);
-            }
-        }
-        complete = step_multi_pileup_interval(
-            &view,
-            streams,
-            engines,
-            samples,
-            t_start,
-            t_end,
-            max_end,
-            pos_or_err(t_end)?,
-            config,
-            |col| f(acc, col),
-        )?;
-        if !complete {
-            break;
-        }
-    }
-
-    for engine in engines.iter_mut() {
-        engine.clear_active();
-    }
-
-    Ok(complete)
+    run_multi_pieces(&view, streams, engines, samples, config, |col| f(acc, col))
 }
 
 /// Synchronized per-base pileup column across all BAM samples in a [`MultiBamReader`] (`mpileup`).

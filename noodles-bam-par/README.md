@@ -256,8 +256,9 @@ let columns = reader
     .map(|col| Ok((col.pos(), col.depth())))?;
 ```
 
-`PileupConfig::max_depth` follows htslib's rule exactly, so a column can be deeper than
-`max_depth` (see `PileupConfig`). `par_depth` applies no `max_depth` and no base-quality filter.
+`PileupConfig::max_depth` follows `rust-htslib` and `pysam` (`fetch(region)` + `pileup()` with
+`set_max_depth`) for each region or site, so a column can be deeper than `max_depth` (see
+`PileupConfig`). `par_depth` applies no `max_depth` and no base-quality filter.
 
 Which pileup API:
 

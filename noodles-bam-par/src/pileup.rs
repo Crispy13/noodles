@@ -9,7 +9,7 @@ use noodles_sam::alignment::record::{Flags, MappingQuality};
 
 use crate::{
     RawRecord,
-    admission::{Admission, Complete, Verdict},
+    admission::{FetchAdmission, Seg},
     aux::{AuxValueRef, find_aux_float, find_aux_int, find_aux_raw, find_aux_str},
     block_stream::BlockStream,
     ext::{
@@ -17,8 +17,8 @@ use crate::{
         effective_cigar, effective_ref_span,
     },
     planner::{
-        RegionTask, TargetRegion, WindowTask, leaf_end, leaf_floor, leaf_min_shift,
-        merge_bgzf_chunks, pos_or_err, query_index_fast, sum_chunk_comp_bytes,
+        RegionTask, WindowTask, leaf_floor, leaf_min_shift, merge_bgzf_chunks, pos_or_err,
+        query_index_fast, sum_chunk_comp_bytes,
     },
     progress::Progress,
     raw_record::RawRecord as RawRecordExt,
@@ -120,8 +120,9 @@ fn decode_bam_base_at(raw_bytes: &[u8], seq_start: usize, idx: usize) -> u8 {
 /// or to the `par_pileup_*` methods.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PileupConfig {
-    /// `htslib`'s `bam_plp_set_maxcnt` (default: `8_000`, matching `samtools`/`pysam`), reproduced
-    /// **exactly** by every pileup API: the single-BAM window mode
+    /// `htslib`'s `bam_plp_set_maxcnt` (default: `8_000`, matching `samtools`/`pysam`), applied
+    /// the way `rust-htslib` and `pysam` apply it: `fetch(region)`, then `pileup()` with
+    /// `set_max_depth`. It is the same in every pileup API: the single-BAM window mode
     /// ([`ParallelReader::pileup`](crate::ParallelReader::pileup),
     /// [`ParallelReader::pileup_regions`](crate::ParallelReader::pileup_regions),
     /// [`ParallelReader::par_pileup_windows`](crate::ParallelReader::par_pileup_windows) and the
@@ -131,14 +132,15 @@ pub struct PileupConfig {
     /// the multi-BAM pileups ([`MultiBamReader`](crate::MultiBamReader)), where it applies to
     /// every sample (BAM) on its own.
     ///
-    /// Every column equals what an `htslib` `bam_plp` iterator over the whole contig yields for
-    /// that column (for a [`MultiBamReader`](crate::MultiBamReader): for that sample's BAM alone):
-    /// reads are admitted in file order (after the reader's
-    /// [`RecordFilter`](crate::RecordFilter)). The first read at each start position is always
-    /// kept. A later read at the same start position `P` is dropped when at least `max_depth`
-    /// kept reads have an exclusive end `>= P`, that is kept reads that still cover `P` and kept
-    /// reads whose last base is the one just before `P` (`htslib` only removes reads that end
-    /// before `P - 1` when it emits a column). Consequently:
+    /// Each region you pass (each site, for the `par_pileup_sites*` methods) is one `fetch`.
+    /// Admission runs only over the reads `fetch` returns for it: the mapped reads that pass the
+    /// reader's [`RecordFilter`](crate::RecordFilter) and touch the region, in file order. A
+    /// read that does not touch the region never counts, however deep the pile it belongs to.
+    /// The first read at each start position is always kept. A later read at the same start
+    /// position `P` is dropped when at least `max_depth` kept reads have an exclusive end `>= P`,
+    /// that is kept reads that still cover `P` and kept reads whose last base is the one just
+    /// before `P` (`htslib` only removes reads that end before `P - 1` when it emits a column).
+    /// Consequently:
     ///
     /// * the depth of a column **can exceed `max_depth`** (a deep pile of reads starting at
     ///   different positions is not truncated); `max_depth` bounds how many reads are admitted per
@@ -149,14 +151,19 @@ pub struct PileupConfig {
     /// * `max_depth >= i32::MAX` (including `usize::MAX`) means unlimited;
     /// * reads with the `UNMAPPED` flag are skipped before admission, even if they are placed, so
     ///   they never count and never appear in a column;
-    /// * results do not depend on regions or sites, window or task boundaries,
+    /// * overlapping or identical regions (or sites) are merged into one fetch, so each column is
+    ///   reported once; regions that only touch, such as `1-1000` and `1001-2000`, are separate
+    ///   fetches, and a read that spans both is admitted in each on its own. Without regions
+    ///   every contig is one fetch;
+    /// * results depend on the regions you pass, not on window or task boundaries,
     ///   [`PlanConfig`](crate::PlanConfig) settings, thread count or [`IoMode`](crate::IoMode).
-    ///   When the index stream of a window or site task cannot decide a read's admission, the
-    ///   task (for a [`MultiBamReader`](crate::MultiBamReader): only the affected sample's
-    ///   stream) is transparently re-read from further back (see
-    ///   [`Progress::pileup_restarts`](crate::Progress::pileup_restarts), counted in the
-    ///   [`Progress`] of the reader whose stream was re-read); columns are
-    ///   emitted exactly once either way.
+    ///   When the index stream of a window inside a large region cannot decide a read's
+    ///   admission, the window (for a [`MultiBamReader`](crate::MultiBamReader): only the
+    ///   affected sample's stream) is transparently re-read from further back, at most to the
+    ///   start of its region (see [`Progress::pileup_restarts`](crate::Progress::pileup_restarts),
+    ///   counted in the [`Progress`] of the reader whose stream was re-read); columns are
+    ///   emitted exactly once either way. Sites need this only when a site is longer than an
+    ///   index leaf and split across tasks.
     pub max_depth: usize,
     /// Minimum Phred base quality required for aligned bases (`M`/`=`/`X`): a base with a quality
     /// below it is left out of the column (default: `0`, no filtering). A missing quality
@@ -1435,16 +1442,14 @@ impl<'a> AdmitCtx<'a> {
     }
 }
 
-/// Outcome of one pass over a window stream.
+/// Outcome of one pass over a task stream.
 enum PassEnd {
     Done,
     /// The stream was cut short by cancellation: only the columns emitted so far are final.
     Cancelled,
-    /// Column `resume_pos` (1-based) is not certain with this stream; nothing at or after it was
+    /// The next column to emit is not certain with this stream; nothing at or after it was
     /// emitted.
-    Uncertain {
-        resume_pos: usize,
-    },
+    Uncertain,
 }
 
 pub(crate) struct PileupEngine {
@@ -1452,40 +1457,29 @@ pub(crate) struct PileupEngine {
     slab: Vec<u8>,
     live_bytes: usize,
     entries: Vec<SegmentEntry>,
-    /// `htslib` read admission; fully reset by `begin_contig` at the start of every pass, so no
+    /// Per-fetch-region `htslib` read admission; fully reset at the start of every pass, so no
     /// state survives between tasks.
-    admission: Admission,
-    /// Site mode scratch: sorted disjoint complete-start intervals of the current task.
-    site_ivs: Vec<(u64, u64)>,
+    fa: FetchAdmission,
+    /// Records `[len, region ids...]`: the fetch regions a read was *not* kept for, whose columns
+    /// must leave it out. Cleared when no read is active.
+    drops: Vec<u32>,
+    /// Empty (the common case: no active read has a drop record), otherwise parallel to `active`:
+    /// `0` for a read that is part of every column it covers, else `1 +` the offset of its record
+    /// in `drops`.
+    drop_refs: Vec<u32>,
+    /// Scratch of the task being run: its fetch regions and the pieces (parts of regions) whose
+    /// columns are emitted.
+    segs: Vec<Seg>,
+    pieces: Vec<Piece>,
 }
 
-/// Stream of a restarted site task pass.
-struct SiteRestart {
-    /// 0-based start of the look-back leaf; `0` means an exact stream from the contig's start.
-    l: u64,
-    /// End (exclusive, 0-based) of the look-back's complete range `[l + 1, e)`.
-    e: u64,
-    chunks: Vec<Chunk>,
-    /// Complete-start intervals of the stream (unused when `l == 0`).
-    ivs: Vec<(u64, u64)>,
-}
-
-/// Sorts `ivs` and merges intervals that overlap or touch with at most one start between them:
-/// when one query ends exactly where the next query's leaf begins, the start at that boundary is
-/// complete as well (reads that end there overlap the first query's last leaf).
-pub(crate) fn normalize_intervals(ivs: &mut Vec<(u64, u64)>) {
-    ivs.sort_unstable();
-    let mut w = 0usize;
-    for r in 1..ivs.len() {
-        let (lo, hi) = ivs[r];
-        if lo <= ivs[w].1.saturating_add(1) {
-            ivs[w].1 = ivs[w].1.max(hi);
-        } else {
-            w += 1;
-            ivs[w] = (lo, hi);
-        }
-    }
-    ivs.truncate(w + 1);
+/// A part of a fetch region whose columns a task emits (1-based inclusive).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Piece {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    /// Index of the fetch region the piece belongs to.
+    pub(crate) seg: u32,
 }
 
 /// Reference span of `raw`'s effective (CG-resolved) CIGAR, as `bam_cigar2rlen` computes it.
@@ -1515,6 +1509,14 @@ pub(crate) fn read_ref_span(raw: &[u8]) -> io::Result<u64> {
     effective_ref_span(raw)
 }
 
+/// Whether region `seg` is in the drop record `drop_ref` of `drops` (ids are ascending).
+#[inline(never)]
+fn drop_list_has(drops: &[u32], drop_ref: u32, seg: u32) -> bool {
+    let at = drop_ref as usize - 1;
+    let len = drops[at] as usize;
+    drops[at + 1..at + 1 + len].binary_search(&seg).is_ok()
+}
+
 impl PileupEngine {
     pub(crate) fn new() -> Self {
         Self {
@@ -1522,8 +1524,11 @@ impl PileupEngine {
             slab: Vec::new(),
             live_bytes: 0,
             entries: Vec::new(),
-            admission: Admission::new(PileupConfig::default().max_depth),
-            site_ivs: Vec::new(),
+            fa: FetchAdmission::new(),
+            drops: Vec::new(),
+            drop_refs: Vec::new(),
+            segs: Vec::new(),
+            pieces: Vec::new(),
         }
     }
 
@@ -1560,6 +1565,7 @@ impl PileupEngine {
         if self.active.is_empty() {
             self.slab.clear();
             self.live_bytes = 0;
+            self.clear_drops();
         } else if (self.slab.len() >= SLAB_COMPACT_THRESHOLD
             && self.live_bytes.saturating_mul(2) < self.slab.len())
             || self.slab.len().saturating_add(framed_len) > u32::MAX as usize
@@ -1583,12 +1589,16 @@ impl PileupEngine {
 
     #[inline]
     pub(crate) fn prune_expired(&mut self, cur_pos: usize) {
+        let has_drops = !self.drop_refs.is_empty();
         let mut write_idx = 0usize;
         for read_idx in 0..self.active.len() {
             let cur = self.active[read_idx];
             if cur_pos <= cur.align_end as usize {
                 if write_idx != read_idx {
                     self.active[write_idx] = cur;
+                    if has_drops {
+                        self.drop_refs[write_idx] = self.drop_refs[read_idx];
+                    }
                 }
                 write_idx += 1;
             } else {
@@ -1596,10 +1606,20 @@ impl PileupEngine {
             }
         }
         self.active.truncate(write_idx);
+        if has_drops {
+            self.drop_refs.truncate(write_idx);
+        }
         if self.active.is_empty() {
             self.slab.clear();
             self.live_bytes = 0;
+            self.clear_drops();
         }
+    }
+
+    #[inline]
+    fn clear_drops(&mut self) {
+        self.drops.clear();
+        self.drop_refs.clear();
     }
 
     #[inline]
@@ -1784,12 +1804,65 @@ impl PileupEngine {
         self.push_multi_op_raw(raw, align_start, align_end, target_pos, l_read_name, eff)
     }
 
+    /// Steps every active read to column `pos` (1-based) of fetch region `seg` and collects the
+    /// segments of the reads that were kept for that region.
     #[inline]
-    pub(crate) fn step_pos(&mut self, pos: usize, min_base_quality: u8) -> io::Result<bool> {
+    pub(crate) fn step_pos(
+        &mut self,
+        pos: usize,
+        min_base_quality: u8,
+        seg: u32,
+    ) -> io::Result<bool> {
         self.entries.clear();
         if self.active.is_empty() {
             return Ok(false);
         }
+        if !self.drop_refs.is_empty() {
+            return self.step_pos_dropping(pos, min_base_quality, seg);
+        }
+        self.entries.reserve(self.active.len());
+        let pos_u32 = pos as u32;
+        let mut write_idx = 0usize;
+        let mut expired_bytes = 0usize;
+        {
+            // Disjoint borrows of the fields keep the loop free of reloads through `self`.
+            let active = &mut self.active[..];
+            let slab = &self.slab[..];
+            let entries = &mut self.entries;
+            for read_idx in 0..active.len() {
+                let cur = &mut active[read_idx];
+                if pos_u32 > cur.align_end {
+                    expired_bytes += (cur.raw_len as usize) + 4;
+                    continue;
+                }
+                let maybe_entry = cur.segment_at(slab, pos_u32, min_base_quality)?;
+                if write_idx != read_idx {
+                    active[write_idx] = active[read_idx];
+                }
+                if let Some(entry) = maybe_entry {
+                    entries.push(entry);
+                }
+                write_idx += 1;
+            }
+        }
+        self.live_bytes = self.live_bytes.saturating_sub(expired_bytes);
+        self.active.truncate(write_idx);
+        if self.active.is_empty() {
+            self.slab.clear();
+            self.live_bytes = 0;
+        }
+        Ok(!self.entries.is_empty())
+    }
+
+    /// [`Self::step_pos`] while some active read was not kept for every fetch region it covers.
+    #[inline(never)]
+    fn step_pos_dropping(
+        &mut self,
+        pos: usize,
+        min_base_quality: u8,
+        seg: u32,
+    ) -> io::Result<bool> {
+        debug_assert_eq!(self.drop_refs.len(), self.active.len());
         self.entries.reserve(self.active.len());
         let pos_u32 = pos as u32;
         let mut write_idx = 0usize;
@@ -1803,18 +1876,24 @@ impl PileupEngine {
                 }
                 cur.segment_at(&self.slab, pos_u32, min_base_quality)?
             };
+            let drop_ref = self.drop_refs[read_idx];
             if write_idx != read_idx {
                 self.active[write_idx] = self.active[read_idx];
+                self.drop_refs[write_idx] = drop_ref;
             }
-            if let Some(entry) = maybe_entry {
+            if let Some(entry) = maybe_entry
+                && (drop_ref == 0 || !drop_list_has(&self.drops, drop_ref, seg))
+            {
                 self.entries.push(entry);
             }
             write_idx += 1;
         }
         self.active.truncate(write_idx);
+        self.drop_refs.truncate(write_idx);
         if self.active.is_empty() {
             self.slab.clear();
             self.live_bytes = 0;
+            self.clear_drops();
         }
         Ok(!self.entries.is_empty())
     }
@@ -1834,12 +1913,15 @@ impl PileupEngine {
         self.entries.clear();
         self.slab.clear();
         self.live_bytes = 0;
+        self.clear_drops();
         if self.slab.capacity() > SLAB_MAX_RETAINED_CAP {
             self.slab.shrink_to(SLAB_COMPACT_THRESHOLD);
         }
     }
 
-    /// Pushes a read that [`Admission`] kept and that reaches `target_pos` (1-based).
+    /// Pushes a read that was kept for at least one fetch region and that reaches `target_pos`
+    /// (1-based). `not_kept` lists the fetch regions it was not kept for (usually none): their
+    /// columns leave it out.
     #[inline]
     pub(crate) fn push_admitted(
         &mut self,
@@ -1847,213 +1929,177 @@ impl PileupEngine {
         align_start: usize,
         align_end: usize,
         target_pos: usize,
+        not_kept: &[u32],
     ) -> io::Result<()> {
-        self.push_from_raw_slice(raw, align_start, align_end, target_pos)
+        let before = self.active.len();
+        if not_kept.is_empty() {
+            self.push_from_raw_slice(raw, align_start, align_end, target_pos)?;
+            if !self.drop_refs.is_empty() && self.active.len() > before {
+                self.drop_refs.push(0);
+            }
+            return Ok(());
+        }
+        self.push_from_raw_slice(raw, align_start, align_end, target_pos)?;
+        if self.active.len() > before {
+            self.drop_refs.resize(before, 0);
+            self.drop_refs.push(self.drops.len() as u32 + 1);
+            self.drops.push(not_kept.len() as u32);
+            self.drops.extend_from_slice(not_kept);
+        }
+        Ok(())
     }
 
-    /// Streams one window and emits its columns exactly as an `htslib` `bam_plp` iterator over
-    /// the whole contig would (`max_depth` admission, see [`PileupConfig::max_depth`]).
+    /// Streams one window and emits its columns exactly as `htslib` pileups of the fetched
+    /// regions do (`max_depth` admission per fetch, see [`PileupConfig::max_depth`]).
     ///
-    /// Every mapped read of the stream is admitted, whether or not it reaches the window; only
-    /// kept reads that cover the current column enter the active set. The stream starts at the
-    /// index leaf of `task.fetch_interval`, so reads at starts up to that leaf cannot be decided
-    /// ([`Verdict::Unknown`]). A column covered by such a read is not emitted from this pass:
-    /// the pass aborts and the window is re-run with a stream that starts further back (4x longer
-    /// look-back each time, ending at the contig's first record, which is always exact), emitting
-    /// only the columns not yet emitted. Restarts affect cost only, never the output.
+    /// `segs` are the fetch regions (1-based inclusive, sorted, disjoint) that intersect the emit
+    /// interval: the regions the caller asked for, with overlapping ones merged. They tile the
+    /// emit interval, because regions that only touch share a window but stay separate fetches.
+    /// Every mapped read of the stream that overlaps a region is admitted for it (a read that
+    /// overlaps several regions is admitted for each one independently), and the columns of a
+    /// region contain only the reads kept for it.
+    ///
+    /// The stream starts at the index leaf of `task.fetch_interval` and holds every read that
+    /// ends after that leaf's start. Every region that starts at or after the leaf therefore sees
+    /// all its reads and is decided exactly. Only the first region can start before the leaf: its
+    /// stream is then a suffix and reads at starts up to the leaf cannot be decided
+    /// (`Verdict::Unknown`). A column covered by such a read is not
+    /// emitted from this pass: the pass aborts and the window is re-run with a stream that starts
+    /// further back (4x longer look-back each time, at most to the leaf of the region's start,
+    /// where the stream is complete), emitting only the columns not yet emitted. Restarts affect
+    /// cost only, never the output.
     ///
     /// Returns `false` if cancellation cut the stream short: the columns emitted before are exact
     /// but the window is incomplete (never a column built from the reads admitted so far).
     pub(crate) fn run_window<F>(
         &mut self,
         task: &WindowTask,
+        segs: &[Seg],
         stream: &mut BlockStream,
         config: PileupConfig,
         ctx: &AdmitCtx<'_>,
-        mut on_column: F,
+        on_column: F,
     ) -> io::Result<bool>
     where
         F: FnMut(PileupColumn<'_>) -> io::Result<()>,
     {
         let (emit_start, emit_end) = task.emit_range();
-        let ref_id = task.reference_sequence_id;
-        let (fetch_start, fetch_end) = task.fetch_range();
-        self.admission.set_maxcnt(config.max_depth);
-
+        let (fetch_start, _) = task.fetch_range();
+        self.segs.clear();
+        self.pieces.clear();
+        for s in segs {
+            let (start, end) = (s.start.max(emit_start), s.end.min(emit_end));
+            if start <= end {
+                self.pieces.push(Piece {
+                    start,
+                    end,
+                    seg: self.segs.len() as u32,
+                });
+                self.segs.push(*s);
+            }
+        }
+        if self.segs.is_empty() {
+            // Not planned by the pileup planner: the emit interval is one fetch.
+            self.segs.push(Seg {
+                start: emit_start,
+                end: emit_end,
+            });
+            self.pieces.push(Piece {
+                start: emit_start,
+                end: emit_end,
+                seg: 0,
+            });
+        }
         // `task.bgzf_chunks` is the index query of `fetch_interval`; by leaf invariance it equals
         // the query of the leaf containing `fetch_start` (0-based `Yq`).
-        let mut leaf = leaf_floor((fetch_start - 1) as u64, ctx.min_shift);
-        let mut complete = if leaf == 0 {
-            Complete::All
-        } else {
-            Complete::From(leaf + 1)
-        };
-        let mut restart_chunks: Vec<Chunk> = Vec::new();
-        let mut restarted = false;
-        let mut resume = emit_start;
-        loop {
-            let chunks: &[Chunk] = if restarted {
-                &restart_chunks
-            } else {
-                &task.bgzf_chunks
-            };
-            let resume_pos = match self.run_window_pass(
-                ref_id,
-                emit_end,
-                stream,
-                chunks,
-                complete,
-                resume,
-                config,
-                &mut on_column,
-            )? {
-                PassEnd::Done => break,
-                PassEnd::Cancelled => {
-                    self.clear_active();
-                    return Ok(false);
-                }
-                PassEnd::Uncertain { resume_pos } => resume_pos,
-            };
-            if stream.is_cancelled() {
-                self.clear_active();
-                return Ok(false);
-            }
-            debug_assert!(resume_pos >= resume);
-            resume = resume_pos;
-            let resume0 = (resume_pos - 1) as u64;
-            let new_leaf = if restarted {
-                leaf_floor(
-                    resume0.saturating_sub(4u64.saturating_mul(resume0 - leaf)),
-                    ctx.min_shift,
-                )
-            } else {
-                // Strictly before the query leaf and before the first undecided read, so that read
-                // becomes a complete start of the new stream.
-                let first_unknown = self
-                    .admission
-                    .unknown_min_start0()
-                    .map_or(u64::MAX, |s| s.saturating_sub(1));
-                leaf_floor(first_unknown.min(leaf - 1), ctx.min_shift)
-            };
-            debug_assert!(new_leaf < leaf);
-            leaf = new_leaf;
-            complete = if leaf == 0 {
-                Complete::All
-            } else {
-                Complete::From(leaf + 1)
-            };
-            restart_chunks = query_index_fast(
-                ctx.index,
-                ref_id,
-                pos_or_err(leaf as usize + 1)?,
-                pos_or_err(fetch_end)?,
-                ctx.exclude_unmapped,
-            )?;
-            if let Some(stats) = ctx.stats {
-                stats.add_pileup_restart(sum_chunk_comp_bytes(&restart_chunks));
-            }
-            restarted = true;
-        }
-        self.clear_active();
-        Ok(true)
+        let stream_leaf = leaf_floor((fetch_start - 1) as u64, ctx.min_shift);
+        self.run_task(
+            task.reference_sequence_id,
+            stream_leaf,
+            &task.bgzf_chunks,
+            emit_end,
+            stream,
+            config,
+            ctx,
+            on_column,
+        )
     }
 
-    /// One pass over `chunks` (the whole stream is admitted; columns `< resume` are neither
-    /// stepped nor emitted).
-    #[allow(clippy::too_many_arguments)]
-    fn run_window_pass<F>(
-        &mut self,
-        ref_id: usize,
-        end: usize,
-        stream: &mut BlockStream,
-        chunks: &[Chunk],
-        complete: Complete<'_>,
-        resume: usize,
-        config: PileupConfig,
-        on_column: &mut F,
-    ) -> io::Result<PassEnd>
-    where
-        F: FnMut(PileupColumn<'_>) -> io::Result<()>,
-    {
-        self.clear_active();
-        self.admission.begin_contig(ref_id, complete);
-
-        let mut cur_pos = resume;
-        let mut uncertain: Option<usize> = None;
-        let end_plus_one = end.saturating_add(1);
-
-        let cancelled = stream_task_raw_bytes(stream, ref_id, end, chunks, |raw, align_start| {
-            // `bam_plp_push` skips unmapped reads before admission.
-            if raw[14] & 0x04 != 0 {
-                return Ok(true);
-            }
-            let flush_target = align_start.min(end_plus_one);
-            if cur_pos < flush_target {
-                // Every read with start <= column has been admitted (reads are start-sorted).
-                if !self.admission.is_certain((cur_pos - 1) as u64) {
-                    uncertain = Some(cur_pos);
-                    return Ok(false);
-                }
-                self.flush_until(ref_id, &mut cur_pos, flush_target, config, on_column)?;
-            }
-
-            let span = read_ref_span(raw)?;
-            let start0 = (align_start - 1) as u64;
-            if self.admission.admit(start0, start0 + span) == Verdict::Keep && span > 0 {
-                let align_end = align_start.saturating_add(span as usize - 1);
-                if align_end >= cur_pos {
-                    self.push_admitted(raw, align_start, align_end, cur_pos.max(align_start))?;
-                }
-            }
-            Ok(true)
-        })?;
-
-        if let Some(resume_pos) = uncertain {
-            self.clear_active();
-            return Ok(PassEnd::Uncertain { resume_pos });
-        }
-        if cancelled {
-            // The reads past the cut are missing: flushing now would emit too shallow columns.
-            self.clear_active();
-            return Ok(PassEnd::Cancelled);
-        }
-        if cur_pos < end_plus_one {
-            if !self.admission.is_certain((cur_pos - 1) as u64) {
-                self.clear_active();
-                return Ok(PassEnd::Uncertain {
-                    resume_pos: cur_pos,
-                });
-            }
-            self.flush_until(ref_id, &mut cur_pos, end_plus_one, config, on_column)?;
-        }
-        Ok(PassEnd::Done)
-    }
-
-    /// Streams one site task and emits the columns of its targets exactly as an `htslib`
-    /// `bam_plp` iterator over the whole contig would (`max_depth` admission, see
-    /// [`PileupConfig::max_depth`]).
+    /// Streams one site task and emits the columns of its targets exactly as `htslib` pileups of
+    /// the fetched regions do (`max_depth` admission per fetch, see [`PileupConfig::max_depth`]).
     ///
-    /// `queries` are the 1-based inclusive intervals whose index queries make up
-    /// `task.bgzf_chunks` (see `plan_sites_for_pileup`).
-    /// For each query `[a, b]` the stream contains every read that overlaps the leaf-widened
-    /// interval, so the read starts in `[leaf_floor(a - 1) + 1, leaf_end(b - 1))` are
-    /// *complete*: [`Admission`] decides them exactly up to the reads at incomplete starts, which
-    /// it reports as [`Verdict::Unknown`].
+    /// Every target is a fetch of its own, and the stream (the merged index queries of the
+    /// task's targets) holds every read that overlaps a target, so each target is decided exactly
+    /// with no restart. The exception is a long region that the planner split across tasks: its
+    /// pieces after the first carry the start of the whole region in
+    /// [`TargetRegion::dedup_start`](crate::TargetRegion::dedup_start) (a piece that follows a piece of the same task is a
+    /// continuation of that fetch). If the first target of a task is such a piece the task is run
+    /// like a window whose first region started before the stream (see [`Self::run_window`]).
     ///
-    /// Every mapped read of the stream is admitted, whether or not it reaches a target; only kept
-    /// reads that cover the current column enter the active set. The first column of every
-    /// contiguous emitted segment (each target start and each jump) is checked with
-    /// [`Admission::is_certain`]; if it is not certain the pass aborts and the task is re-run from
-    /// that target with a stream that starts further back (4x longer look-back each time,
-    /// ending at the contig's first record, which is always exact), emitting only the columns not
-    /// emitted yet. Restarts affect cost only, never the output.
+    /// A read that overlaps several targets is admitted independently for each of them, and the
+    /// columns of a target contain only the reads kept for it.
     ///
     /// Returns `false` if cancellation cut the stream short: the columns emitted before are exact
     /// but later targets (or the rest of one) are missing (see [`Self::run_window`]).
     pub(crate) fn run_region_task_sites<F>(
         &mut self,
         task: &RegionTask,
-        queries: &[(Position, Position)],
+        stream: &mut BlockStream,
+        config: PileupConfig,
+        ctx: &AdmitCtx<'_>,
+        on_column: F,
+    ) -> io::Result<bool>
+    where
+        F: FnMut(PileupColumn<'_>) -> io::Result<()>,
+    {
+        let Some(first) = task.targets.first() else {
+            return Ok(true);
+        };
+        self.segs.clear();
+        self.pieces.clear();
+        for (i, t) in task.targets.iter().enumerate() {
+            let (start, end) = (t.start.get(), t.end.get());
+            match t.dedup_start {
+                Some(_) if i > 0 => {
+                    // The next piece of the fetch the previous target belongs to.
+                    debug_assert_eq!(self.pieces[i - 1].end + 1, start);
+                    if let Some(seg) = self.segs.last_mut() {
+                        seg.end = end;
+                    }
+                }
+                fetch_start => self.segs.push(Seg {
+                    start: fetch_start.map_or(start, |p| p.get()),
+                    end,
+                }),
+            }
+            self.pieces.push(Piece {
+                start,
+                end,
+                seg: (self.segs.len() - 1) as u32,
+            });
+        }
+        let stream_leaf = leaf_floor((first.start.get() - 1) as u64, ctx.min_shift);
+        self.run_task(
+            task.reference_sequence_id,
+            stream_leaf,
+            &task.bgzf_chunks,
+            task.max_target_end.get(),
+            stream,
+            config,
+            ctx,
+            on_column,
+        )
+    }
+
+    /// Runs the task described by `self.segs` / `self.pieces` (see [`Self::run_window`]).
+    /// `stream_leaf` is the 0-based start of the index leaf the task's stream begins at.
+    #[allow(clippy::too_many_arguments)]
+    fn run_task<F>(
+        &mut self,
+        ref_id: usize,
+        stream_leaf: u64,
+        orig_chunks: &[Chunk],
+        max_end: usize,
         stream: &mut BlockStream,
         config: PileupConfig,
         ctx: &AdmitCtx<'_>,
@@ -2062,31 +2108,35 @@ impl PileupEngine {
     where
         F: FnMut(PileupColumn<'_>) -> io::Result<()>,
     {
-        if task.targets.is_empty() {
-            return Ok(true);
-        }
-        self.admission.set_maxcnt(config.max_depth);
-        let mut ivs = std::mem::take(&mut self.site_ivs);
-        ivs.clear();
-        for &(a, b) in queries {
-            let y = leaf_floor((a.get() - 1) as u64, ctx.min_shift);
-            let lo = if y == 0 { 0 } else { y + 1 };
-            ivs.push((lo, leaf_end((b.get() - 1) as u64, ctx.min_shift)));
-        }
-        normalize_intervals(&mut ivs);
-        let result =
-            self.run_sites_with_restarts(task, queries, &ivs, stream, config, ctx, &mut on_column);
-        self.site_ivs = ivs;
+        let segs = std::mem::take(&mut self.segs);
+        let pieces = std::mem::take(&mut self.pieces);
+        let result = self.run_task_passes(
+            ref_id,
+            &segs,
+            &pieces,
+            stream_leaf,
+            orig_chunks,
+            max_end,
+            stream,
+            config,
+            ctx,
+            &mut on_column,
+        );
+        self.segs = segs;
+        self.pieces = pieces;
         self.clear_active();
         result
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run_sites_with_restarts<F>(
+    fn run_task_passes<F>(
         &mut self,
-        task: &RegionTask,
-        queries: &[(Position, Position)],
-        task_ivs: &[(u64, u64)],
+        ref_id: usize,
+        segs: &[Seg],
+        pieces: &[Piece],
+        stream_leaf: u64,
+        orig_chunks: &[Chunk],
+        max_end: usize,
         stream: &mut BlockStream,
         config: PileupConfig,
         ctx: &AdmitCtx<'_>,
@@ -2095,135 +2145,107 @@ impl PileupEngine {
     where
         F: FnMut(PileupColumn<'_>) -> io::Result<()>,
     {
-        let ref_id = task.reference_sequence_id;
-        let targets = &task.targets;
-        let max_end_bp = task.max_target_end.get();
+        let (Some(first_seg), Some(first_piece)) = (segs.first(), pieces.first()) else {
+            return Ok(true);
+        };
         let shift = ctx.min_shift;
-        let mut target_idx = 0usize;
-        let mut cur_pos = targets[0].start.get();
-        let mut restart: Option<SiteRestart> = None;
+        // The first region sees all its reads iff the stream starts at the leaf of its start or
+        // earlier.
+        let l1 = leaf_floor((first_seg.start - 1) as u64, shift);
+        let mut leaf = stream_leaf;
+        let mut restart_chunks: Vec<Chunk> = Vec::new();
+        let mut restarted = false;
+        let mut piece_idx = 0usize;
+        let mut cur_pos = first_piece.start;
         loop {
-            let (chunks, complete): (&[Chunk], Complete<'_>) = match &restart {
-                None => (&task.bgzf_chunks, Complete::Intervals(task_ivs)),
-                Some(r) if r.l == 0 => (&r.chunks, Complete::All),
-                Some(r) => (&r.chunks, Complete::Intervals(&r.ivs)),
+            let chunks: &[Chunk] = if restarted {
+                &restart_chunks
+            } else {
+                orig_chunks
             };
-            match self.run_sites_pass(
+            let first_from = (leaf > l1).then_some(leaf + 1);
+            match self.run_pass(
                 ref_id,
-                targets,
-                max_end_bp,
-                &mut target_idx,
+                segs,
+                pieces,
+                first_from,
+                max_end,
+                &mut piece_idx,
                 &mut cur_pos,
                 stream,
                 chunks,
-                complete,
                 config,
                 on_column,
             )? {
                 PassEnd::Done => return Ok(true),
                 PassEnd::Cancelled => return Ok(false),
-                PassEnd::Uncertain { .. } => {}
+                PassEnd::Uncertain => {}
             }
             if stream.is_cancelled() {
                 return Ok(false);
             }
-            // Column `cur_pos` of target `target_idx` is not certain: nothing at or after it was
-            // emitted. Choose the new stream start `l` (an index leaf start, 0-based).
-            let k = target_idx;
+            // Column `cur_pos` of the first region is not certain; nothing at or after it was
+            // emitted. Look back further, but never past the leaf that makes the stream complete.
+            debug_assert!(leaf > l1, "a complete stream is always certain");
             let c0 = (cur_pos - 1) as u64;
-            let in_restart = restart.as_ref().filter(|r| r.l <= c0 && c0 < r.e);
-            let l = if let Some(r) = in_restart {
+            let back = if restarted {
                 // Already restarted for this column: 4x longer look-back.
-                debug_assert!(r.l > 0, "an exact stream is always certain");
-                let dist = c0 - r.l;
-                leaf_floor(
-                    c0.saturating_sub(dist.saturating_mul(4)).min(r.l - 1),
-                    shift,
-                )
+                c0.saturating_sub(4u64.saturating_mul(c0.saturating_sub(leaf)))
             } else {
-                // Leaf start `y` of the query interval containing the column.
-                let y = queries
-                    .iter()
-                    .filter_map(|&(a, b)| {
-                        let y = leaf_floor((a.get() - 1) as u64, shift);
-                        (y <= c0 && c0 < leaf_end((b.get() - 1) as u64, shift)).then_some(y)
-                    })
-                    .max()
-                    .unwrap_or_else(|| leaf_floor(c0, shift));
-                if y == 0 {
-                    0
-                } else {
-                    // Strictly before the query leaf and before the first undecided read that
-                    // covers the column, so that read becomes a complete start of the new stream.
-                    let first_unknown =
-                        self.admission.first_unknown_start_covering(c0).unwrap_or(y);
-                    leaf_floor(first_unknown.saturating_sub(1).min(y - 1), shift)
-                }
+                // Strictly before the query leaf and before the first undecided read, so that read
+                // becomes a complete start of the new stream.
+                self.fa
+                    .unknown_min_start0()
+                    .map_or(u64::MAX, |s| s.saturating_sub(1))
             };
-            let target_end = targets[k].end;
-            let chunks = if l == 0 {
-                // Exact fallback: a contiguous stream from the contig's first record.
-                query_index_fast(
-                    ctx.index,
-                    ref_id,
-                    Position::MIN,
-                    task.max_target_end,
-                    ctx.exclude_unmapped,
-                )?
-            } else {
-                // The look-back query up to the end of target `k`, plus the original chunks (from
-                // the look-back's first record on) which cover the later targets.
-                let mut chunks = query_index_fast(
-                    ctx.index,
-                    ref_id,
-                    pos_or_err(l as usize + 1)?,
-                    target_end,
-                    ctx.exclude_unmapped,
-                )?;
-                let first = chunks.iter().map(|c| c.start()).min();
-                for c in &task.bgzf_chunks {
-                    match first {
-                        Some(f) if c.end() <= f => {}
-                        Some(f) => chunks.push(Chunk::new(c.start().max(f), c.end())),
-                        None => chunks.push(*c),
-                    }
+            leaf = leaf_floor(back.min(leaf - 1), shift).max(l1);
+            // The look-back query up to the end of the first region's pieces, plus the original
+            // chunks (from the look-back's first record on) which cover the rest.
+            let first_end = pieces
+                .iter()
+                .take_while(|p| p.seg == 0)
+                .map(|p| p.end)
+                .max()
+                .unwrap_or(first_piece.end);
+            let mut chunks = query_index_fast(
+                ctx.index,
+                ref_id,
+                pos_or_err(leaf as usize + 1)?,
+                pos_or_err(first_end)?,
+                ctx.exclude_unmapped,
+            )?;
+            let first = chunks.iter().map(|c| c.start()).min();
+            for c in orig_chunks {
+                match first {
+                    Some(f) if c.end() <= f => {}
+                    Some(f) => chunks.push(Chunk::new(c.start().max(f), c.end())),
+                    None => chunks.push(*c),
                 }
-                merge_bgzf_chunks(chunks, 0)
-            };
-            let e = leaf_end((target_end.get() - 1) as u64, shift);
-            let mut ivs = restart.take().map(|r| r.ivs).unwrap_or_default();
-            ivs.clear();
-            if l > 0 {
-                ivs.push((l + 1, e));
-                for &(lo, hi) in task_ivs {
-                    if hi > l + 1 {
-                        ivs.push((lo.max(l + 1), hi));
-                    }
-                }
-                normalize_intervals(&mut ivs);
             }
+            restart_chunks = merge_bgzf_chunks(chunks, 0);
             if let Some(stats) = ctx.stats {
-                stats.add_pileup_restart(sum_chunk_comp_bytes(&chunks));
+                stats.add_pileup_restart(sum_chunk_comp_bytes(&restart_chunks));
             }
-            restart = Some(SiteRestart { l, e, chunks, ivs });
+            restarted = true;
         }
     }
 
-    /// One pass over `chunks`. `target_idx` / `cur_pos` are the first target / column still to emit
+    /// One pass over `chunks`. `piece_idx` / `cur_pos` are the first piece / column still to emit
     /// and are advanced as columns are emitted. Returns [`PassEnd::Uncertain`] iff the pass stopped
-    /// because column `cur_pos` of target `target_idx` is not certain (nothing at or after it was
+    /// because column `cur_pos` of piece `piece_idx` is not certain (nothing at or after it was
     /// emitted), and [`PassEnd::Cancelled`] if cancellation cut the stream short.
     #[allow(clippy::too_many_arguments)]
-    fn run_sites_pass<F>(
+    fn run_pass<F>(
         &mut self,
         ref_id: usize,
-        targets: &[TargetRegion],
-        max_end_bp: usize,
-        target_idx: &mut usize,
+        segs: &[Seg],
+        pieces: &[Piece],
+        first_from: Option<u64>,
+        max_end: usize,
+        piece_idx: &mut usize,
         cur_pos: &mut usize,
         stream: &mut BlockStream,
         chunks: &[Chunk],
-        complete: Complete<'_>,
         config: PileupConfig,
         on_column: &mut F,
     ) -> io::Result<PassEnd>
@@ -2231,21 +2253,21 @@ impl PileupEngine {
         F: FnMut(PileupColumn<'_>) -> io::Result<()>,
     {
         self.clear_active();
-        self.admission.begin_contig(ref_id, complete);
+        self.fa.begin(ref_id, segs, config.max_depth, first_from);
         let mut uncertain = false;
 
         let cancelled =
-            stream_task_raw_bytes(stream, ref_id, max_end_bp, chunks, |raw, align_start| {
+            stream_task_raw_bytes(stream, ref_id, max_end, chunks, |raw, align_start| {
                 // `bam_plp_push` skips unmapped reads before admission.
                 if raw[14] & 0x04 != 0 {
                     return Ok(true);
                 }
                 // Columns before this read's start are final (the call is a no-op otherwise).
                 if *cur_pos < align_start
-                    && self.flush_sites_until(
+                    && self.flush_pieces_until(
                         ref_id,
-                        targets,
-                        target_idx,
+                        pieces,
+                        piece_idx,
                         cur_pos,
                         align_start,
                         config,
@@ -2255,25 +2277,30 @@ impl PileupEngine {
                     uncertain = true;
                     return Ok(false);
                 }
-                if *target_idx >= targets.len() {
+                if *piece_idx >= pieces.len() {
                     return Ok(false);
                 }
 
                 let span = read_ref_span(raw)?;
-                let start0 = (align_start - 1) as u64;
-                match self.admission.admit(start0, start0 + span) {
-                    Verdict::Keep if span > 0 => {
-                        let align_end = align_start.saturating_add(span as usize - 1);
-                        if align_end >= *cur_pos {
-                            self.push_admitted(
+                if self.fa.admit(align_start, span) {
+                    let align_end = align_start.saturating_add(span as usize - 1);
+                    if align_end >= *cur_pos {
+                        let target_pos = (*cur_pos).max(align_start);
+                        if self.fa.not_kept.is_empty() {
+                            self.push_admitted(raw, align_start, align_end, target_pos, &[])?;
+                        } else {
+                            let not_kept = std::mem::take(&mut self.fa.not_kept);
+                            let pushed = self.push_admitted(
                                 raw,
                                 align_start,
                                 align_end,
-                                (*cur_pos).max(align_start),
-                            )?;
+                                target_pos,
+                                &not_kept,
+                            );
+                            self.fa.not_kept = not_kept;
+                            pushed?;
                         }
                     }
-                    _ => {}
                 }
                 Ok(true)
             })?;
@@ -2284,10 +2311,10 @@ impl PileupEngine {
             return Ok(PassEnd::Cancelled);
         }
         if !uncertain {
-            uncertain = self.flush_sites_until(
+            uncertain = self.flush_pieces_until(
                 ref_id,
-                targets,
-                target_idx,
+                pieces,
+                piece_idx,
                 cur_pos,
                 usize::MAX,
                 config,
@@ -2296,23 +2323,21 @@ impl PileupEngine {
         }
         self.clear_active();
         Ok(if uncertain {
-            PassEnd::Uncertain {
-                resume_pos: *cur_pos,
-            }
+            PassEnd::Uncertain
         } else {
             PassEnd::Done
         })
     }
 
-    /// Emits the columns of the targets in `[cur_pos, limit_pos)`; every read with a start `<=` the
+    /// Emits the columns of the pieces in `[cur_pos, limit_pos)`; every read with a start `<=` the
     /// next column has been admitted. Returns `true` (nothing emitted at or after the column) as
-    /// soon as the first column of a segment is not certain.
+    /// soon as the first column of a stretch is not certain.
     #[allow(clippy::too_many_arguments)]
-    fn flush_sites_until<F>(
+    fn flush_pieces_until<F>(
         &mut self,
         ref_id: usize,
-        targets: &[TargetRegion],
-        target_idx: &mut usize,
+        pieces: &[Piece],
+        piece_idx: &mut usize,
         cur_pos: &mut usize,
         limit_pos: usize,
         config: PileupConfig,
@@ -2321,31 +2346,30 @@ impl PileupEngine {
     where
         F: FnMut(PileupColumn<'_>) -> io::Result<()>,
     {
-        while *target_idx < targets.len() {
+        while *piece_idx < pieces.len() {
             if *cur_pos >= limit_pos {
                 break;
             }
-            let t_end = targets[*target_idx].end.get();
-            let stop = limit_pos.min(t_end.saturating_add(1));
+            let piece = pieces[*piece_idx];
+            let stop = limit_pos.min(piece.end.saturating_add(1));
             if *cur_pos < stop {
-                // A segment lies inside one target, which lies inside one complete interval:
-                // certainty cannot change within it (no read is admitted meanwhile).
-                if !self.admission.is_certain((*cur_pos - 1) as u64) {
+                // A stretch lies inside one piece, which lies inside one fetch region: certainty
+                // cannot change within it (no read is admitted meanwhile).
+                if !self.fa.is_certain(piece.seg, *cur_pos) {
                     return Ok(true);
                 }
                 if !self.has_active() && config.skip_empty {
                     *cur_pos = stop;
                 } else {
-                    self.flush_until(ref_id, cur_pos, stop, config, on_column)?;
+                    self.flush_until(ref_id, cur_pos, stop, piece.seg, config, on_column)?;
                 }
             }
-            if *cur_pos > t_end {
-                *target_idx += 1;
-                if *target_idx < targets.len() {
-                    let next_start = targets[*target_idx].start.get();
-                    *cur_pos = next_start;
-                    if next_start >= limit_pos && self.has_active() {
-                        self.prune_expired(next_start);
+            if *cur_pos > piece.end {
+                *piece_idx += 1;
+                if let Some(next) = pieces.get(*piece_idx) {
+                    *cur_pos = next.start;
+                    if next.start >= limit_pos && self.has_active() {
+                        self.prune_expired(next.start);
                     }
                 }
             }
@@ -2358,6 +2382,7 @@ impl PileupEngine {
         ref_id: usize,
         cur_pos: &mut usize,
         target_pos: usize,
+        seg: u32,
         config: PileupConfig,
         on_column: &mut F,
     ) -> io::Result<()>
@@ -2380,7 +2405,7 @@ impl PileupEngine {
                 continue;
             }
 
-            let has_entries = self.step_pos(pos, config.min_base_quality)?;
+            let has_entries = self.step_pos(pos, config.min_base_quality, seg)?;
             if self.active.is_empty() && config.skip_empty {
                 *cur_pos = target_pos;
                 break;

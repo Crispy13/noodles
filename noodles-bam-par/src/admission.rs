@@ -1,4 +1,5 @@
-//! Exact reproduction of htslib's `bam_plp` read admission (`max_depth` / `maxcnt`).
+//! Exact reproduction of htslib's `bam_plp` read admission (`max_depth` / `maxcnt`), applied per
+//! fetched region.
 //!
 //! htslib decides in `bam_plp_push` whether a read enters the pileup buffer:
 //!
@@ -8,7 +9,7 @@
 //! if (iter->tail->end > iter->pos || iter->tail->b.core.tid > iter->tid) append;
 //! ```
 //!
-//! # Rule H (per contig, reads in file order, after the user filter, unmapped / `tid < 0` skipped)
+//! # Rule H (per fetch, reads in file order, after the user filter, unmapped / `tid < 0` skipped)
 //!
 //! * The first read (R1) at each start `P` is always kept, because `iter->pos != P` while it is
 //!   pushed. Exception: the iterator starts at `tid 0, pos 0` (`calloc`), so for contig 0 every
@@ -23,25 +24,40 @@
 //!   reads at the same `P` only (its `end0 == P`).
 //! * Column depth can exceed `maxcnt`. `maxcnt >= i32::MAX` is treated as unlimited.
 //!
-//! This module has no dependency on windowing or threading: feed it the reads of one contig in file
-//! order and it returns the htslib verdict per read, so any partition of the work that streams the
-//! same reads reproduces the same kept set.
+//! This module has no dependency on windowing or threading: feed an [`Admission`] the reads of
+//! one fetch in file order and it returns the htslib verdict per read.
+//!
+//! # One fetch per region
+//!
+//! `PileupConfig::max_depth` is the `max_depth` of a rust-htslib `fetch(region)` + `pileup()`: the
+//! iterator sees only the reads `fetch` returns for the region the caller asked for, i.e. the
+//! mapped reads that pass the reader's filter and overlap the region by htslib's test
+//! `start0 < region_end0_exclusive && max(end0, start0 + 1) > region_start0`, in file order, and
+//! it is created fresh for every fetch (so the `tid 0 / pos 0` quirk applies to each fetch on
+//! contig 0). Regions that overlap are one fetch (their union), regions that only touch are
+//! separate fetches. [`FetchAdmission`] applies the overlap test and keeps one [`Admission`] per
+//! fetch of a task, so the result never depends on how the work is split into windows or tasks.
 //!
 //! # Index-query streams
 //!
-//! A stream that starts mid-contig (from an index query for the leaf `[Yq, Yq + 2^min_shift)`) is
-//! a file-order *suffix* of the contig's reads that contains every read with `end0 > Yq`. A start
-//! `P` is *complete* iff `P >= Yq + 1`: every read with `end0 >= P` and start `<= P` is present
-//! (anything missing has `end0 <= Yq < P`), and so are all reads at start `P`. Reads at incomplete
-//! starts get [`Verdict::Unknown`]; for complete starts the exact counts `K` (Keep verdicts with
+//! A task's stream comes from an index query for the leaf `[Yq, Yq + 2^min_shift)` (or several
+//! queries, one per tile). It contains every read with `end0 > Yq`, so for a fetch region that
+//! starts at or after `Yq` it holds every read of the fetch: [`Complete::All`]. Only a fetch that
+//! began before the stream (the first fetch of a window or of a continuation piece of a split
+//! region) sees a file-order *suffix* of its reads. For it a start `P` is *complete* iff
+//! `P >= Yq + 1`: every read with `end0 >= P` and start `<= P` is present (anything missing has
+//! `end0 <= Yq < P`), and so are all reads at start `P`. Reads at incomplete starts get
+//! [`Verdict::Unknown`]; for complete starts the exact counts `K` (Keep verdicts with
 //! `end0 >= P`) and `U` (Unknown verdicts with `end0 >= P`) bracket the true count in
-//! `[K, K + U]`, which decides Drop (`K >= maxcnt`), Keep (`K + U < maxcnt`) or Unknown.
-//! Window-mode callers pass [`Complete::From`]`(Yq + 1)`; a stream assembled from several index
-//! queries (site mode) passes one half-open interval of complete starts per query
-//! ([`Complete::Intervals`], with `lo = 0` for a query of the contig's first leaf); a stream that
-//! is contiguous from the contig's first record is [`Complete::All`].
+//! `[K, K + U]`, which decides Drop (`K >= maxcnt`), Keep (`K + U < maxcnt`) or Unknown. Such a
+//! suffix stream is [`Complete::From`]`(Yq + 1)`; callers re-read it from further back (at most
+//! to the leaf of the fetch's start, where it is [`Complete::All`]) if a column cannot be
+//! certified, see [`Admission::is_certain`].
 
-use std::{cmp::Reverse, collections::BinaryHeap};
+use std::{
+    cmp::Reverse,
+    collections::{BinaryHeap, VecDeque},
+};
 
 /// `maxcnt` values at or above this are "unlimited" (htslib passes an `int`).
 const UNLIMITED: usize = i32::MAX as usize;
@@ -179,29 +195,23 @@ impl EndQueue {
     }
 }
 
-/// Which read starts of a contig stream are *complete* (see the [module docs](self)).
+/// Which read starts of a fetch stream are *complete* (see the [module docs](self)).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Complete<'a> {
-    /// The stream begins at the contig's first record: every verdict is exact, including the
-    /// `tid 0 / pos 0` iterator quirk.
+pub(crate) enum Complete {
+    /// The stream holds every read of the fetch from its first one: every verdict is exact,
+    /// including the `tid 0 / pos 0` iterator quirk.
     All,
-    /// A single index-query stream: starts `>= q` (0-based) are complete. Callers pass
-    /// `q = Yq + 1` where `Yq` is the 0-based start of the query leaf.
+    /// An index-query stream that began before the fetch's first read: starts `>= q` (0-based)
+    /// are complete. Callers pass `q = Yq + 1` where `Yq` is the 0-based start of the query leaf.
     From(u64),
-    /// Sorted, disjoint half-open 0-based intervals `[lo, hi)` of complete starts, one per index
-    /// query that contributed to the stream (`lo = Yq + 1` of that query, `hi` = first start the
-    /// query no longer guarantees). `hi == u64::MAX` is "unbounded". A first interval with
-    /// `lo == 0` marks a query of the contig's first leaf (`Yq == 0`): its stream begins at the
-    /// contig's first record, so starts from `0` on are complete, `tid 0 / pos 0` quirk included.
-    Intervals(&'a [(u64, u64)]),
 }
 
-/// Per-contig htslib read admission state machine.
+/// Per-fetch htslib read admission state machine.
 ///
 /// ```text
 /// let mut a = Admission::new(max_depth);
-/// a.begin_contig(tid, Complete::All);        // stream starts at the contig's first record
-/// for read in reads_in_file_order {          // mapped, tid >= 0, passed the user filter
+/// a.begin_contig(tid, Complete::All);        // the stream holds every read of the fetch
+/// for read in reads_of_the_fetch_in_file_order {   // mapped, passed the user filter, overlap the region
 ///     match a.admit(start0, end0) { Verdict::Keep => ..., _ => ... }
 /// }
 /// ```
@@ -217,25 +227,14 @@ pub(crate) struct Admission {
     quirk0: bool,
     /// `true` iff every start is complete ([`Complete::All`]).
     all_complete: bool,
-    /// Sorted disjoint `[lo, hi)` intervals of complete starts (empty when `all_complete`).
-    complete: Vec<(u64, u64)>,
-    /// Cursor into `complete`: first interval with `hi > cur_p` (starts are non-decreasing).
-    iv_idx: usize,
-    /// Cached `complete[iv_idx]` (`(u64::MAX, u64::MAX)` when exhausted; `All` is `(0, u64::MAX)`).
-    iv_lo: u64,
-    iv_hi: u64,
+    /// Starts `>= complete_from` are complete (`0` for [`Complete::All`]).
+    complete_from: u64,
     /// Start of the previously admitted read (`u64::MAX` = none yet).
     cur_p: u64,
     known: EndQueue,
     unknown: EndQueue,
     unknown_max_end0: u64,
     unknown_min_start0: u64,
-    /// Index-query streams made of several complete intervals (site mode) ignore reads at
-    /// incomplete starts that end before the next complete interval: they can neither count for a
-    /// complete start nor cover a column of an interval, so they are not worth tracking.
-    skip_irrelevant: bool,
-    /// `(start0, end0)` of the tracked [`Verdict::Unknown`] reads in file order (site mode only).
-    unknown_log: Vec<(u64, u64)>,
 }
 
 impl Admission {
@@ -246,17 +245,12 @@ impl Admission {
             unlimited: maxcnt >= UNLIMITED,
             quirk0: false,
             all_complete: true,
-            complete: Vec::new(),
-            iv_idx: 0,
-            iv_lo: 0,
-            iv_hi: u64::MAX,
+            complete_from: 0,
             cur_p: u64::MAX,
             known: EndQueue::new(),
             unknown: EndQueue::new(),
             unknown_max_end0: 0,
             unknown_min_start0: u64::MAX,
-            skip_irrelevant: false,
-            unknown_log: Vec::new(),
         }
     }
 
@@ -267,41 +261,18 @@ impl Admission {
         self.unlimited = maxcnt >= UNLIMITED;
     }
 
-    /// Starts a new contig stream (resets all state, keeps allocations).
+    /// Starts a new fetch stream (resets all state, keeps allocations).
     ///
-    /// * [`Complete::All`]: the stream begins at the contig's first record, so every verdict is
-    ///   exact (including the `tid 0 / pos 0` iterator quirk).
-    /// * [`Complete::From`] / [`Complete::Intervals`]: an index-query stream; starts outside the
-    ///   complete set yield [`Verdict::Unknown`]. The first-read-at-start rule is only applied to
-    ///   complete starts and the `tid 0 / pos 0` quirk only if the stream starts at the contig's
-    ///   first record (`Intervals` whose first `lo` is `0`); any other suffix stream is never the
-    ///   start of the iterator.
-    pub(crate) fn begin_contig(&mut self, tid: usize, complete: Complete<'_>) {
-        self.quirk0 = tid == 0
-            && match complete {
-                Complete::All => true,
-                Complete::From(_) => false,
-                Complete::Intervals(ivs) => ivs.first().is_some_and(|&(lo, _)| lo == 0),
-            };
-        self.complete.clear();
-        self.all_complete = false;
-        match complete {
-            Complete::All => self.all_complete = true,
-            Complete::From(q) => self.complete.push((q, u64::MAX)),
-            Complete::Intervals(ivs) => {
-                debug_assert!(ivs.iter().all(|&(lo, hi)| lo < hi));
-                debug_assert!(ivs.windows(2).all(|w| w[0].1 <= w[1].0));
-                self.complete.extend_from_slice(ivs);
-            }
-        }
-        self.iv_idx = 0;
-        (self.iv_lo, self.iv_hi) = if self.all_complete {
-            (0, u64::MAX)
-        } else {
-            self.complete
-                .first()
-                .copied()
-                .unwrap_or((u64::MAX, u64::MAX))
+    /// * [`Complete::All`]: the stream holds every read of the fetch, so every verdict is exact
+    ///   (including the `tid 0 / pos 0` iterator quirk).
+    /// * [`Complete::From`]: an index-query suffix stream; starts below `q` yield
+    ///   [`Verdict::Unknown`]. The first-read-at-start rule is only applied to complete starts and
+    ///   the `tid 0 / pos 0` quirk not at all (a suffix is never the start of the iterator).
+    pub(crate) fn begin_contig(&mut self, tid: usize, complete: Complete) {
+        self.quirk0 = tid == 0 && matches!(complete, Complete::All);
+        (self.all_complete, self.complete_from) = match complete {
+            Complete::All => (true, 0),
+            Complete::From(q) => (false, q),
         };
         self.cur_p = u64::MAX;
         let vec_mode = self.maxcnt > VEC_MODE_MIN_MAXCNT;
@@ -309,37 +280,9 @@ impl Admission {
         self.unknown.clear(vec_mode);
         self.unknown_max_end0 = 0;
         self.unknown_min_start0 = u64::MAX;
-        self.skip_irrelevant = matches!(complete, Complete::Intervals(_));
-        self.unknown_log.clear();
     }
 
-    /// Whether `start0` (non-decreasing between calls) is a complete start.
-    #[inline(always)]
-    fn is_complete_start(&mut self, start0: u64) -> bool {
-        if start0 >= self.iv_hi {
-            self.advance_interval(start0);
-        }
-        start0 >= self.iv_lo
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn advance_interval(&mut self, start0: u64) {
-        while self
-            .complete
-            .get(self.iv_idx)
-            .is_some_and(|&(_, hi)| start0 >= hi)
-        {
-            self.iv_idx += 1;
-        }
-        (self.iv_lo, self.iv_hi) = self
-            .complete
-            .get(self.iv_idx)
-            .copied()
-            .unwrap_or((u64::MAX, u64::MAX));
-    }
-
-    /// Admits the next read of the contig (file order: `start0` non-decreasing). `end0 =
+    /// Admits the next read of the fetch (file order: `start0` non-decreasing). `end0 =
     /// start0 + reference span` of the effective CIGAR, exclusive, `end0 >= start0`.
     #[inline]
     pub(crate) fn admit(&mut self, start0: u64, end0: u64) -> Verdict {
@@ -351,7 +294,7 @@ impl Admission {
         let has_span = end0 > start0;
         let new_start = self.cur_p != start0;
         self.cur_p = start0;
-        let complete = self.is_complete_start(start0);
+        let complete = start0 >= self.complete_from;
         // First read at this start; the iterator quirk makes every read at tid0:0 "generic".
         let r1 = new_start && !(self.quirk0 && start0 == 0);
 
@@ -372,7 +315,7 @@ impl Admission {
         }
 
         if !complete {
-            if has_span && (!self.skip_irrelevant || end0 >= self.next_complete_lo()) {
+            if has_span {
                 self.track_unknown(start0, end0);
             }
             return Verdict::Unknown;
@@ -411,18 +354,8 @@ impl Admission {
         }
     }
 
-    /// First complete start at or after the current start (valid right after
-    /// [`Self::is_complete_start`] returned `false`).
-    #[inline(always)]
-    fn next_complete_lo(&self) -> u64 {
-        self.iv_lo
-    }
-
     #[inline]
     fn track_unknown(&mut self, start0: u64, end0: u64) {
-        if self.skip_irrelevant {
-            self.unknown_log.push((start0, end0));
-        }
         self.unknown.push(end0, start0);
         self.unknown_max_end0 = self.unknown_max_end0.max(end0);
         self.unknown_min_start0 = self.unknown_min_start0.min(start0);
@@ -433,30 +366,13 @@ impl Admission {
     /// such read; reads admitted later only affect later or not-yet-certain columns).
     ///
     /// A column is certain iff no [`Verdict::Unknown`] read (with non-zero span) covers it, i.e.
-    /// `col >= max end0 of Unknown reads`; and, for a query stream, `col` lies in
-    /// `[lo - 1, hi)` of one complete interval (`lo - 1 = Yq`: reads covering `col >= Yq` all have
-    /// `end0 > Yq` and are therefore in the stream; for `col < Yq` some could be missing; `hi`
-    /// bounds what the query guarantees). Columns of a complete stream are always certain.
+    /// `col >= max end0 of Unknown reads`; and, for a suffix stream, `col >= Yq` (`Yq = q - 1`:
+    /// reads covering `col >= Yq` all have `end0 > Yq` and are therefore in the stream; for
+    /// `col < Yq` some could be missing). Columns of a complete stream are always certain.
     #[inline]
     pub(crate) fn is_certain(&self, col: u64) -> bool {
-        if self.all_complete {
-            return true;
-        }
-        col >= self.unknown_max_end0 && self.in_complete_span(col)
-    }
-
-    #[inline]
-    fn in_complete_span(&self, col: u64) -> bool {
-        match self.complete.as_slice() {
-            [] => false,
-            [(lo, hi)] => col >= lo.saturating_sub(1) && col < *hi,
-            ivs => {
-                // First interval whose `hi > col`; certain iff it also starts at or before `col + 1`.
-                let i = ivs.partition_point(|&(_, hi)| hi <= col);
-                ivs.get(i)
-                    .is_some_and(|&(lo, _)| col >= lo.saturating_sub(1))
-            }
-        }
+        self.all_complete
+            || (col >= self.unknown_max_end0 && col >= self.complete_from.saturating_sub(1))
     }
 
     /// Number of queued `end0` entries (memory-bound checks in tests).
@@ -471,20 +387,222 @@ impl Admission {
         (self.unknown_min_start0 != u64::MAX).then_some(self.unknown_min_start0)
     }
 
-    /// Smallest start of a tracked [`Verdict::Unknown`] read that covers 0-based column `col`
-    /// (`end0 > col`). Only recorded for [`Complete::Intervals`] streams.
-    pub(crate) fn first_unknown_start_covering(&self, col: u64) -> Option<u64> {
-        self.unknown_log
-            .iter()
-            .find(|&&(_, end0)| end0 > col)
-            .map(|&(start0, _)| start0)
-    }
-
     /// Largest `end0` (exclusive) of an [`Verdict::Unknown`] read with non-zero span, if any.
     /// Every column `>= ` this value is not covered by an Unknown read.
     #[cfg(test)]
     #[inline]
     pub(crate) fn unknown_max_end0(&self) -> Option<u64> {
         (self.unknown_max_end0 != 0).then_some(self.unknown_max_end0)
+    }
+}
+
+/// One fetch region of a task: 1-based inclusive `[start, end]`, as the caller asked for it
+/// (overlapping regions already merged into their union).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Seg {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+}
+
+/// The admission of one stream (one sample of one task) over the task's fetch regions.
+///
+/// Every read is tested against the regions with htslib's overlap test and fed to the
+/// [`Admission`] of each region it overlaps, never to another one. [`Self::admit`] reports
+/// whether the read is kept for at least one region and lists the regions it was *not* kept for
+/// in [`Self::not_kept`]; a column of region `s` must only contain the reads that were kept for
+/// `s`.
+///
+/// The regions are sorted and disjoint. Only the first one can start before the stream (its
+/// verdicts are then a suffix, see the [module docs](self)); every other region is complete.
+/// Admissions are created lazily with the first read that overlaps the region and recycled once
+/// the reads have moved past it, so a task with many regions holds a handful of them.
+#[derive(Debug)]
+pub(crate) struct FetchAdmission {
+    maxcnt: usize,
+    unlimited: bool,
+    tid: usize,
+    segs: Vec<Seg>,
+    /// `Some(q)`: the first region's stream is a suffix whose complete starts are `>= q`.
+    first_from: Option<u64>,
+    /// Admissions of regions `base..base + slots.len()`.
+    slots: VecDeque<Admission>,
+    base: usize,
+    pool: Vec<Admission>,
+    /// First region whose end is `>=` the start of the last admitted read (reads are start-sorted).
+    cursor: usize,
+    /// Regions (indices into the task's region list) the last admitted read was not kept for.
+    /// Only filled when [`Self::admit`] returns `true`.
+    pub(crate) not_kept: Vec<u32>,
+    /// The task has exactly one region (the common case): `one` is its admission and
+    /// `one_start..=one_end` its bounds, and [`Self::admit`] needs no per-region bookkeeping.
+    single_mode: bool,
+    one: Admission,
+    one_start: usize,
+    one_end: usize,
+}
+
+impl FetchAdmission {
+    pub(crate) fn new() -> Self {
+        Self {
+            maxcnt: usize::MAX,
+            unlimited: true,
+            tid: 0,
+            segs: Vec::new(),
+            first_from: None,
+            slots: VecDeque::new(),
+            base: 0,
+            pool: Vec::new(),
+            cursor: 0,
+            not_kept: Vec::new(),
+            single_mode: false,
+            one: Admission::new(usize::MAX),
+            one_start: 0,
+            one_end: 0,
+        }
+    }
+
+    /// Starts a pass over a stream: `segs` are the fetch regions, `first_from = Some(Yq + 1)` iff
+    /// the stream is a suffix for the first one.
+    pub(crate) fn begin(
+        &mut self,
+        tid: usize,
+        segs: &[Seg],
+        maxcnt: usize,
+        first_from: Option<u64>,
+    ) {
+        debug_assert!(segs.windows(2).all(|w| w[0].end < w[1].start));
+        self.maxcnt = maxcnt;
+        self.unlimited = maxcnt >= UNLIMITED;
+        self.tid = tid;
+        self.segs.clear();
+        self.segs.extend_from_slice(segs);
+        self.reset(first_from);
+    }
+
+    /// Starts the same pass again over a different stream (`first_from` as for [`Self::begin`]).
+    pub(crate) fn reset(&mut self, first_from: Option<u64>) {
+        self.first_from = first_from;
+        self.pool.extend(self.slots.drain(..));
+        self.base = 0;
+        self.cursor = 0;
+        self.not_kept.clear();
+        self.single_mode = self.segs.len() == 1;
+        if let [seg] = self.segs[..] {
+            (self.one_start, self.one_end) = (seg.start, seg.end);
+            self.one.set_maxcnt(self.maxcnt);
+            let complete = first_from.map_or(Complete::All, Complete::From);
+            self.one.begin_contig(self.tid, complete);
+        }
+    }
+
+    /// Admits the next read of the stream (file order, `start1` the 1-based start, `span` the
+    /// reference span of its effective CIGAR). Returns `true` iff the read is kept for at least
+    /// one region and has a span; the regions it was not kept for are in [`Self::not_kept`].
+    #[inline]
+    pub(crate) fn admit(&mut self, start1: usize, span: u64) -> bool {
+        if self.single_mode {
+            // Reads are tested against the one region with htslib's overlap test (a zero-span
+            // read counts as one base); `Admission` does the rest.
+            if start1 > self.one_end || start1 + (span.max(1) as usize) - 1 < self.one_start {
+                return false;
+            }
+            if self.unlimited {
+                return span > 0;
+            }
+            let start0 = (start1 - 1) as u64;
+            return self.one.admit(start0, start0 + span) == Verdict::Keep && span > 0;
+        }
+        let k = self.segs.len();
+        while self.cursor < k && self.segs[self.cursor].end < start1 {
+            self.cursor += 1;
+        }
+        self.not_kept.clear();
+        if self.cursor >= k {
+            return false;
+        }
+        // Last base htslib's overlap test looks at: a zero-span read counts as one base.
+        let eff_end = start1 + (span.max(1) as usize) - 1;
+        let a = self.cursor;
+        if self.segs[a].start > eff_end {
+            return false;
+        }
+        if self.unlimited {
+            return span > 0;
+        }
+        let mut b = a;
+        while b + 1 < k && self.segs[b + 1].start <= eff_end {
+            b += 1;
+        }
+        self.sync_slots(a, b);
+        let start0 = (start1 - 1) as u64;
+        let end0 = start0 + span;
+        let mut any = false;
+        for j in a..=b {
+            let kept = self.slots[j - self.base].admit(start0, end0) == Verdict::Keep && span > 0;
+            if kept {
+                any = true;
+            } else {
+                self.not_kept.push(j as u32);
+            }
+        }
+        any
+    }
+
+    /// Makes the admissions of regions `a..=b` available (`a` never decreases).
+    fn sync_slots(&mut self, a: usize, b: usize) {
+        while self.base < a && !self.slots.is_empty() {
+            let done = self.slots.pop_front().expect("non-empty");
+            self.pool.push(done);
+            self.base += 1;
+        }
+        if self.slots.is_empty() {
+            self.base = a;
+        }
+        while self.base + self.slots.len() <= b {
+            let j = self.base + self.slots.len();
+            let mut adm = self
+                .pool
+                .pop()
+                .unwrap_or_else(|| Admission::new(self.maxcnt));
+            adm.set_maxcnt(self.maxcnt);
+            let complete = match self.first_from {
+                Some(q) if j == 0 => Complete::From(q),
+                _ => Complete::All,
+            };
+            adm.begin_contig(self.tid, complete);
+            self.slots.push_back(adm);
+        }
+    }
+
+    /// The admission of the first region while its stream is a suffix.
+    #[inline]
+    fn first_slot(&self) -> Option<&Admission> {
+        if self.single_mode {
+            return self.first_from.is_some().then_some(&self.one);
+        }
+        if self.first_from.is_some() && self.base == 0 {
+            self.slots.front()
+        } else {
+            None
+        }
+    }
+
+    /// [`Admission::is_certain`] for the 1-based column `col1` of region `seg`; only the first
+    /// region of a suffix stream can be uncertain. Call it with every read that starts at or
+    /// before `col1` already admitted.
+    #[inline]
+    pub(crate) fn is_certain(&self, seg: u32, col1: usize) -> bool {
+        if seg != 0 || self.first_from.is_none() {
+            return true;
+        }
+        // No read overlapped the region (yet): nothing is missing from an empty column.
+        self.first_slot()
+            .is_none_or(|a| a.is_certain((col1 - 1) as u64))
+    }
+
+    /// Smallest start (0-based) of an undecided read of the first region, if any.
+    #[inline]
+    pub(crate) fn unknown_min_start0(&self) -> Option<u64> {
+        self.first_slot().and_then(Admission::unknown_min_start0)
     }
 }

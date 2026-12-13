@@ -219,8 +219,8 @@ impl Progress {
         }
     }
 
-    /// Records one `max_depth` certificate restart of a window- or site-mode pileup task that
-    /// re-read `comp_bytes` compressed bytes (see [`PileupConfig::max_depth`](crate::PileupConfig::max_depth)).
+    /// Records one `max_depth` certificate restart of a window-mode pileup task that re-read
+    /// `comp_bytes` compressed bytes (see [`PileupConfig::max_depth`](crate::PileupConfig::max_depth)).
     #[inline]
     pub(crate) fn add_pileup_restart(&self, comp_bytes: u64) {
         self.pileup_restarts.fetch_add(1, Ordering::Relaxed);
@@ -228,13 +228,17 @@ impl Progress {
             .fetch_add(comp_bytes, Ordering::Relaxed);
     }
 
-    /// Number of times a window- or site-mode pileup task had to restart with a longer look-back
-    /// stream to reproduce `htslib`'s `max_depth` read admission exactly (cumulative until
+    /// Number of times a window-mode pileup task had to restart with a longer look-back stream to
+    /// reproduce `htslib`'s `max_depth` read admission for its region exactly (cumulative until
     /// [`Self::reset`]).
     ///
-    /// Restarts are rare: they only happen when reads that start before a window's (or site
-    /// task's) index leaf reach its columns, or a deep pile makes admission depend on earlier
-    /// reads, and `max_depth` is finite. They never change results, only cost.
+    /// Restarts are rare: they only happen for a window that starts inside a large region (not
+    /// in the region's first index leaf), when reads that start before the window's index leaf
+    /// reach its columns, or a deep pile makes admission depend on earlier reads, and
+    /// `max_depth` is finite. The look-back never goes before the start of the region. Site
+    /// mode does not restart (every site is a region of its own, so its stream holds all its
+    /// reads), except for a long site that the planner splits across tasks. Restarts never
+    /// change results, only cost.
     ///
     /// # Examples
     ///
@@ -250,7 +254,7 @@ impl Progress {
     }
 
     /// Compressed BGZF bytes spanned by all restart streams counted in [`Self::pileup_restarts`]
-    /// (for site tasks the whole restart stream, look-back included).
+    /// (the whole restart stream, look-back included).
     ///
     /// See [`Progress::pileup_restarts`].
     pub fn pileup_restart_comp_bytes(&self) -> u64 {

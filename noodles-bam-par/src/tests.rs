@@ -4095,6 +4095,7 @@ fn test_oracle_par_pileup_sites_parity() -> io::Result<()> {
 
         // Generate clustered 1-bp sites + overlapping/duplicate short intervals.
         let mut site_regions = Vec::new();
+        let mut site_specs: Vec<pileup_admission_windows::Spec> = Vec::new();
         let mut target_mask = vec![false; contig_len + 1];
         for _ in 0..25 {
             let a = rng.gen_range(contig_len - 20) + 1;
@@ -4102,6 +4103,7 @@ fn test_oracle_par_pileup_sites_parity() -> io::Result<()> {
                 let p = (a + off).min(contig_len);
                 let pos = Position::try_from(p).unwrap();
                 site_regions.push(Region::new("chr1", pos..=pos));
+                site_specs.push(pileup_admission_windows::Spec::new(0, p, p));
                 target_mask[p] = true;
             }
             if trial % 4 == 0 {
@@ -4109,6 +4111,7 @@ fn test_oracle_par_pileup_sites_parity() -> io::Result<()> {
                 let p1 = Position::try_from(a).unwrap();
                 let p2 = Position::try_from(b).unwrap();
                 site_regions.push(Region::new("chr1", p1..=p2));
+                site_specs.push(pileup_admission_windows::Spec::new(0, a, b));
                 for flag in &mut target_mask[a..=b] {
                     *flag = true;
                 }
@@ -4143,8 +4146,10 @@ fn test_oracle_par_pileup_sites_parity() -> io::Result<()> {
             .cloned()
             .collect();
 
-        // Default-ish depth and tight `max_depth` caps: the htslib `bam_plp` oracle over the
-        // whole contig, restricted to the target positions.
+        // Default-ish depth and tight `max_depth` caps: one htslib `fetch` + `bam_plp` per merged
+        // site (overlapping or identical sites are one fetch, touching ones are separate), over
+        // the reads the fetch returns, restricted to the site's positions.
+        let fetches = depth_per_region::merge_fetches(&site_specs);
         for cfg in [
             cfg,
             cfg.with_max_depth([1, 2, 3][trial % 3]),
@@ -4171,21 +4176,20 @@ fn test_oracle_par_pileup_sites_parity() -> io::Result<()> {
                 );
             }
 
-            let exp_all = oracle_pileup_window(&filtered_records, 1, contig_len, cfg);
-            let expected: Vec<OracleWindowCol> = (1..=contig_len)
-                .filter(|&p| target_mask[p])
-                .filter_map(|p| {
+            let mut expected: Vec<OracleWindowCol> = Vec::new();
+            for f in &fetches {
+                let fetched = depth_per_region::fetched_records(&filtered_records, f);
+                let exp_all = oracle_pileup_window(&fetched, f.start, f.end, cfg);
+                for p in f.start..=f.end {
                     let segs = exp_all.get(&p).cloned().unwrap_or_default();
                     if !segs.is_empty() || !skip_empty {
-                        Some(OracleWindowCol {
+                        expected.push(OracleWindowCol {
                             pos: p,
                             segments: segs,
-                        })
-                    } else {
-                        None
+                        });
                     }
-                })
-                .collect();
+                }
+            }
             assert_eq!(
                 got, expected,
                 "par_pileup_sites trial {trial} max_depth {} mismatch",
@@ -17440,6 +17444,7 @@ mod cg_long_cigar {
 // =============================================================================================
 mod pileup_admission_windows {
     use super::admission_suite::htslib_kept_of;
+    use super::depth_per_region::plan_and_forced_restarts;
     use super::*;
     use csi::binning_index::index::reference_sequence::index::BinnedIndex;
     use noodles_bam::Index as BamIndex;
@@ -18020,32 +18025,10 @@ mod pileup_admission_windows {
             }
         }
 
-        /// Full-contig expected columns (non-empty only), sorted by `(tid, pos)`.
-        pub(super) fn expected(
-            &self,
-            filter_id: u8,
-            max_depth: usize,
-            min_bq: u8,
-        ) -> Arc<Vec<ColSig>> {
-            let key = (filter_id, max_depth.min(i32::MAX as usize), min_bq);
-            if let Some(v) = self.exp.lock().unwrap().get(&key) {
-                return v.clone();
-            }
-            let filter = filter_of(filter_id);
-            let idxs: Vec<usize> = (0..self.recs.len())
-                .filter(|&i| {
-                    let r = &self.recs[i];
-                    filter.matches_decoded(
-                        r.flags(),
-                        r.mapping_quality(),
-                        r.reference_sequence_id(),
-                        r.sequence().as_ref().len(),
-                        r.template_length(),
-                    )
-                })
-                .collect();
-            let kept = htslib_kept_of(&self.recs, &idxs, max_depth);
-            let contribs = self.contribs.get_or_init(|| {
+        /// What every read adds to each column it covers (`build_oracle_columns` of the read on
+        /// its own), computed once.
+        pub(super) fn contribs(&self) -> &[Vec<Contrib>] {
+            self.contribs.get_or_init(|| {
                 self.recs
                     .iter()
                     .map(|rec| {
@@ -18076,7 +18059,37 @@ mod pileup_admission_windows {
                         out
                     })
                     .collect()
-            });
+            })
+        }
+
+        /// Whole-contig expected columns (non-empty only), sorted by `(tid, pos)`: one `bam_plp`
+        /// iterator over every read of a contig. The suites that check regions use
+        /// `Scn::expected_fetches` (`depth_per_region`) instead.
+        pub(super) fn expected(
+            &self,
+            filter_id: u8,
+            max_depth: usize,
+            min_bq: u8,
+        ) -> Arc<Vec<ColSig>> {
+            let key = (filter_id, max_depth.min(i32::MAX as usize), min_bq);
+            if let Some(v) = self.exp.lock().unwrap().get(&key) {
+                return v.clone();
+            }
+            let filter = filter_of(filter_id);
+            let idxs: Vec<usize> = (0..self.recs.len())
+                .filter(|&i| {
+                    let r = &self.recs[i];
+                    filter.matches_decoded(
+                        r.flags(),
+                        r.mapping_quality(),
+                        r.reference_sequence_id(),
+                        r.sequence().as_ref().len(),
+                        r.template_length(),
+                    )
+                })
+                .collect();
+            let kept = htslib_kept_of(&self.recs, &idxs, max_depth);
+            let contribs = self.contribs();
             let mut acc: Vec<Vec<(u32, u64)>> =
                 LENS.iter().map(|&l| vec![(0, FNV); l + 2]).collect();
             for (i, rec) in self.recs.iter().enumerate() {
@@ -18181,55 +18194,6 @@ mod pileup_admission_windows {
         v
     }
 
-    /// Merged per-contig 1-based inclusive intervals of `specs` (what the planner covers).
-    pub(super) fn union(specs: &[Spec]) -> Vec<Vec<(usize, usize)>> {
-        let mut per: Vec<Vec<(usize, usize)>> = vec![Vec::new(); LENS.len()];
-        for s in specs {
-            per[s.tid].push((s.start, s.end));
-        }
-        for v in &mut per {
-            v.sort_unstable();
-            let mut out: Vec<(usize, usize)> = Vec::new();
-            for &(s, e) in v.iter() {
-                match out.last_mut() {
-                    Some(l) if s <= l.1 + 1 => l.1 = l.1.max(e),
-                    _ => out.push((s, e)),
-                }
-            }
-            *v = out;
-        }
-        per
-    }
-
-    /// Expected columns inside `specs`; with `skip_empty == false` empty columns are materialised.
-    pub(super) fn restrict(full: &[ColSig], specs: &[Spec], skip_empty: bool) -> Vec<ColSig> {
-        let mut out = Vec::new();
-        for (tid, ivs) in union(specs).into_iter().enumerate() {
-            for (s, e) in ivs {
-                let lo = full.partition_point(|c| (c.tid as usize, c.pos as usize) < (tid, s));
-                let hi = full.partition_point(|c| (c.tid as usize, c.pos as usize) <= (tid, e));
-                if skip_empty {
-                    out.extend_from_slice(&full[lo..hi]);
-                } else {
-                    let mut it = full[lo..hi].iter().peekable();
-                    for pos in s..=e {
-                        if it.peek().is_some_and(|c| c.pos as usize == pos) {
-                            out.push(*it.next().unwrap());
-                        } else {
-                            out.push(ColSig {
-                                tid: tid as u32,
-                                pos: pos as u32,
-                                depth: 0,
-                                hash: FNV,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        out
-    }
-
     // ---------------------------------------------------------------------------------------
     // Running a configuration
     // ---------------------------------------------------------------------------------------
@@ -18327,6 +18291,17 @@ mod pileup_admission_windows {
         pub(super) windows: usize,
     }
 
+    /// The plan configuration of `cfg`.
+    pub(super) fn plan_of(cfg: &Cfg) -> PlanConfig {
+        let mut plan = PlanConfig::default()
+            .with_target_chunk_bytes(cfg.chunk)
+            .with_halo_bp(cfg.halo);
+        if let Some(w) = cfg.max_win {
+            plan = plan.with_max_window_bp(w);
+        }
+        plan
+    }
+
     pub(super) fn run_cfg(
         scn: &Scn,
         cfg: &Cfg,
@@ -18334,12 +18309,7 @@ mod pileup_admission_windows {
         pool: Option<Arc<rayon::ThreadPool>>,
     ) -> io::Result<Run> {
         let progress = Progress::new();
-        let mut plan = PlanConfig::default()
-            .with_target_chunk_bytes(cfg.chunk)
-            .with_halo_bp(cfg.halo);
-        if let Some(w) = cfg.max_win {
-            plan = plan.with_max_window_bp(w);
-        }
+        let plan = plan_of(cfg);
         let pcfg = PileupConfig::default()
             .with_max_depth(cfg.max_depth)
             .with_min_base_quality(cfg.min_bq)
@@ -18487,11 +18457,7 @@ mod pileup_admission_windows {
         let run = run_cfg(scn, cfg, specs, pool)
             .unwrap_or_else(|e| panic!("run failed: {e}\nconfig {cfg:?}"));
         let used = if cfg.api.single() { &specs[..1] } else { specs };
-        let exp = restrict(
-            &scn.expected(cfg.filter, cfg.max_depth, cfg.min_bq),
-            used,
-            cfg.skip_empty,
-        );
+        let exp = scn.expected_fetches(cfg.filter, cfg.max_depth, cfg.min_bq, used, cfg.skip_empty);
         check(run.sigs.clone(), &exp, cfg.api.ordered(), &|| {
             format!("config {cfg:?}\nregions {used:?}")
         });
@@ -18660,24 +18626,38 @@ mod pileup_admission_windows {
     fn deep_piles_and_long_reads_restart_and_stay_exact() {
         let (scn, rsets) = deep_scn();
         let mut total = 0;
+        let mut forced_total = 0;
         for (i, &depth) in [0usize, 1, 5, 50, 8000].iter().enumerate() {
             let mut cfg = Cfg::base(depth);
             cfg.rset = 1;
             cfg.idx = i % 3;
             cfg.threads = [1, 2, 8][i % 3];
             let run = run_and_check(&scn, &rsets, &cfg, None);
+            // A window that starts in a later index leaf than its region needs a restart when a
+            // read of the region that starts before that leaf covers its first column (derived
+            // from the reads, see `plan_and_forced_restarts`). Windows that start in their
+            // region's own leaf never restart. For the 2^14 indexes some window has such a read; for the 2^12 index none does, so only the lower bound
+            // `restarts >= forced` is checked.
+            let (windows, forced) = plan_and_forced_restarts(&scn, &cfg, &rsets[1]);
+            assert_eq!(windows, run.windows, "the plan is the reader's");
             assert!(
-                run.restarts > 0 && run.restart_bytes > 0,
-                "finite max_depth {depth} on leaf-offset regions must restart ({} restarts)",
+                run.restarts >= forced as u64 && (forced == 0 || run.restart_bytes > 0),
+                "finite max_depth {depth}, index {}: {} restarts, {forced} windows must restart",
+                cfg.idx,
                 run.restarts
             );
+            if cfg.idx < 2 {
+                assert!(forced > 0, "index {}: no window needs a restart", cfg.idx);
+            }
             total += run.restarts;
+            forced_total += forced;
             // Unlimited depth needs no certificate at all.
             let mut unl = cfg.clone();
             unl.max_depth = usize::MAX;
             let run = run_and_check(&scn, &rsets, &unl, None);
             assert_eq!(run.restarts, 0, "unlimited depth must never restart");
         }
+        assert!(forced_total > 0 && total >= forced_total as u64);
         // Internal window boundaries crossing 20-60 kb reads restart even for whole contigs: the
         // planner's own (snapped) split at 66,560 and capped windows.
         let mut cfg = Cfg::base(5);
@@ -18697,38 +18677,63 @@ mod pileup_admission_windows {
         );
     }
 
-    /// Hand-built two-restart chain: E (long) is the second read at its start, so its admission
-    /// depends on F1/F2, which start before the first look-back leaf.
+    /// Hand-built restart chain of a later window of one big region.
+    ///
+    /// Region `c0:40_001-100_000` (one fetch, first leaf 32_768 for 2^14 leaves) is planned as two
+    /// windows with `max_window_bp` 58_000: `40_001-98_000` and `98_001-100_000` (checked below).
+    /// Reads (0-based starts, `end0` exclusive, `max_depth` 2):
+    ///
+    /// ```text
+    /// F1, F2  at 20_000, 50_500 bp  -> end0 70_500   (start before the region's first leaf)
+    /// E0      at 70_000,     50 bp  -> end0 70_050
+    /// E       at 70_000, 30_000 bp  -> end0 100_000   covers the first column of window 2
+    /// ```
+    ///
+    /// Window 1 starts in the region's own leaf, so its stream holds every read of the fetch and
+    /// it never restarts. Window 2 (BAI, query leaf 81_920) sees only E, a read at an incomplete
+    /// start, so its first column is uncertain: restart 1 looks back to leaf 65_536, which holds
+    /// E0 and E but F1/F2 at incomplete starts: E is the second read at its start and K = 1 (E0)
+    /// <= max_depth 2 <= K + U = 3, still undecided: restart 2 (4x look-back) is capped at the
+    /// region's first leaf 32_768, where the stream is complete. F1, F2 and E0 are kept (the
+    /// first read at a start, then 1 < 2) and E is dropped (3 >= 2). So a BAI index restarts
+    /// exactly twice; the chain can never be longer, and the second restart never goes before
+    /// the region's first leaf although F1/F2 start before it. A CSI index may already hold
+    /// F1/F2 in the first stream (its bins' lower offsets), so it restarts once or twice.
     #[test]
     fn restart_chain_reaches_exact_stream() {
         let mut rng = TestRng::new(7);
         let mut v = Vec::new();
         for _ in 0..2 {
-            push(&mut v, 0, 81_900, 0, m(9_000)); // F1, F2: end 90_900
+            push(&mut v, 0, 20_000, 0, m(50_500)); // F1, F2
         }
-        push(&mut v, 0, 90_000, 0, m(50)); // E0 (R1)
-        push(&mut v, 0, 90_000, 0, m(20_000)); // E: ambiguous until F1/F2 are complete
+        push(&mut v, 0, 70_000, 0, m(50)); // E0 (R1)
+        push(&mut v, 0, 70_000, 0, m(30_000)); // E: ambiguous until F1/F2 are complete
         for i in 0..40 {
             push(&mut v, 0, 98_000 + i * 90, 0, varied(&mut rng, true));
         }
         let scn = Scn::build(v, 11);
-        let rsets = vec![vec![Spec::new(0, 98_315, 101_000)]];
+        let rsets = vec![vec![Spec::new(0, 40_001, 100_000)]];
         for idx in 0..3 {
             let mut cfg = Cfg::base(2);
             cfg.idx = idx;
             cfg.threads = 1;
             cfg.chunk = 4 << 20;
+            cfg.max_win = Some(58_000);
             // `mapped_primary` excludes UNMAPPED, so the index query keeps its exact start (with
             // `RecordFilter::all` CSI backs off to earlier windows, which can save a restart).
             cfg.filter = 1;
+            // Two windows; only the second has a read at an incomplete start over its first
+            // column.
+            assert_eq!(
+                plan_and_forced_restarts(&scn, &cfg, &rsets[0]),
+                (2, 1),
+                "index kind {idx}"
+            );
             let run = run_and_check(&scn, &rsets, &cfg, None);
-            if idx == 1 {
-                // noodles' CSI builder merges small bins into their parent, so the index query
-                // of CSI(14) starts at the merged bin's first read: F1/F2 are in the first stream
-                // and the first restart already reaches them.
-                assert!((1..=2).contains(&run.restarts), "index kind {idx}");
-            } else {
+            if idx == 0 {
                 assert_eq!(run.restarts, 2, "index kind {idx}");
+            } else {
+                assert!((1..=2).contains(&run.restarts), "index kind {idx}");
             }
             assert!(run.restart_bytes > 0);
             cfg.filter = 0;
@@ -18816,7 +18821,7 @@ mod pileup_admission_windows {
             })
             .unwrap();
         assert!(token.is_cancelled());
-        let full = scn.expected(0, 5, 0).len();
+        let full = scn.expected_fetches(0, 5, 0, &rsets[1], true).len();
         assert!(out.len() < full, "cancelled run must be partial");
         // A pre-cancelled reader does no work at all.
         let before = progress.pileup_restarts();
@@ -18919,46 +18924,6 @@ mod pileup_admission_windows {
         }
         assert!(internal_total > 6, "{internal_total} internal splits");
     }
-
-    #[test]
-    fn complete_interval_sets_certify_columns() {
-        use crate::admission::{Admission, Complete, Verdict};
-        // Two query streams: starts in [101, 201) and [1001, MAX) are complete.
-        let ivs = [(101u64, 201u64), (1001, u64::MAX)];
-        let mut a = Admission::new(2);
-        a.begin_contig(1, Complete::Intervals(&ivs));
-        // Starts outside both intervals are undecided, including the gap and below `lo`.
-        assert_eq!(a.admit(50, 60), Verdict::Unknown);
-        assert_eq!(a.admit(100, 400), Verdict::Unknown);
-        // Complete start in the first interval: R1 is kept.
-        assert_eq!(a.admit(150, 160), Verdict::Keep);
-        // Gap between the intervals: undecided again.
-        assert_eq!(a.admit(500, 900), Verdict::Unknown);
-        assert_eq!(a.admit(1001, 1010), Verdict::Keep);
-        // Column certainty: `[lo - 1, hi)` of a complete interval, minus Unknown coverage (max
-        // Unknown end0 is 900 here).
-        assert!(!a.is_certain(50));
-        assert!(!a.is_certain(100)); // inside [lo - 1, hi) but covered by the Unknown read up to 400
-        assert!(!a.is_certain(399));
-        assert!(!a.is_certain(500)); // gap
-        assert!(!a.is_certain(899));
-        assert!(a.is_certain(1000));
-        assert!(a.is_certain(1_000_000));
-        // Without unknown reads, certainty is exactly the complete spans.
-        let mut b = Admission::new(2);
-        b.begin_contig(1, Complete::Intervals(&ivs));
-        assert!(!b.is_certain(99));
-        assert!(b.is_certain(100));
-        assert!(b.is_certain(200));
-        assert!(!b.is_certain(201));
-        assert!(!b.is_certain(999));
-        assert!(b.is_certain(1000));
-        // `From(q)` is `[q, MAX)`; `All` is always certain.
-        b.begin_contig(1, Complete::From(11));
-        assert!(!b.is_certain(9) && b.is_certain(10));
-        b.begin_contig(0, Complete::All);
-        assert!(b.is_certain(0));
-    }
 }
 
 // =============================================================================================
@@ -18974,9 +18939,10 @@ mod pileup_admission_windows {
 // a larger sample), `NOODLES_BAM_PAR_MATRIX_SEED=<u64>` replays a sample (the seed is printed).
 // =============================================================================================
 mod pileup_admission_sites {
+    use super::depth_per_region::has_touching_fetches;
     use super::pileup_admission_windows::{
         ColSig, DEPTHS, Scn, Spec, THREADS, col_sig, deep_reads, filter_of, full_matrix, m,
-        matrix_seed, mixed_regions, push, restrict, scaled, short30x_reads, varied,
+        matrix_seed, mixed_regions, push, scaled, short30x_reads, varied,
     };
     use super::*;
     use crate::planner::{merge_bgzf_chunks, plan_sites_for_pileup, query_index_fast};
@@ -19146,6 +19112,32 @@ mod pileup_admission_sites {
         }
     }
 
+    /// The positions the targets of `tasks` cover, as `(contig, start, end)` runs (pieces and
+    /// touching targets joined).
+    fn covered(tasks: &[crate::RegionTask]) -> Vec<(usize, usize, usize)> {
+        let mut v: Vec<(usize, usize, usize)> = tasks
+            .iter()
+            .flat_map(|t| {
+                t.targets
+                    .iter()
+                    .map(|g| (t.reference_sequence_id, g.start.get(), g.end.get()))
+            })
+            .collect();
+        v.sort_unstable();
+        let mut out: Vec<(usize, usize, usize)> = Vec::new();
+        for (tid, start, end) in v {
+            match out.last_mut() {
+                Some(last) if last.0 == tid && start <= last.2 + 1 => last.2 = last.2.max(end),
+                _ => out.push((tid, start, end)),
+            }
+        }
+        out
+    }
+
+    fn count_targets(tasks: &[crate::RegionTask]) -> usize {
+        tasks.iter().map(|t| t.targets.len()).sum()
+    }
+
     // ---------------------------------------------------------------------------------------
     // Running a configuration
     // ---------------------------------------------------------------------------------------
@@ -19288,11 +19280,8 @@ mod pileup_admission_sites {
         let specs = &sets[cfg.rset];
         let run = run_sites(scn, cfg, specs, pool)
             .unwrap_or_else(|e| panic!("run failed: {e}\nconfig {cfg:?}"));
-        let exp = restrict(
-            &scn.expected(cfg.filter, cfg.max_depth, cfg.min_bq),
-            specs,
-            cfg.skip_empty,
-        );
+        let exp =
+            scn.expected_fetches(cfg.filter, cfg.max_depth, cfg.min_bq, specs, cfg.skip_empty);
         check(run.sigs.clone(), &exp, !cfg.fold, &|| {
             format!("config {cfg:?}\nsites {specs:?}")
         });
@@ -19459,10 +19448,10 @@ mod pileup_admission_sites {
         }
     }
 
+    /// Every site is its own fetch whose stream holds all of its reads, so sites never restart.
     #[test]
-    fn deep_piles_and_long_reads_restart_and_stay_exact() {
+    fn deep_piles_and_long_reads_stay_exact_without_restarts() {
         let (scn, sets) = deep_scn();
-        let mut total = 0;
         for (i, &depth) in [0usize, 1, 5, 50, 8000].iter().enumerate() {
             for rset in [2usize, 3, 0] {
                 let mut cfg = SCfg::base(depth);
@@ -19471,30 +19460,21 @@ mod pileup_admission_sites {
                 cfg.threads = [1, 2, 8][i % 3];
                 cfg.fold = (i + rset) % 2 == 0;
                 let run = run_and_check(&scn, &sets.lists, &cfg, None);
-                if rset != 0 {
-                    assert!(
-                        run.restarts > 0 && run.restart_bytes > 0,
-                        "finite max_depth {depth} on set {rset} must restart ({} restarts)",
-                        run.restarts
-                    );
-                }
-                total += run.restarts;
-                // Unlimited depth needs no certificate at all.
-                let mut unl = cfg.clone();
-                unl.max_depth = usize::MAX;
-                let run = run_and_check(&scn, &sets.lists, &unl, None);
-                assert_eq!(run.restarts, 0, "unlimited depth must never restart");
+                assert_eq!(
+                    run.restarts, 0,
+                    "max_depth {depth} on set {rset} restarted: {cfg:?}"
+                );
+                assert_eq!(run.restart_bytes, 0);
             }
         }
-        eprintln!("deep/long site restarts: {total}");
     }
 
-    /// One task with several targets: the first is certain, a middle one needs a restart (undecided
-    /// reads from an incomplete start), a later one in another leaf needs its own restart. Every
-    /// column of every target is emitted exactly once, and the output does not depend on how the
-    /// targets are batched.
+    /// One task with several targets, the middle ones covered by long reads that start before
+    /// their leaves (at an incomplete start of an index query). Every target is a fetch of its
+    /// own whose stream holds all of its reads, so nothing restarts; every column of every target
+    /// is emitted exactly once, and the output does not depend on how the targets are batched.
     #[test]
-    fn restart_in_a_middle_target_emits_later_targets_exactly_once() {
+    fn later_targets_in_one_task_are_emitted_exactly_once_without_restarts() {
         let mut rng = TestRng::new(0x31D1);
         let mut v = Vec::new();
         for (base, n) in [
@@ -19521,7 +19501,6 @@ mod pileup_admission_sites {
             site(0, 135_001),
             site(0, 135_200),
         ]];
-        let mut restarts_one_task = 0;
         for idx in 0..3 {
             for depth in [0usize, 1, 2, 3, 50, usize::MAX] {
                 for (chunk, mt) in [
@@ -19539,18 +19518,11 @@ mod pileup_admission_sites {
                         cfg.fold = fold;
                         cfg.filter = 1;
                         let run = run_and_check(&scn, &sets, &cfg, None);
-                        if depth == usize::MAX {
-                            assert_eq!(run.restarts, 0);
-                        }
-                        if depth == 2 && mt.is_none() && !fold && idx == 0 {
-                            restarts_one_task = run.restarts;
-                        }
+                        assert_eq!(run.restarts, 0, "{cfg:?}");
                     }
                 }
             }
         }
-        // BAI, one task, max_depth 2: the T1 restart and the later, separate T4 restart.
-        assert_eq!(restarts_one_task, 2);
     }
 
     #[test]
@@ -19671,7 +19643,7 @@ mod pileup_admission_sites {
             })
             .unwrap();
         assert!(token.is_cancelled());
-        let full = scn.expected(0, 5, 0).len();
+        let full = scn.expected_fetches(0, 5, 0, &sets.lists[3], true).len();
         assert!(out.iter().map(Vec::len).sum::<usize>() < full);
         // A pre-cancelled reader does no work at all.
         let before = progress.pileup_restarts();
@@ -19698,7 +19670,9 @@ mod pileup_admission_sites {
 
     /// The side table of the site planner: for every task the merged index queries of its
     /// intervals are exactly its chunks, every target lies inside one of them, and tasks that do
-    /// not split multi-leaf sites are identical to the public planner's.
+    /// not split multi-leaf sites are identical to the public planner's. The pileup plan keeps
+    /// sites that only touch as separate targets (one fetch each), so for site lists with
+    /// touching sites it covers the same positions as the public plan, in more targets.
     #[test]
     fn site_planner_side_table_matches_the_task_chunks() {
         let (scn, sets) = deep_scn();
@@ -19782,7 +19756,19 @@ mod pileup_admission_sites {
                                         )
                                         .unwrap()
                                         .0;
-                                    assert_eq!(public, tasks);
+                                    if has_touching_fetches(list) {
+                                        assert_eq!(
+                                            covered(&public),
+                                            covered(&tasks),
+                                            "idx {idx} mt {mt:?} list {li}"
+                                        );
+                                        assert!(
+                                            count_targets(&public) < count_targets(&tasks),
+                                            "touching sites must stay separate targets, list {li}"
+                                        );
+                                    } else {
+                                        assert_eq!(public, tasks);
+                                    }
                                 }
                             }
                         }
@@ -19915,9 +19901,9 @@ mod pileup_admission_sites {
     }
 
     /// Placed-unmapped reads, filtered reads and zero-span reads at sites inside piles do not
-    /// count; checked against many tiny task configurations at once.
+    /// count; checked against many tiny task configurations at once, none of which restarts.
     #[test]
-    fn tiny_tasks_in_deep_piles_are_exact() {
+    fn tiny_tasks_in_deep_piles_are_exact_without_restarts() {
         let (scn, sets) = deep_scn();
         let mut rng = TestRng::new(matrix_seed());
         for _ in 0..scaled(24, 8) {
@@ -19928,7 +19914,7 @@ mod pileup_admission_sites {
             cfg.max_depth = [0usize, 1, 5, 50][rng.gen_range(4)];
             cfg.skip_empty = true;
             let run = run_and_check(&scn, &sets.lists, &cfg, None);
-            assert!(run.restarts > 0, "{cfg:?}");
+            assert_eq!(run.restarts, 0, "{cfg:?}");
         }
     }
 }
@@ -19952,24 +19938,21 @@ mod pileup_admission_sites {
 // a larger sample), `NOODLES_BAM_PAR_MATRIX_SEED=<u64>` replays a sample (the seed is printed).
 // =============================================================================================
 mod pileup_admission_multi {
-    use super::admission_suite::htslib_kept_of;
+    use super::depth_per_region::{Sample, fetch_columns, merge_fetches};
     use super::pileup_admission_sites::{
         READ_HI, dup_overlap, gap_sites, leaf_offset_sites, pile_clusters, short_intervals,
         single_bp_sites, site, spread_sites, wide_intervals,
     };
     use super::pileup_admission_windows::{
         CHUNKS, Contrib, DEPTHS, FNV, Fx, LENS, MAX_WINS, Spec, THREADS, build_indexes, col_sig,
-        deep_reads, filter_of, flag_mix, fold, full_matrix, leaf_offset_regions, m, matrix_seed,
-        mixed_regions, pile, push, scaled, seg_hash, short30x_reads, to_record, union, varied,
+        deep_reads, filter_of, flag_mix, full_matrix, leaf_offset_regions, m, matrix_seed,
+        mixed_regions, pile, push, scaled, seg_hash, short30x_reads, to_record, varied,
         whole_contigs,
     };
     use super::*;
     use crate::MultiPileupColumn;
     use noodles_bam::Index as BamIndex;
-    use std::{
-        collections::HashMap,
-        sync::{Mutex, OnceLock, Weak},
-    };
+    use std::sync::{Mutex, OnceLock, Weak};
 
     const N: usize = 4;
     const XLEN: usize = 20_000;
@@ -20009,8 +19992,6 @@ mod pileup_admission_multi {
 
     /// `(canonical contig, 1-based position, depth, hash)` of a non-empty expected column.
     type SCol = (u32, u32, u32, u64);
-    /// `(filter id, max_depth, min_base_quality)` -> expected columns.
-    type ExpectedCache = HashMap<(u8, usize, u8), Arc<Vec<SCol>>>;
 
     struct Samp {
         /// Canonical contig of every tid of this BAM's header.
@@ -20019,7 +20000,6 @@ mod pileup_admission_multi {
         fix: TempBamFixture,
         idx: [Arc<BamIndex>; 3],
         contribs: OnceLock<Vec<Vec<Contrib>>>,
-        exp: Mutex<ExpectedCache>,
     }
 
     impl Samp {
@@ -20049,31 +20029,12 @@ mod pileup_admission_multi {
                 fix,
                 idx,
                 contribs: OnceLock::new(),
-                exp: Mutex::new(HashMap::new()),
             }
         }
 
-        /// Non-empty columns of this BAM alone, sorted by `(canonical contig, pos)`.
-        fn expected(&self, filter_id: u8, max_depth: usize, min_bq: u8) -> Arc<Vec<SCol>> {
-            let key = (filter_id, max_depth.min(i32::MAX as usize), min_bq);
-            if let Some(v) = self.exp.lock().unwrap().get(&key) {
-                return v.clone();
-            }
-            let filter = filter_of(filter_id);
-            let idxs: Vec<usize> = (0..self.recs.len())
-                .filter(|&i| {
-                    let r = &self.recs[i];
-                    filter.matches_decoded(
-                        r.flags(),
-                        r.mapping_quality(),
-                        r.reference_sequence_id(),
-                        r.sequence().as_ref().len(),
-                        r.template_length(),
-                    )
-                })
-                .collect();
-            let kept = htslib_kept_of(&self.recs, &idxs, max_depth);
-            let contribs = self.contribs.get_or_init(|| {
+        /// What every read adds to each column it covers, computed once.
+        fn contribs(&self) -> &[Vec<Contrib>] {
+            self.contribs.get_or_init(|| {
                 self.recs
                     .iter()
                     .map(|rec| {
@@ -20103,40 +20064,36 @@ mod pileup_admission_multi {
                         out
                     })
                     .collect()
-            });
-            let mut acc: Vec<Vec<(u32, u64)>> = self
-                .order
-                .iter()
-                .map(|&c| vec![(0, FNV); canon_len(c) + 2])
-                .collect();
-            for (i, rec) in self.recs.iter().enumerate() {
-                if !kept[i] {
-                    continue;
-                }
-                let Some(tid) = rec.reference_sequence_id() else {
-                    continue;
-                };
-                for c in &contribs[i] {
-                    if min_bq > 0 && !c.del_or_skip && c.qual.is_none_or(|q| q < min_bq) {
-                        continue;
-                    }
-                    let e = &mut acc[tid][c.pos as usize];
-                    e.0 += 1;
-                    e.1 = fold(e.1, c.hash);
-                }
-            }
-            let mut out: Vec<SCol> = Vec::new();
-            for (tid, cols) in acc.iter().enumerate() {
-                for (pos, &(depth, hash)) in cols.iter().enumerate() {
-                    if depth > 0 {
-                        out.push((self.order[tid] as u32, pos as u32, depth, hash));
-                    }
-                }
-            }
-            out.sort_unstable_by_key(|c| (c.0, c.1));
-            let out = Arc::new(out);
-            self.exp.lock().unwrap().insert(key, out.clone());
-            out
+            })
+        }
+
+        /// Non-empty columns of this BAM alone when every merged region of `specs` (canonical
+        /// contigs) is one htslib `fetch` + `pileup` of it (`depth_per_region::fetch_columns`),
+        /// sorted by `(canonical contig, pos)`.
+        fn expected_fetches(
+            &self,
+            filter_id: u8,
+            max_depth: usize,
+            min_bq: u8,
+            specs: &[Spec],
+        ) -> Vec<SCol> {
+            let tid_of = |c: usize| self.order.iter().position(|&o| o == c);
+            let sample = Sample {
+                recs: &self.recs,
+                contribs: self.contribs(),
+                tid_of: &tid_of,
+            };
+            fetch_columns(
+                &sample,
+                &filter_of(filter_id),
+                max_depth,
+                min_bq,
+                specs,
+                true,
+            )
+            .into_iter()
+            .map(|c| (c.tid, c.pos, c.depth, c.hash))
+            .collect()
         }
     }
 
@@ -20266,48 +20223,52 @@ mod pileup_admission_multi {
     }
 
     /// The multi-columns inside `specs` (canonical contigs = the primary reader's tids) from the
-    /// per-sample expected columns, with the multi API's `skip_empty` rule.
-    fn combine(per_sample: &[Arc<Vec<SCol>>], specs: &[Spec], skip_empty: bool) -> Vec<MCol> {
+    /// per-sample expected columns, with the multi API's `skip_empty` rule. Each merged fetch
+    /// region (`merge_fetches`) is emitted on its own, in genomic order.
+    fn combine(per_sample: &[Vec<SCol>], specs: &[Spec], skip_empty: bool) -> Vec<MCol> {
         let mut out = Vec::new();
-        for (c, ivs) in union(specs).into_iter().enumerate() {
-            for (s, e) in ivs {
-                let mut cur: Vec<&[SCol]> = per_sample
-                    .iter()
-                    .map(|v| {
-                        let lo = v.partition_point(|x| (x.0 as usize, x.1 as usize) < (c, s));
-                        let hi = v.partition_point(|x| (x.0 as usize, x.1 as usize) <= (c, e));
-                        &v[lo..hi]
-                    })
-                    .collect();
-                let mut emit = |pos: usize, cur: &mut Vec<&[SCol]>| {
-                    let mut per = Vec::with_capacity(cur.len());
-                    for sl in cur.iter_mut() {
-                        match sl.first() {
-                            Some(x) if x.1 as usize == pos => {
-                                per.push((x.2, x.3));
-                                *sl = &sl[1..];
-                            }
-                            _ => per.push((0, FNV)),
+        for Spec {
+            tid: c,
+            start: s,
+            end: e,
+        } in merge_fetches(specs)
+        {
+            let mut cur: Vec<&[SCol]> = per_sample
+                .iter()
+                .map(|v| {
+                    let lo = v.partition_point(|x| (x.0 as usize, x.1 as usize) < (c, s));
+                    let hi = v.partition_point(|x| (x.0 as usize, x.1 as usize) <= (c, e));
+                    &v[lo..hi]
+                })
+                .collect();
+            let mut emit = |pos: usize, cur: &mut Vec<&[SCol]>| {
+                let mut per = Vec::with_capacity(cur.len());
+                for sl in cur.iter_mut() {
+                    match sl.first() {
+                        Some(x) if x.1 as usize == pos => {
+                            per.push((x.2, x.3));
+                            *sl = &sl[1..];
                         }
+                        _ => per.push((0, FNV)),
                     }
-                    out.push(MCol {
-                        c: c as u32,
-                        pos: pos as u32,
-                        per,
-                    });
-                };
-                if skip_empty {
-                    while let Some(pos) = cur
-                        .iter()
-                        .filter_map(|sl| sl.first().map(|x| x.1 as usize))
-                        .min()
-                    {
-                        emit(pos, &mut cur);
-                    }
-                } else {
-                    for pos in s..=e {
-                        emit(pos, &mut cur);
-                    }
+                }
+                out.push(MCol {
+                    c: c as u32,
+                    pos: pos as u32,
+                    per,
+                });
+            };
+            if skip_empty {
+                while let Some(pos) = cur
+                    .iter()
+                    .filter_map(|sl| sl.first().map(|x| x.1 as usize))
+                    .min()
+                {
+                    emit(pos, &mut cur);
+                }
+            } else {
+                for pos in s..=e {
+                    emit(pos, &mut cur);
                 }
             }
         }
@@ -20529,11 +20490,11 @@ mod pileup_admission_multi {
         let run = run_multi(fix, cfg, specs)
             .unwrap_or_else(|e| panic!("run failed: {e}\nconfig {cfg:?}"));
         let used = if cfg.api.single() { &specs[..1] } else { specs };
-        let per: Vec<Arc<Vec<SCol>>> = fix
+        let per: Vec<Vec<SCol>> = fix
             .samples
             .iter()
             .enumerate()
-            .map(|(i, s)| s.expected(cfg.filters[i], cfg.max_depth, cfg.min_bq))
+            .map(|(i, s)| s.expected_fetches(cfg.filters[i], cfg.max_depth, cfg.min_bq, used))
             .collect();
         let exp = combine(&per, used, cfg.skip_empty);
         check(run.cols.clone(), &exp, cfg.api.ordered(), &|| {
@@ -20722,8 +20683,8 @@ mod pileup_admission_multi {
     }
 
     /// 30x / 20x short-read samples never restart (leaf + 1024 snapped splits, sites away from
-    /// leaf starts); restarts only happen in the deep / long-read samples, and only for a finite
-    /// `max_depth`.
+    /// leaf starts); restarts only happen in the deep / long-read samples, only in windows (sites
+    /// never restart), and only for a finite `max_depth`.
     #[test]
     fn short_samples_never_restart_and_restarts_stay_in_deep_samples() {
         let fix = fix();
@@ -20753,11 +20714,11 @@ mod pileup_admission_multi {
                     let run = run_and_check(&fix, &sets, &cfg);
                     assert_eq!(run.restarts[0], 0, "30x short sample restarted: {cfg:?}");
                     assert_eq!(run.restarts[3], 0, "20x short sample restarted: {cfg:?}");
-                    if d == usize::MAX {
+                    if d == usize::MAX || api.sites() {
                         assert_eq!(
                             run.restarts,
                             vec![0; N],
-                            "unlimited depth restarts: {cfg:?}"
+                            "unlimited depth or sites restarted: {cfg:?}"
                         );
                     }
                     deep_restarts += run.restarts[1] + run.restarts[2];
@@ -20767,11 +20728,11 @@ mod pileup_admission_multi {
         assert!(deep_restarts > 0, "the deep / long samples never restarted");
     }
 
-    /// One task with several targets: the deep sample restarts in the middle targets (its long
-    /// reads start before the leaves of those targets); the other samples are untouched and every
-    /// column is emitted exactly once.
+    /// One task with several targets, the deep sample covered by long reads that start before the
+    /// leaves of the middle targets: no sample restarts (every target is a fetch of its own whose
+    /// stream holds all of its reads) and every column is emitted exactly once.
     #[test]
-    fn forced_restart_of_one_sample_in_the_middle_of_a_multi_site_task() {
+    fn one_multi_site_task_with_a_deep_sample_is_exact_without_restarts() {
         let fix = fix();
         let sites = vec![
             site(0, 10_500),
@@ -20791,11 +20752,9 @@ mod pileup_admission_multi {
                 cfg.threads = 2;
                 cfg.rot = rot;
                 let run = run_and_check(&fix, &sets, &cfg);
-                assert_eq!(run.restarts[0], 0, "{cfg:?}");
-                assert_eq!(run.restarts[3], 0, "{cfg:?}");
-                assert!(run.restarts[1] > 0, "deep sample did not restart: {cfg:?}");
+                assert_eq!(run.restarts, vec![0; N], "{cfg:?}");
 
-                // A single task: the restart really happens in the middle of it.
+                // A single task: the middle targets are in the middle of it.
                 let progress: Vec<Arc<Progress>> = (0..N).map(|_| Progress::new()).collect();
                 let multi = build_multi(&fix, &cfg, &progress, None).unwrap();
                 let regions: Vec<Region> = sites.iter().map(Spec::region).collect();
@@ -20811,11 +20770,11 @@ mod pileup_admission_multi {
                     )
                     .unwrap();
                 assert_eq!(parts.len(), 1, "expected a single site task: {cfg:?}");
-                let first_restart_col = parts[0]
+                let first_middle_col = parts[0]
                     .iter()
                     .position(|c| c.pos >= 17_000)
                     .expect("columns at the middle target");
-                assert!(first_restart_col > 0, "columns before the restart: {cfg:?}");
+                assert!(first_middle_col > 0, "columns before the middle: {cfg:?}");
             }
         }
     }
@@ -20896,7 +20855,7 @@ mod pileup_admission_multi {
             .samples
             .iter()
             .enumerate()
-            .map(|(i, s)| s.expected(cfg.filters[i], 5, 0))
+            .map(|(i, s)| s.expected_fetches(cfg.filters[i], 5, 0, &rsets[1]))
             .collect();
         let full = combine(&per, &rsets[1], true).len();
         let got: usize = parts.iter().map(Vec::len).sum();
@@ -21499,4 +21458,5 @@ mod cycle8_open_unindexed;
 mod cycle8_par_records;
 mod cycle8_query;
 mod cycle8_stream_cancel;
+mod depth_per_region;
 mod sites_plan;

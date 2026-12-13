@@ -107,6 +107,29 @@
 
 ### Changed
 
+  * bam-par/pileup: **Behaviour change.** `PileupConfig::max_depth` now follows `rust-htslib` and
+    `pysam`: `fetch(region)`, then `pileup()` with `set_max_depth`, for each region you pass
+    (each site of `par_pileup_sites*`, each sample of a `MultiBamReader`). It used to run
+    htslib's admission over the whole contig, so a deep pile that ends before a region could
+    still drop reads at the region. Now it runs only over the reads `fetch` returns for the
+    region (mapped reads that pass the `RecordFilter` and touch it), in file order, with a
+    fresh iterator per fetch. The rule itself is unchanged (the first read at a start is always
+    kept, depth may exceed `max_depth`). Results differ from before only where a region's depth
+    nears `max_depth`, and where regions or sites only touch (`1-1000` and `1001-2000`, sites
+    `100` and `101`): they are separate fetches now. Overlapping or identical ones are still
+    merged, so each column is reported once. Without regions each contig is one fetch (same as
+    before); unlimited `max_depth`, `par_depth*` and the public planners are unchanged; results
+    still do not depend on threads, windows, `PlanConfig` or `IoMode`. Sites never restart, except
+    a site longer than an index leaf that is split across tasks (`Progress::pileup_restarts`
+    otherwise only counts windows inside a large region, and a restart looks
+    back at most to the start of its region). `depth_cap_bench` (benchmark tooling), `chr20_slice.bam`, 12T,
+    `max_depth` 8000 on both sides, rust-htslib `fetch` + `pileup` at its best batch size, 2
+    rounds, ms: 10k sparse sites `par_pileup_sites` 22.2 / 22.8 -> 12.2 / 11.5 (rust-htslib
+    19-20), as 500 bp windows 22.6 / 23.0 -> 11.2 / 11.0; deep sites 41.5 / 41.8 -> 21.8 / 23.0
+    (rust-htslib ~88), deep 500 bp windows 81.1 / 82.3 -> 61.7 / 62.9; 50k sites 42.3 / 40.1 ->
+    20.9 / 22.7 (rust-htslib ~50), 500 bp windows 44.2 / 43.0 -> 25.0 / 25.0. Site restarts on
+    the three site sets 304 / 199 / 446 -> 0.
+
   * bam-par/plan: `par_pileup_sites` puts only sites of one index leaf (`2^min_shift` bp, 16 kb
     for a BAI) into a task, so a task reads only around its sites and no longer streams the
     file between sites that happen to be close in compressed bytes (the coarse bins' chunks of
@@ -241,8 +264,8 @@
     `par_pileup_sites_fold`) and `MultiBamReader` (`par_pileup`,
     `par_pileup_windows[_fold]`, `par_pileup_sites[_fold]`), where every sample (BAM)
     follows htslib on its own over the reads its reader's `RecordFilter` accepts.
-    A column equals what an htslib pileup iterator over the whole contig yields: reads
-    are admitted in file order (after the `RecordFilter`); the first read at each start
+    A column equals what an htslib pileup iterator yields (over the fetched region, see
+    "Changed"): reads are admitted in file order (after the `RecordFilter`); the first read at each start
     is always kept; a later read at the same start `P` is dropped iff at least
     `max_depth` kept reads have an exclusive end `>= P` (kept reads that still cover `P`,
     and kept reads whose last base is the one just before `P`: htslib only removes reads
@@ -253,14 +276,13 @@
     skipped before admission (previously placed-unmapped reads could enter the pileup);
     zero-reference-span reads never appear in a column. The old behaviour (at most
     `max_depth` active reads per column) is gone from all paths.
-    Results do not depend on regions or sites, window or task boundaries, `PlanConfig`
+    Results do not depend on window or task boundaries, `PlanConfig`
     (`target_chunk_bytes`, `max_targets_per_task`, ...), thread count or `IoMode`: when
-    the index stream of a window or site task cannot decide a read's admission (reads that
-    start before the task's index leaves, or deep piles whose admission depends on
-    earlier reads), the task is transparently re-read from further back (4x longer
-    look-back per attempt, ending at the contig's first record), emitting each column
-    exactly once. Site mode decides it per target column from the index queries the
-    task's chunks were built from. New `Progress::pileup_restarts()` and
+    the index stream of a window cannot decide a read's admission (reads that
+    start before the window's index leaf, or deep piles whose admission depends on
+    earlier reads), the window is transparently re-read from further back (4x longer
+    look-back per attempt, ending at the start of its region), emitting each column
+    exactly once. New `Progress::pileup_restarts()` and
     `Progress::pileup_restart_comp_bytes()` expose how often and how much. In a
     `MultiBamReader` only the affected sample is re-read (its own index, with its own leaf
     size, decides the look-back); the other samples keep their streams, and the counters
@@ -268,7 +290,7 @@
     headers (the same contig can have different tids), indexes (BAI / CSI of any
     `min_shift`) and filters.
     Cross-checked against real htslib 1.25 (`bam_plp_auto` over whole contigs, restricted to
-    the requested columns) on synthetic adversarial BAMs (BAI, CSI `min_shift` 14 and 12) and
+    the requested columns; before the per-region rule of "Changed") on synthetic adversarial BAMs (BAI, CSI `min_shift` 14 and 12) and
     a real 298 MiB BAM: 0 mismatches (CSIs built by `noodles-csi` lose long reads in
     htslib too, see `TODO.md`).
 

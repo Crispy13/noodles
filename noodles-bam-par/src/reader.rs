@@ -41,7 +41,7 @@ use crate::{
     planner::{
         ByteChunk, PlanConfig, RegionTask, WindowTask, find_unmapped_start_vpos,
         plan_regions_for_sites_with_filter, plan_regions_with_filter, plan_sites_for_pileup,
-        plan_whole_file_with_tail_sync, plan_windows_all, plan_windows_for_pileup,
+        plan_whole_file_with_tail_sync, plan_windows_all, plan_windows_for_pileup_segs,
         resolve_closed_region, sum_chunk_comp_bytes,
     },
     progress::{CancelToken, CancelWatch, Progress},
@@ -2048,7 +2048,9 @@ impl ParallelReader {
     ///
     /// # Regions and order
     ///
-    /// Overlapping or touching `regions` are merged, so every column is visited once. The results come in
+    /// Overlapping or identical `regions` are merged into one fetch, so every column is visited
+    /// once. Regions that only touch (`1-1000` and `1001-2000`) are separate fetches for
+    /// [`PileupConfig::max_depth`], and their columns are visited once each. The results come in
     /// the order of the contigs in the header and then by position, not in the order of `regions`.
     /// A region is clamped to its contig: a read that overhangs the end of the contig (for example on a
     /// circular chrM) gives no column past it.
@@ -2092,8 +2094,8 @@ impl ParallelReader {
             return Ok(Vec::new());
         }
         self.source.advise_sequential();
-        let (windows, single_prefix) = self.install(|| {
-            plan_windows_for_pileup(
+        let (windows, single_prefix, segs) = self.install(|| {
+            plan_windows_for_pileup_segs(
                 &self.header,
                 index,
                 regions,
@@ -2115,9 +2117,14 @@ impl ParallelReader {
                 let task = &windows[i];
                 let mut acc = init();
                 let engine = engine_opt.expect("pileup engine pooled");
-                let complete = engine.run_window(task, stream, config, &admit_ctx, |col| {
-                    f(&mut acc, task, col)
-                })?;
+                let complete = engine.run_window(
+                    task,
+                    &segs[task.window_index],
+                    stream,
+                    config,
+                    &admit_ctx,
+                    |col| f(&mut acc, task, col),
+                )?;
                 // A window cut short by cancellation is dropped, not returned partly filled.
                 Ok((task.window_index, complete.then_some(acc)))
             },
@@ -2172,8 +2179,8 @@ impl ParallelReader {
             return Ok(Vec::new());
         }
         self.source.advise_sequential();
-        let (windows, single_prefix) = self.install(|| {
-            plan_windows_for_pileup(
+        let (windows, single_prefix, segs) = self.install(|| {
+            plan_windows_for_pileup_segs(
                 &self.header,
                 index,
                 regions,
@@ -2195,7 +2202,14 @@ impl ParallelReader {
                 let task = &windows[i];
                 let engine = engine_opt.expect("pileup engine pooled");
                 engine
-                    .run_window(task, stream, config, &admit_ctx, |col| f(acc, task, col))
+                    .run_window(
+                        task,
+                        &segs[task.window_index],
+                        stream,
+                        config,
+                        &admit_ctx,
+                        |col| f(acc, task, col),
+                    )
                     .map(drop)
             },
             std::convert::identity,
@@ -2206,18 +2220,19 @@ impl ParallelReader {
     /// grouping nearby sites into tasks (only sites of one index leaf, 16 kb for a BAI, share a
     /// task) and jumping directly across gap coordinates.
     ///
-    /// Overlapping or duplicate input intervals in `sites` are merged into strictly disjoint spans
+    /// Overlapping or identical input intervals in `sites` are merged into strictly disjoint spans
     /// so every covered coordinate is visited at most once, and results are returned in
     /// deterministic genomic order.
     ///
-    /// Columns follow `htslib` exactly, see [`PileupConfig::max_depth`]: each emitted column is the
-    /// column an `htslib` pileup iterator over the whole contig yields, however the sites are
-    /// batched into tasks ([`PlanConfig::with_max_targets_per_task`],
-    /// [`PlanConfig::with_target_chunk_bytes`]), whatever the thread count or [`IoMode`]. A task
-    /// whose index stream cannot decide a read's admission is transparently re-read from further
-    /// back ([`Progress::pileup_restarts`]). As in the window mode, internal byte-balanced splits
-    /// of long multi-leaf sites are placed `1024` bp inside an index leaf, so [`Self::plan_sites`]
-    /// (which reports the unsnapped plan) can differ from the tasks actually run for such sites.
+    /// Columns follow `rust-htslib`'s `fetch` + `pileup`, see [`PileupConfig::max_depth`]: every
+    /// site is a fetch of its own, and each emitted column is the column an `htslib` pileup
+    /// iterator over the reads of that site yields, however the sites are batched into tasks
+    /// ([`PlanConfig::with_max_targets_per_task`], [`PlanConfig::with_target_chunk_bytes`]),
+    /// whatever the thread count or [`IoMode`]. A site never needs a re-read
+    /// ([`Progress::pileup_restarts`]); only a long interval that is split across tasks can. As in
+    /// the window mode, internal byte-balanced splits of long multi-leaf sites are placed `1024`
+    /// bp inside an index leaf, so [`Self::plan_sites`] (which reports the unsnapped plan) can
+    /// differ from the tasks actually run for such sites.
     ///
     /// After a [`CancelToken`] fires the call returns `Ok` with an incomplete result: the columns
     /// already handed to `f` are exact, and a task cut short is dropped from the returned `Vec`
@@ -2237,7 +2252,9 @@ impl ParallelReader {
     ///
     /// # Order
     ///
-    /// Overlapping or touching `sites` are merged, so every column is visited once. The results come in
+    /// Overlapping or identical `sites` are merged into one fetch, so every column is visited
+    /// once. Sites that only touch (`chr1:100` and `chr1:101`) are separate fetches for
+    /// [`PileupConfig::max_depth`], and their columns are visited once each. The results come in
     /// the order of the contigs in the header and then by position, not in the order of `sites`.
     ///
     /// # Examples
@@ -2276,7 +2293,7 @@ impl ParallelReader {
             return Ok(Vec::new());
         }
         self.source.advise_random();
-        let (tasks, single_prefix, queries) = self.install(|| {
+        let (tasks, single_prefix, _) = self.install(|| {
             plan_sites_for_pileup(
                 &self.header,
                 index,
@@ -2299,14 +2316,10 @@ impl ParallelReader {
                 let task = &tasks[i];
                 let mut acc = init();
                 let engine = engine_opt.expect("pileup engine pooled");
-                let complete = engine.run_region_task_sites(
-                    task,
-                    &queries[task.task_index],
-                    stream,
-                    config,
-                    &admit_ctx,
-                    |col| f(&mut acc, col),
-                )?;
+                let complete =
+                    engine.run_region_task_sites(task, stream, config, &admit_ctx, |col| {
+                        f(&mut acc, col)
+                    })?;
                 // A task cut short by cancellation is dropped, not returned partly filled.
                 Ok((task.task_index, complete.then_some(acc)))
             },
@@ -2358,7 +2371,7 @@ impl ParallelReader {
             return Ok(Vec::new());
         }
         self.source.advise_random();
-        let (tasks, single_prefix, queries) = self.install(|| {
+        let (tasks, single_prefix, _) = self.install(|| {
             plan_sites_for_pileup(
                 &self.header,
                 index,
@@ -2381,14 +2394,7 @@ impl ParallelReader {
                 let task = &tasks[i];
                 let engine = engine_opt.expect("pileup engine pooled");
                 engine
-                    .run_region_task_sites(
-                        task,
-                        &queries[task.task_index],
-                        stream,
-                        config,
-                        &admit_ctx,
-                        |col| f(acc, col),
-                    )
+                    .run_region_task_sites(task, stream, config, &admit_ctx, |col| f(acc, col))
                     .map(drop)
             },
             std::convert::identity,
@@ -4534,7 +4540,9 @@ pub(crate) fn finalize_depth_diff(depths: &mut [u32]) {
 /// Every call here runs [`par_pileup_windows`](ParallelReader::par_pileup_windows) underneath, so
 /// the order of the results (header contig order for several regions), the clamping of a region to
 /// its contig (no column past the contig end, also for reads that overhang it) and the cancel
-/// behavior (the complete windows only) are the ones described there.
+/// behavior (the complete windows only) are the ones described there. [`PileupConfig::max_depth`]
+/// is applied per region, as `fetch(region)` + `pileup()` do in `rust-htslib`: overlapping or
+/// identical regions are one fetch, regions that only touch are separate fetches.
 ///
 /// # Examples
 ///

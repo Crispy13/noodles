@@ -158,6 +158,21 @@ readers, and the fastest of the three batch sizes is the baseline of every row. 
 with unlimited `max_depth`. `par_pileup_sites` and the 1-bp `par_fetch_regions` rows get the raw
 1-bp sites and group them themselves.
 
+A separate comparison at the default cap (`max_depth` 8000 on both sides, so `par_pileup_sites`
+follows `rust-htslib`'s `fetch` + `pileup` per site) is in the tmp tooling `depth_cap_bench`.
+`chr20_slice.bam`, 12 threads, `rust-htslib` at its best batch size, 2 rounds, ms. "Whole contig"
+is the earlier rule that ran the admission over the whole contig:
+
+| Sites | `par_pileup_sites`, whole contig | `par_pileup_sites`, per site | `rust-htslib` |
+|---|---:|---:|---:|
+| 10k sparse | 22.2 / 22.8 | **12.2 / 11.5** | 19-20 |
+| deep (19.6k) | 41.5 / 41.8 | **21.8 / 23.0** | ~88 |
+| 50k | 42.3 / 40.1 | **20.9 / 22.7** | ~50 |
+
+The same sites as 500 bp windows (`par_pileup_windows`): 22.6 / 23.0 -> 11.2 / 11.0, deep
+81.1 / 82.3 -> 61.7 / 62.9, 50k 44.2 / 43.0 -> 25.0 / 25.0. Site restarts on the three sets:
+304 / 199 / 446 -> 0.
+
 ### Pileup numbers
 
 These were the bullets under "Choosing the right pileup API" in the README.

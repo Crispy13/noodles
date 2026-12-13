@@ -1,7 +1,10 @@
 //! Unified `.bai` / `.csi` compressed-byte-weighted partition planning, BED coalescing,
 //! and unmapped-tail subdivision.
 
-use std::{io, ops::Bound};
+use std::{
+    io,
+    ops::{Bound, Range},
+};
 
 use noodles_bam::{Index as BamIndex, bai};
 use noodles_bgzf::VirtualPosition;
@@ -16,7 +19,9 @@ use noodles_csi::{
 use noodles_sam as sam;
 use rayon::prelude::*;
 
-use crate::{block_stream::BlockSource, progress::CancelToken, sync::plan_unindexed_range};
+use crate::{
+    admission::Seg, block_stream::BlockSource, progress::CancelToken, sync::plan_unindexed_range,
+};
 
 const BAI_LINEAR_SHIFT: usize = 14; // 16,384 bp per BAI linear index bin
 const BAI_METADATA_BIN: usize = 37_450;
@@ -459,7 +464,7 @@ pub(crate) fn index_shift(index: &BamIndex) -> usize {
 /// First 0-based coordinate of the index leaf (a `2^min_shift` window, the BAI linear-index /
 /// CSI leaf-bin granule) that contains the 0-based coordinate `pos0`.
 ///
-/// Coordinate convention: this and [`leaf_end`] are **0-based**, while [`query_index_fast`] takes
+/// Coordinate convention: this and `leaf_end` are **0-based**, while [`query_index_fast`] takes
 /// 1-based inclusive [`Position`]s. To query the leaf-widened interval of the 0-based inclusive
 /// interval `[y0, e0]` use `Position(leaf_floor(y0) + 1)` and `Position(leaf_end(e0))`.
 /// Leaf shift of `index` exactly as [`query_index_fast`] derives it.
@@ -479,6 +484,7 @@ pub(crate) fn leaf_floor(pos0: u64, min_shift: u8) -> u64 {
 /// Exclusive 0-based end of the index leaf containing `pos0`; equivalently the **1-based
 /// inclusive** last position of that leaf, which is what [`query_index_fast`] expects as `end`.
 #[inline]
+#[cfg(test)]
 pub(crate) fn leaf_end(pos0: u64, min_shift: u8) -> u64 {
     ((pos0 >> min_shift) + 1) << min_shift
 }
@@ -1856,6 +1862,7 @@ pub(crate) fn plan_regions_for_sites_with_filter(
         include_empty,
         min_parallel_tasks,
         0,
+        false,
     )
     .map(|(tasks, single_prefix, _)| (tasks, single_prefix))
 }
@@ -1863,8 +1870,12 @@ pub(crate) fn plan_regions_for_sites_with_filter(
 /// [`plan_regions_for_sites_with_filter`] for the site-mode pileup engines: internal byte-balanced
 /// split points of multi-leaf sites are placed at `leaf_floor(pos) + PILEUP_SPLIT_OFFSET_BP`, and
 /// the index-query intervals behind every task's chunks are returned next to the tasks (indexed
-/// by [`RegionTask::task_index`]) so the pileup knows which read starts the task's stream
-/// contains completely.
+/// by [`RegionTask::task_index`]).
+///
+/// Every target is one `htslib` fetch (see `PileupConfig::max_depth`): sites that overlap or are
+/// identical are merged into one target, sites that only touch stay separate targets. A long site
+/// that is split into several targets marks every piece after the first with the start of the
+/// whole site in [`TargetRegion::dedup_start`], so the engine knows the pieces belong to one fetch.
 pub(crate) fn plan_sites_for_pileup(
     header: &sam::Header,
     index: &BamIndex,
@@ -1883,6 +1894,7 @@ pub(crate) fn plan_sites_for_pileup(
         include_empty,
         min_parallel_tasks,
         PILEUP_SPLIT_OFFSET_BP,
+        true,
     )
 }
 
@@ -1896,6 +1908,7 @@ fn plan_sites_impl(
     include_empty: bool,
     min_parallel_tasks: Option<usize>,
     split_offset_bp: usize,
+    for_pileup: bool,
 ) -> io::Result<(Vec<RegionTask>, usize, SiteQueries)> {
     if sites.is_empty() {
         return Ok((Vec::new(), 0, Vec::new()));
@@ -1912,7 +1925,7 @@ fn plan_sites_impl(
     for (ref_id, start, end) in resolved {
         if let Some(last) = merged.last_mut()
             && last.0 == ref_id
-            && start.get() <= last.2.get().saturating_add(1)
+            && start.get() <= last.2.get().saturating_add(usize::from(!for_pileup))
         {
             if end > last.2 {
                 last.2 = end;
@@ -1960,8 +1973,10 @@ fn plan_sites_impl(
                     pts,
                 )?;
                 let mut local = Vec::with_capacity(subs.len());
-                for (s, e) in subs {
+                for (piece_idx, (s, e)) in subs.into_iter().enumerate() {
                     let chunks = query_index_fast(index, ref_id, s, e, exclude_unmapped)?;
+                    // A pileup piece after the first continues the fetch that began at `start`.
+                    let dedup_start = (for_pileup && piece_idx > 0).then_some(start);
                     if let Some(tile) = make_raw_tile_from_chunks(
                         index,
                         ref_id,
@@ -1971,7 +1986,7 @@ fn plan_sites_impl(
                             original_index: 0,
                             start: s,
                             end: e,
-                            dedup_start: None,
+                            dedup_start,
                         }],
                         chunks,
                         include_empty,
@@ -2055,8 +2070,57 @@ pub(crate) fn plan_windows_all(
         exclude_unmapped,
         min_parallel_tasks,
         0,
+        false,
     )
+    .map(|(windows, single_prefix, _)| (windows, single_prefix))
 }
+
+/// One planning span, its split points and the range of fetch regions inside it.
+type SpanInput = ((FetchRegion, Option<BinPoints>), Range<usize>);
+
+/// A resolved fetch region: contig id, 1-based inclusive bounds and the contig length.
+pub(crate) type FetchRegion = (usize, Position, Position, usize);
+
+/// Merges the regions of `resolved` (sorted by contig, start, end) that overlap or are identical
+/// into their union; regions that only touch stay apart. Each is one `htslib` fetch.
+pub(crate) fn merge_fetch_regions(resolved: Vec<FetchRegion>) -> Vec<FetchRegion> {
+    let mut fetches: Vec<FetchRegion> = Vec::with_capacity(resolved.len());
+    for (ref_id, start, end, contig_len) in resolved {
+        if let Some(last) = fetches.last_mut()
+            && last.0 == ref_id
+            && start <= last.2
+        {
+            if end > last.2 {
+                last.2 = end;
+            }
+            continue;
+        }
+        fetches.push((ref_id, start, end, contig_len));
+    }
+    fetches
+}
+
+/// The fetch regions of `span_fetches` (sorted, disjoint, one contig) that intersect the window
+/// `emit_start..=emit_end`, whole.
+pub(crate) fn window_segs_of(
+    span_fetches: &[FetchRegion],
+    emit_start: Position,
+    emit_end: Position,
+) -> Vec<Seg> {
+    let lo = span_fetches.partition_point(|f| f.2 < emit_start);
+    let hi = span_fetches.partition_point(|f| f.1 <= emit_end);
+    span_fetches[lo..hi.max(lo)]
+        .iter()
+        .map(|f| Seg {
+            start: f.1.get(),
+            end: f.2.get(),
+        })
+        .collect()
+}
+
+/// Per window (indexed by [`WindowTask::window_index`]): the fetch regions that intersect its
+/// emit interval, sorted and disjoint (see [`plan_windows_for_pileup_segs`]).
+pub(crate) type WindowSegs = Vec<Vec<Seg>>;
 
 /// Offset (bp) past an index-leaf start at which the pileup planner places internal window splits.
 ///
@@ -2068,6 +2132,7 @@ pub(crate) const PILEUP_SPLIT_OFFSET_BP: usize = 1024;
 /// [`plan_windows_all`] for the pileup engines: internal byte-balanced split points are placed at
 /// `leaf_floor(pos) + PILEUP_SPLIT_OFFSET_BP` instead of exactly on a leaf boundary. Region
 /// starts and `max_window_bp` cuts are never moved.
+#[cfg(test)]
 pub(crate) fn plan_windows_for_pileup(
     header: &sam::Header,
     index: &BamIndex,
@@ -2077,6 +2142,35 @@ pub(crate) fn plan_windows_for_pileup(
     exclude_unmapped: bool,
     min_parallel_tasks: Option<usize>,
 ) -> io::Result<(Vec<WindowTask>, usize)> {
+    plan_windows_for_pileup_segs(
+        header,
+        index,
+        regions,
+        cfg,
+        include_empty,
+        exclude_unmapped,
+        min_parallel_tasks,
+    )
+    .map(|(windows, single_prefix, _)| (windows, single_prefix))
+}
+
+/// `plan_windows_for_pileup` that also returns, per window, its fetch regions.
+///
+/// Every region the caller passes is one `htslib` fetch (see `PileupConfig::max_depth`):
+/// overlapping or identical regions are merged into their union, regions that only touch stay
+/// separate. For planning (I/O, window and task counts) touching regions still share one span,
+/// so the windows are the same as without the distinction. The fetch regions of a window are the
+/// merged regions that intersect its emit interval, whole (not clipped to it); because the span
+/// has no gaps they tile the emit interval. [`WindowTask`] is public and does not carry them.
+pub(crate) fn plan_windows_for_pileup_segs(
+    header: &sam::Header,
+    index: &BamIndex,
+    regions: Option<&[Region]>,
+    cfg: PlanConfig,
+    include_empty: bool,
+    exclude_unmapped: bool,
+    min_parallel_tasks: Option<usize>,
+) -> io::Result<(Vec<WindowTask>, usize, WindowSegs)> {
     plan_windows_all_snapped(
         header,
         index,
@@ -2086,6 +2180,7 @@ pub(crate) fn plan_windows_for_pileup(
         exclude_unmapped,
         min_parallel_tasks,
         PILEUP_SPLIT_OFFSET_BP,
+        true,
     )
 }
 
@@ -2099,7 +2194,8 @@ fn plan_windows_all_snapped(
     exclude_unmapped: bool,
     min_parallel_tasks: Option<usize>,
     split_offset_bp: usize,
-) -> io::Result<(Vec<WindowTask>, usize)> {
+    with_segs: bool,
+) -> io::Result<(Vec<WindowTask>, usize, WindowSegs)> {
     let mut resolved: Vec<(usize, Position, Position, usize)> = match regions {
         Some(regs) => {
             resolve_regions_parallel(header, regs, |ref_id, s, e, clen, _| (ref_id, s, e, clen))?
@@ -2116,7 +2212,7 @@ fn plan_windows_all_snapped(
     };
 
     if resolved.is_empty() {
-        return Ok((Vec::new(), 0));
+        return Ok((Vec::new(), 0, Vec::new()));
     }
 
     resolved.sort_by(|a, b| {
@@ -2124,9 +2220,13 @@ fn plan_windows_all_snapped(
             .then_with(|| a.1.cmp(&b.1))
             .then_with(|| a.2.cmp(&b.2))
     });
+    // Fetch regions: overlapping or identical regions merged, touching ones kept apart.
+    let fetches = merge_fetch_regions(resolved);
+    // Planning spans: touching fetch regions share a span, with the range of `fetches` inside.
     let mut merged_spans: Vec<(usize, Position, Position, usize)> =
-        Vec::with_capacity(resolved.len());
-    for (ref_id, start, end, contig_len) in resolved {
+        Vec::with_capacity(fetches.len());
+    let mut span_fetches: Vec<Range<usize>> = Vec::with_capacity(fetches.len());
+    for (i, &(ref_id, start, end, contig_len)) in fetches.iter().enumerate() {
         if let Some(last) = merged_spans.last_mut()
             && last.0 == ref_id
             && start.get() <= last.2.get().saturating_add(1)
@@ -2134,9 +2234,13 @@ fn plan_windows_all_snapped(
             if end > last.2 {
                 last.2 = end;
             }
+            if let Some(range) = span_fetches.last_mut() {
+                range.end = i + 1;
+            }
             continue;
         }
         merged_spans.push((ref_id, start, end, contig_len));
+        span_fetches.push(i..i + 1);
     }
 
     let shift = index_shift(index);
@@ -2214,49 +2318,57 @@ fn plan_windows_all_snapped(
         }))
     };
 
-    let build_span_windows = |((ref_id, span_start, span_end, contig_len), pts): (
-        (usize, Position, Position, usize),
-        Option<BinPoints>,
-    )|
-     -> io::Result<Vec<WindowTask>> {
-        if one_window(span_start, span_end) {
-            return match build_one_window(ref_id, span_start, span_end, contig_len)? {
-                Some(w) => Ok(vec![w]),
-                None => Ok(Vec::new()),
-            };
+    let window_segs = |span_fetches: &[FetchRegion], emit_start: Position, emit_end: Position| {
+        if with_segs {
+            window_segs_of(span_fetches, emit_start, emit_end)
+        } else {
+            Vec::new()
         }
-        let mut local = Vec::new();
-        for (emit_start, emit_end) in split_interval_by_index_bytes(
-            index,
-            ref_id,
-            span_start,
-            span_end,
-            target_bytes,
-            cfg.max_window_bp,
-            split_offset_bp,
-            pts,
-        )? {
-            if let Some(w) = build_one_window(ref_id, emit_start, emit_end, contig_len)? {
-                local.push(w);
-            }
-        }
-        Ok(local)
     };
+    let build_span_windows =
+        |(((ref_id, span_start, span_end, contig_len), pts), fetch_range): SpanInput|
+         -> io::Result<Vec<(WindowTask, Vec<Seg>)>> {
+            let span_fetches = &fetches[fetch_range];
+            if one_window(span_start, span_end) {
+                return match build_one_window(ref_id, span_start, span_end, contig_len)? {
+                    Some(w) => Ok(vec![(w, window_segs(span_fetches, span_start, span_end))]),
+                    None => Ok(Vec::new()),
+                };
+            }
+            let mut local = Vec::new();
+            for (emit_start, emit_end) in split_interval_by_index_bytes(
+                index,
+                ref_id,
+                span_start,
+                span_end,
+                target_bytes,
+                cfg.max_window_bp,
+                split_offset_bp,
+                pts,
+            )? {
+                if let Some(w) = build_one_window(ref_id, emit_start, emit_end, contig_len)? {
+                    local.push((w, window_segs(span_fetches, emit_start, emit_end)));
+                }
+            }
+            Ok(local)
+        };
 
-    let mut windows: Vec<WindowTask> = if merged_spans.len() >= 64 {
-        let per_span = merged_spans
+    let span_inputs = merged_spans.into_iter().zip(span_points).zip(span_fetches);
+    let pairs: Vec<(WindowTask, Vec<Seg>)> = if span_inputs.len() >= 64 {
+        let per_span = span_inputs
+            .collect::<Vec<_>>()
             .into_par_iter()
-            .zip(span_points)
             .map(build_span_windows)
             .collect::<io::Result<Vec<_>>>()?;
         per_span.into_iter().flatten().collect()
     } else {
-        let mut out = Vec::with_capacity(merged_spans.len());
-        for span in merged_spans.into_iter().zip(span_points) {
+        let mut out = Vec::with_capacity(span_inputs.len());
+        for span in span_inputs {
             out.extend(build_span_windows(span)?);
         }
         out
     };
+    let (mut windows, segs_table): (Vec<WindowTask>, WindowSegs) = pairs.into_iter().unzip();
 
     for (idx, w) in windows.iter_mut().enumerate() {
         w.window_index = idx;
@@ -2269,7 +2381,7 @@ fn plan_windows_all_snapped(
         |w| w.window_index,
     );
 
-    Ok((windows, single_prefix))
+    Ok((windows, single_prefix, segs_table))
 }
 
 #[inline]
