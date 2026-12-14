@@ -7,11 +7,21 @@ again, except that ratios in prose are the ratio of two numbers in the table nex
 Older numbers had no output files to check them against and are no longer listed; the README of
 commit `5fe581b32` has them.
 
-- [Against stock noodles-bam](#against-stock-noodles-bam): the noodles API and the fast API
-  (`records`, `query`, `par_records`) against stock `noodles-bam`, the `io` writer, and the chunk
-  target for mid-size regions.
-- [Pileup and planner changes](#pileup-and-planner-changes): the current state, then each change
-  against the code before it.
+## Contents
+
+- [Against stock noodles-bam](#against-stock-noodles-bam)
+  - [The fast API against stock `noodles-bam`, 12 threads vs 12 threads](#the-fast-api-against-stock-noodles-bam-12-threads-vs-12-threads)
+  - [The `io` API against stock `noodles-bam`](#the-io-api-against-stock-noodles-bam)
+  - [Chunk target for mid-size regions (`7cc71fdcd`)](#chunk-target-for-mid-size-regions-7cc71fdcd)
+  - [Noodles names, opening without an index, cancellation (`e1dedbb8a`)](#noodles-names-opening-without-an-index-cancellation-e1dedbb8a)
+- [Pileup and planner changes](#pileup-and-planner-changes)
+  - [Current state](#current-state)
+  - [Setup](#setup)
+  - [Site tasks stay in one index leaf (`af10821e1`)](#site-tasks-stay-in-one-index-leaf-af10821e1)
+  - [The depth cap counts per region (`d23c7c19a`)](#the-depth-cap-counts-per-region-d23c7c19a)
+  - [Region tasks stop streaming between distant short regions (`db5946748`)](#region-tasks-stop-streaming-between-distant-short-regions-db5946748)
+  - [Multi-BAM site tasks stay in one index leaf (`db5946748`)](#multi-bam-site-tasks-stay-in-one-index-leaf-db5946748)
+  - [Multi-BAM site tasks run in the single reader's order (`7b9c5adfb`)](#multi-bam-site-tasks-run-in-the-single-readers-order-7b9c5adfb)
 
 ## Against stock noodles-bam
 
@@ -233,7 +243,7 @@ The other benchmarks were run (`tmp/mu/b/`, rerun 4 rounds in `tmp/mu/rr/`) and 
 beyond noise; the whole-file `ergo_bench` query rows that read 8-14% slower on medians ran the same
 number of instructions (`tmp/round_multi/perf_{r1,mu}.txt`).
 
-### Multi-BAM site tasks run in the single reader's order
+### Multi-BAM site tasks run in the single reader's order (`7b9c5adfb`)
 
 `MultiBamReader::par_pileup_sites` sorted every task largest first and handed them out one at a
 time, so neighbouring small tasks went to different workers and a block they shared was inflated
