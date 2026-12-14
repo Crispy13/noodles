@@ -3,6 +3,8 @@
 ## I/O and planning
 
 - **Whole-file planning cost on large WGS `.bai`, and file-order chunk scheduling**: planning walks the whole index before the first chunk starts, and chunks are handed out in file order. Both add start-up latency and a tail on 100 GB-class inputs.
+- **Writing alone is not faster than stock**: `write_raw_record` at level 1 and `write_record` / `write_alignment_record` match stock noodles or trail it by a few percent (`BENCHMARKS.md`, Current state, Writing); the gains are in read + write together. Not investigated.
+- **Site planning before the first task on sparse sites**: on a real WES BAM (`WES_IL_N_1`, about 7x at the sites, 1 run), `par_pileup_sites` was 14.5 ms against 13.4 ms for rust-htslib's best batch on 10,000 sparse sites (`depth_cap_bench` workload A), and 44.6 against 45.1 ms on 50,000 (C). `sites_probe` puts `plan_sites` at 1.97 ms (A) and 4.50 ms (C), against 1.14 and 1.92 ms for `plan_windows`, and it runs before any task starts. Which planning step costs it is not measured; `query_index_ref::collect_clamped_bins` is the largest planner symbol in the profile, with its inclusive share unknown.
 - **`raw_records()` on unindexed long-read BAMs**: about 190 ms of planning with 512 KiB targets (0.78x vs stock). Use a larger chunk target when records are long.
 
 ## Index (upstream)
@@ -11,6 +13,7 @@
 
 ## Pileup
 
+- **The depth cap slows `par_pileup_sites` on dense deep sites**: on the 8,120-site set of `BENCHMARKS.md` (Current state, Deep sites), it takes 387.1-411.3 ms with `max_depth` 8000 against 317.1-343.8 ms without a cap (4 rounds), although it admits fewer reads. On the sparse set the two are 186.5-202.8 against 183.2-186.0 ms. A profile of the sites and windows rows together has `PileupEngine::step_pos_dropping` at 6.0% with the cap and 2.7% without (`tmp/deep_sites/perf_par_{capped,uncapped}.data`, the second also holding a capped pass); the cause is not confirmed. Still 3x faster than rust-htslib's best batch.
 - **Checkpoint cache for deep regions**: a task that cannot decide admission restarts from further back and replays; with deep piles this is O(D^2 / W). Caching admission state at leaf boundaries would make restarts O(D).
 - **Adaptive initial look-back for long-read windows**: the look-back starts at a fixed size and grows 4x per attempt, so 20-60 kb reads can need several restarts. Start from the read-length scale seen in the index or the first chunk.
 - **`MultiBamReader` could take the union of the contigs of all samples**, not those of sample 0: windows and sites are planned with the header of the first reader, so with `regions = None` only its contigs are visited and a region on a contig that only a later sample has is `InvalidInput` (documented at `MultiBamReader::new`).

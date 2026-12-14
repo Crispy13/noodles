@@ -19,13 +19,15 @@
     results of several regions follow the header's contig order, not the order of the input.
 
   * bam-par/docs, examples: `BENCHMARKS.md` holds the benchmark tables, each with the output
-    files its numbers are copied from: the fast API against stock `noodles-bam`, and the
-    planner and pileup changes, with a current-state table. The older README numbers, which had no
-    output files, are left out (the README of `5fe581b32` has them). The crate docs and the
-    README name the fastest way for each task: the raw pull loop, one shared pool for many
-    independent BAMs, `MultiBamReader::par_pileup_sites`, the allocation-free `RecordRefExt`
-    methods. New examples `noodles_api` (`io::IndexedReader` whole file and region,
-    `io::Writer`) and `fast_query` (`ParallelReader::query`, `read_record`, `par_records`).
+    files its numbers are copied from: the fast API against stock `noodles-bam`, and the planner
+    and pileup changes. Its "Current state" section has every benchmark of the full run on one
+    build, with a list of where this crate is not faster, and a table of VCF-style sites on a
+    generated 2,000x-12,000x BAM. The older README numbers, which had no output files, are left
+    out (the README of `5fe581b32` has them). The crate docs and the README name the fastest way
+    for each task: the raw pull loop, one shared pool for many independent BAMs,
+    `MultiBamReader::par_pileup_sites`, the allocation-free `RecordRefExt` methods. New examples
+    `noodles_api` (`io::IndexedReader` whole file and region, `io::Writer`) and `fast_query`
+    (`ParallelReader::query`, `read_record`, `par_records`).
 
   * bam-par: `read_record(&mut bam::Record) -> io::Result<usize>` and
     `read_raw_record(&mut RawRecord) -> io::Result<usize>` on `StreamReader`,
