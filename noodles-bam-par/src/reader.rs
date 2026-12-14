@@ -3141,7 +3141,9 @@ impl ParallelReader {
     ///
     /// Preferred API for BED intervals and sparse/batched VCF-site genotyping. Coalesces nearby
     /// intervals within [`PlanConfig::merge_gap_bytes`] into a single BGZF sweep with zero-copy
-    /// [`RecordRef`] callbacks. On high-depth hotspot exons, pre-batching clustered sites into
+    /// [`RecordRef`] callbacks. A task never takes a region shorter than an index leaf that starts
+    /// in a leaf the task does not reach unless it touches the task's last region, so it does not
+    /// stream the file between distant short regions. On high-depth hotspot exons, pre-batching clustered sites into
     /// `2–10 kb` regions prevents per-site task splitting and lets one CIGAR walk score every site
     /// in the batch.
     ///
@@ -4947,7 +4949,7 @@ const RECHECK_PART_BYTES: usize = 32 * 1024;
 
 /// Largest record bytes of a part of a region job (a part also ends after the record that
 /// crosses the limit, so a part can be larger by one record).
-const MAX_PART_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_PART_BYTES: usize = 1024 * 1024;
 
 /// Most capacity of one recycled buffer that is kept (a buffer that grew beyond it, for a job
 /// with huge records, is freed). A job of the default size grows its buffer to a few MiB.

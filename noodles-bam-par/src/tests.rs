@@ -19951,6 +19951,7 @@ mod pileup_admission_multi {
     };
     use super::*;
     use crate::MultiPileupColumn;
+    use crate::multi::MultiSiteTask;
     use noodles_bam::Index as BamIndex;
     use std::sync::{Mutex, OnceLock, Weak};
 
@@ -20730,7 +20731,9 @@ mod pileup_admission_multi {
 
     /// One task with several targets, the deep sample covered by long reads that start before the
     /// leaves of the middle targets: no sample restarts (every target is a fetch of its own whose
-    /// stream holds all of its reads) and every column is emitted exactly once.
+    /// stream holds all of its reads) and every column is emitted exactly once, in target order.
+    /// The planner keeps a site task within one index leaf, so the multi-leaf task is built by
+    /// hand (the planned tasks joined) and run directly through the multi site runner.
     #[test]
     fn one_multi_site_task_with_a_deep_sample_is_exact_without_restarts() {
         let fix = fix();
@@ -20754,13 +20757,27 @@ mod pileup_admission_multi {
                 let run = run_and_check(&fix, &sets, &cfg);
                 assert_eq!(run.restarts, vec![0; N], "{cfg:?}");
 
-                // A single task: the middle targets are in the middle of it.
+                // One task with all targets, built by hand: the middle targets are in the middle
+                // of it, and it spans several 16 kb index leaves.
                 let progress: Vec<Arc<Progress>> = (0..N).map(|_| Progress::new()).collect();
                 let multi = build_multi(&fix, &cfg, &progress, None).unwrap();
                 let regions: Vec<Region> = sites.iter().map(Spec::region).collect();
-                let parts = multi
-                    .par_pileup_sites(
-                        &regions,
+                let planned = multi
+                    .plan_sites_in_order(&regions, !cfg.skip_empty)
+                    .unwrap();
+                let task = MultiSiteTask::join_for_test(planned);
+                assert_eq!(task.targets.len(), sites.len(), "{cfg:?}");
+                let leaf = |p: usize| (p - 1) >> 14;
+                let first = task.targets.first().unwrap();
+                let last = task.targets.last().unwrap();
+                assert!(
+                    leaf(last.end) > leaf(first.start),
+                    "the task must span several leaves: {cfg:?}"
+                );
+
+                let cols = multi
+                    .run_one_site_task_for_test(
+                        &task,
                         cfg.pileup_config(),
                         Vec::new,
                         |acc: &mut Vec<MCol>, col| {
@@ -20769,8 +20786,23 @@ mod pileup_admission_multi {
                         },
                     )
                     .unwrap();
-                assert_eq!(parts.len(), 1, "expected a single site task: {cfg:?}");
-                let first_middle_col = parts[0]
+                let restarts: Vec<u64> = progress.iter().map(|p| p.pileup_restarts()).collect();
+                assert_eq!(restarts, vec![0; N], "{cfg:?}");
+
+                let per: Vec<Vec<SCol>> = fix
+                    .samples
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| {
+                        s.expected_fetches(cfg.filters[i], cfg.max_depth, cfg.min_bq, &sites)
+                    })
+                    .collect();
+                let exp = combine(&per, &sites, cfg.skip_empty);
+                check(cols.clone(), &exp, MApi::Sites.ordered(), &|| {
+                    format!("hand-built task, config {cfg:?}\nregions {sites:?}")
+                });
+
+                let first_middle_col = cols
                     .iter()
                     .position(|c| c.pos >= 17_000)
                     .expect("columns at the middle target");
@@ -21459,4 +21491,5 @@ mod cycle8_par_records;
 mod cycle8_query;
 mod cycle8_stream_cancel;
 mod depth_per_region;
+mod multi_sites_plan;
 mod sites_plan;

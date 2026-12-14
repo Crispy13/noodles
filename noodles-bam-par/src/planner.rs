@@ -45,13 +45,17 @@ const CSI_UNMAPPED_BACKOFF_WINDOWS: usize = 4096;
 /// Give it to [`ParallelReaderBuilder::plan_config`](crate::ParallelReaderBuilder::plan_config).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PlanConfig {
-    /// Target compressed byte budget per Rayon task (default: 4 MiB).
+    /// Target compressed byte budget per Rayon task (default: 4 MiB). Region tasks also never
+    /// take a region shorter than an index leaf (`2^min_shift` bp) that starts in a leaf the task
+    /// does not reach, unless it touches the task's last region.
     pub target_chunk_bytes: u64,
     /// Maximum compressed byte gap across which adjacent BED targets are grouped
     /// into a single sequential sweep (default: 512 KiB). Site planning
     /// ([`ParallelReader::par_pileup_sites`](crate::ParallelReader::par_pileup_sites),
     /// [`plan_regions_for_sites`]) also never groups sites of different index leaves
-    /// (`2^min_shift` bp, 16 kb for a BAI), however close their bytes are.
+    /// (`2^min_shift` bp, 16 kb for a BAI), however close their bytes are; region tasks
+    /// never take a region shorter than a leaf that starts in a leaf the task does not reach
+    /// (unless it touches the task's last region).
     pub merge_gap_bytes: u64,
     /// Optional flanking base pairs added on both sides of `WindowTask::fetch_interval`
     /// for pileup callers that need local context (default: 0).
@@ -1288,12 +1292,29 @@ fn build_tiles_for_single(
     Ok(())
 }
 
+/// How far apart in the genome the targets of one task may lie, in index leaves of `leaf_bp` bp
+/// (`2^min_shift`, 16 kb for a BAI). The index query of a target also returns chunks of the coarse
+/// bins, which reach far ahead in the file, so targets far apart in the genome can look close in
+/// compressed bytes and a task would stream everything between them.
+#[derive(Clone, Copy)]
+enum LeafRule {
+    /// Sites: a task lies in one leaf. A site's stream starts at its index leaf anyway, so sites
+    /// of one leaf share a task for free.
+    Sites(u64),
+    /// Regions: a region shorter than a leaf joins a task only if it starts in a leaf the task
+    /// already reaches, or touches or overlaps the task's last base (it then streams nothing
+    /// extra). A region of at least a leaf is not limited by this rule and is grouped by bytes only:
+    /// its own stream already covers a leaf, and one task per long region only makes more partial
+    /// output blocks. A region longer than a leaf is still one task.
+    Regions(u64),
+}
+
 fn coalesce_raw_tiles(
     mut tiles: Vec<RawTile>,
     cfg: PlanConfig,
     split_target_bytes: u64,
     min_parallel_tasks: Option<usize>,
-    task_leaf_bp: Option<u64>,
+    leaf_rule: LeafRule,
 ) -> (Vec<RegionTask>, usize, SiteQueries) {
     tiles.sort_by(|a, b| {
         a.ref_id
@@ -1406,15 +1427,19 @@ fn coalesce_raw_tiles(
                     let new_end_c = cur_eff_end_c.max(tile.eff_end_c);
                     let combined_span = new_end_c.saturating_sub(cur_min_c);
                     let adds_no_bytes = tile.min_c >= cur_min_c && tile.eff_end_c <= cur_eff_end_c;
-                    // Site planning only: the index query of a site also returns chunks of the
-                    // coarse bins that reach far ahead in the file, so two distant sites can look
-                    // close in bytes. Joined, the task would stream everything between them. A
-                    // site's stream starts at its index leaf anyway, so sites of one leaf share
-                    // a task for free, and a task never reaches into the next leaf.
-                    let close_in_genome = task_leaf_bp.is_none_or(|leaf_bp| {
-                        let leaf = |p: usize| (p - 1) / leaf_bp as usize;
-                        leaf(tile.end.get().max(cur_max_end.get())) == leaf(cur_start.get())
-                    });
+                    let close_in_genome = match leaf_rule {
+                        LeafRule::Sites(leaf_bp) => {
+                            let leaf = |p: usize| (p - 1) / leaf_bp as usize;
+                            leaf(tile.end.get().max(cur_max_end.get())) == leaf(cur_start.get())
+                        }
+                        LeafRule::Regions(leaf_bp) => {
+                            let leaf = |p: usize| (p - 1) / leaf_bp as usize;
+                            let tile_len = tile.end.get() - tile.start.get() + 1;
+                            tile_len >= leaf_bp as usize
+                                || leaf(tile.start.get()) <= leaf(cur_max_end.get())
+                                || tile.start.get() <= cur_max_end.get() + 1
+                        }
+                    };
                     close_in_file
                         && close_in_genome
                         && (adds_no_bytes || combined_span <= eff_target)
@@ -1478,7 +1503,11 @@ fn coalesce_raw_tiles(
 /// Resolves, hotspot-splits, and BGZF-coalesces arbitrary BED/genomic regions into [`RegionTask`]s.
 ///
 /// Works identically with `.bai` or `.csi` (`noodles_bam::Index`). Returned tasks are ordered by
-/// heavy site-density-weighted LPT first, then genomic order.
+/// heavy site-density-weighted LPT first, then genomic order. A task takes a region only if it is
+/// within [`PlanConfig::merge_gap_bytes`] in the file, the task stays within the byte target, and
+/// a region shorter than an index leaf (`2^min_shift` bp, 16 kb for a BAI) starts in a leaf the
+/// task already reaches or touches the task's last region, so a task does not stream the file
+/// between distant short regions. Regions of at least a leaf are grouped by bytes only.
 ///
 /// # Examples
 ///
@@ -1834,8 +1863,13 @@ pub(crate) fn plan_regions_with_filter(
         out
     };
 
-    let (tasks, single_prefix, _) =
-        coalesce_raw_tiles(tiles, cfg, target_bytes, min_parallel_tasks, None);
+    let (tasks, single_prefix, _) = coalesce_raw_tiles(
+        tiles,
+        cfg,
+        target_bytes,
+        min_parallel_tasks,
+        LeafRule::Regions(1u64 << shift),
+    );
     Ok((tasks, single_prefix))
 }
 
@@ -2020,7 +2054,7 @@ fn plan_sites_impl(
         cfg,
         target_bytes,
         min_parallel_tasks,
-        Some(1u64 << shift),
+        LeafRule::Sites(1u64 << shift),
     ))
 }
 

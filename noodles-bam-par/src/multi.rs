@@ -1254,6 +1254,10 @@ impl MultiBamReader {
     /// fetches. Internal splits of sites spanning several index leaves are placed `1024` bp
     /// inside a leaf.
     ///
+    /// Nearby sites are grouped into tasks, and only sites of one index leaf (16 kb for a BAI)
+    /// share a task, as in [`ParallelReader::par_pileup_sites`], so a task never streams the
+    /// blocks between sites that lie several leaves apart.
+    ///
     /// # When to Use
     ///
     /// Intended for synchronized Tumor/Normal or joint multi-sample calling where all BAMs must
@@ -1341,6 +1345,8 @@ impl MultiBamReader {
 
     /// Like [`Self::par_pileup_sites`], keeping **one** reusable accumulator `T` per Rayon
     /// worker thread across all site tasks claimed by that thread (returned in worker order).
+    /// Sites are grouped into tasks as in [`Self::par_pileup_sites`]: only sites of one index
+    /// leaf share a task.
     ///
     /// # Contigs
     ///
@@ -1408,7 +1414,7 @@ impl MultiBamReader {
         )
     }
 
-    fn plan_sites_in_order(
+    pub(crate) fn plan_sites_in_order(
         &self,
         sites: &[Region],
         include_empty: bool,
@@ -1727,6 +1733,10 @@ impl MultiBamReader {
         let mut cur_targets: Vec<MultiTarget> = Vec::new();
         let mut cur_chunks: Vec<Vec<Chunk>> = Vec::new();
         let mut cur_ranges: Vec<Option<(u64, u64)>> = Vec::new();
+        // First start and last end of the targets of the current task, for the leaf rule below.
+        let mut cur_first_start = 0usize;
+        let mut cur_max_end = 0usize;
+        let leaf = |p: usize| (p - 1) >> common_shift;
 
         let flush = |tasks: &mut Vec<MultiSiteTask>,
                      meta: &ContigMeta,
@@ -1781,6 +1791,15 @@ impl MultiBamReader {
                 Some(c) if c == tile.contig_idx && cur_empty == tile_empty && under_cap => {
                     if tile_empty {
                         true
+                    } else if leaf(
+                        cur_max_end.max(tile.targets.iter().map(|t| t.end).max().unwrap_or(0)),
+                    ) != leaf(cur_first_start)
+                    {
+                        // The index query of a site also returns the chunks of the coarser bins,
+                        // which reach far ahead, so sites many leaves apart look close in bytes
+                        // and the task would stream every block between them. A task only takes
+                        // sites of one index leaf, like `coalesce_raw_tiles` does.
+                        false
                     } else {
                         let mut all_shared_close = true;
                         let mut joint_span = 0u64;
@@ -1825,10 +1844,14 @@ impl MultiBamReader {
                 }
                 cur_contig = Some(tile.contig_idx);
                 cur_empty = tile_empty;
+                cur_first_start = tile.targets.first().map_or(1, |t| t.start);
+                cur_max_end = tile.targets.iter().map(|t| t.end).max().unwrap_or(1);
                 cur_targets = tile.targets;
                 cur_chunks = tile.per_bam_chunks;
                 cur_ranges = tile.per_bam_ranges;
             } else {
+                cur_max_end =
+                    cur_max_end.max(tile.targets.iter().map(|t| t.end).max().unwrap_or(0));
                 cur_targets.extend(tile.targets);
                 for b in 0..num_bams {
                     cur_chunks[b].extend(tile.per_bam_chunks[b].iter().copied());
@@ -1857,12 +1880,12 @@ impl MultiBamReader {
 
 /// A target of a multi-BAM site task: a 1-based inclusive interval that is (a piece of) one fetch.
 #[derive(Clone, Copy, Debug)]
-struct MultiTarget {
-    start: usize,
-    end: usize,
+pub(crate) struct MultiTarget {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
     /// For a piece of a long site that the planner split: the start of the whole site, which lies
     /// before `start` (every piece after the first of the site).
-    fetch_start: Option<usize>,
+    pub(crate) fetch_start: Option<usize>,
 }
 
 impl MultiTarget {
@@ -1875,14 +1898,82 @@ impl MultiTarget {
     }
 }
 
-struct MultiSiteTask {
-    task_index: usize,
+pub(crate) struct MultiSiteTask {
+    pub(crate) task_index: usize,
     reference_name: BString,
     /// Sorted by start.
-    targets: Vec<MultiTarget>,
+    pub(crate) targets: Vec<MultiTarget>,
     max_target_end: usize,
     per_bam: Vec<PerBamWindow>,
     estimated_comp_bytes: u64,
+}
+
+#[cfg(test)]
+impl MultiSiteTask {
+    /// Joins planned tasks of one contig into a single task: targets concatenated in order,
+    /// per-BAM chunks concatenated and merged like the planner's `flush`, `max_target_end` the
+    /// maximum, `estimated_comp_bytes` the sum, `task_index` 0. For tests of the site runner on a
+    /// task the planner would not build (several index leaves).
+    pub(crate) fn join_for_test(tasks: Vec<MultiSiteTask>) -> MultiSiteTask {
+        let mut it = tasks.into_iter();
+        let mut joined = it.next().expect("at least one task");
+        joined.task_index = 0;
+        for t in it {
+            assert_eq!(t.reference_name, joined.reference_name, "same contig");
+            joined.targets.extend(t.targets);
+            joined.max_target_end = joined.max_target_end.max(t.max_target_end);
+            joined.estimated_comp_bytes += t.estimated_comp_bytes;
+            for (j, w) in joined.per_bam.iter_mut().zip(t.per_bam) {
+                assert_eq!(j.reference_sequence_id, w.reference_sequence_id);
+                let mut chunks = std::mem::take(&mut j.bgzf_chunks);
+                chunks.extend(w.bgzf_chunks);
+                j.bgzf_chunks = merge_bgzf_chunks(chunks, 0);
+            }
+        }
+        joined
+    }
+}
+
+#[cfg(test)]
+impl MultiBamReader {
+    /// Runs one given site task on one worker, set up like [`Self::par_pileup_sites`] does for
+    /// each of its workers (streams, engines, sample state, admission contexts), and returns the
+    /// accumulator. Errors with `Interrupted` when the task was cut short by cancellation.
+    pub(crate) fn run_one_site_task_for_test<T, F>(
+        &self,
+        task: &MultiSiteTask,
+        config: PileupConfig,
+        init: impl Fn() -> T + Sync,
+        f: F,
+    ) -> io::Result<T>
+    where
+        T: Send,
+        F: Fn(&mut T, MultiPileupColumn<'_>) -> io::Result<()> + Sync,
+    {
+        for r in &self.readers {
+            r.source_ref().advise_random();
+        }
+        let ctxs = self.admit_ctxs();
+        let mut per_worker = self.run_multi_workers(
+            1,
+            true,
+            &|| None,
+            |slot: &mut Option<T>, streams, engines, samples, _| {
+                let mut acc = init();
+                if run_multi_pileup_sites_into(
+                    task, &ctxs, streams, engines, samples, config, &mut acc, &f,
+                )? {
+                    *slot = Some(acc);
+                }
+                Ok(())
+            },
+            std::convert::identity,
+        )?;
+        per_worker
+            .pop()
+            .flatten()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::Interrupted))
+    }
 }
 
 struct ReturnEngines<'b> {

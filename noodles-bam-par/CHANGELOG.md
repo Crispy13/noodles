@@ -138,6 +138,35 @@
     (0.57x -> 1.5x rust-htslib), 50k sites 51 -> 21-24 ms (0.95x -> 1.8-2.3x), 19.6k deep
     sites 36-39 -> 20 ms (2.2-2.5x -> 4.3-4.5x); blocks inflated on the 10k sites 7,154 -> 1,633.
 
+  * bam-par/plan: region tasks (`plan_regions`, `par_fetch_regions*`, `par_query*` over
+    several regions) take a region shorter than an index leaf (`2^min_shift` bp, 16 kb for a
+    BAI) only if it starts in a leaf the task already reaches, or touches or overlaps the task's
+    last region, so a task no longer streams the file between distant short regions that look
+    close in compressed bytes (the coarse bins' chunks of their index queries reach far ahead).
+    Regions of at least a leaf are grouped by bytes only (one task per long region made
+    `par_query_to_writer` write more partial blocks and copy fewer). A region longer than a leaf
+    is still one task; records and their order are unchanged, only task
+    boundaries move. `sites_probe` (`fetch`),
+    `chr20_slice.bam`, 12T, 2000 bp batches, 64 KiB gap / 512 KiB target: workload A 218 -> 1999
+    tasks, 5,741 -> 1,639 blocks inflated (`par_pileup_windows` on the same regions: 1,641);
+    workload B 453 -> 490 tasks, 4,397 -> 3,817 blocks; workload C 345 -> 2,499 tasks, 8,429 ->
+    2,868 blocks. `batched_pileup_bench`, `par_fetch_regions` over the same 2000 bp regions, 64 KiB gap, 4
+    alternating rounds, `d23c7c19a` -> this change: A 26.4-27.4 -> 10.9-11.2 ms (0.69x -> 1.72x
+    rust-htslib), B 20.7-21.3 -> 18.5-19.8 ms, C 38.3-40.4 -> 17.3-18.2 ms; `region_bench`
+    (3000 x 5 kb) 75 -> 64 ms; `write_bench` `par_query_to_writer` over 1000 regions of 16-48 kb
+    unchanged (178 vs 179 ms pass-through, level 1).
+
+  * bam-par/plan: `MultiBamReader::par_pileup_sites` (and `par_pileup_sites_fold`) puts only
+    sites of one index leaf (`2^min_shift` bp of the coarsest index, 16 kb for a BAI) into a
+    task, like `ParallelReader::par_pileup_sites`, so a task no longer streams every block
+    between sites that look close in compressed bytes (the coarse bins' chunks of their index
+    queries reach far ahead). This also holds for the pieces of a long site that the planner
+    splits. Results are unchanged. `sites_probe` (`multi`), 2 readers of `chr20_slice.bam`, 12T,
+    1-bp sites: blocks inflated A 11,486 -> 4,252, B 8,794 -> 7,634, C 16,860 -> 6,864 (two
+    single-reader runs: 2 x 1,633, 2 x 3,817 and 2 x 2,866); time A 54 -> 29-30 ms, B 41 -> 36
+    ms, C 75 -> 43 ms (one run before, two after; one single-reader run takes 11.7, 21.5 and
+    23 ms).
+
   * bam-par/docs: the README and the crate docs of `lib.rs` are rewritten and shortened. They
     start with the noodles API (`use noodles_bam_par as bam;`), then the fast API with one table
     of which method to use and in which order each method returns its results (the `_fold`

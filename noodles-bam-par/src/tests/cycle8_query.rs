@@ -1579,7 +1579,7 @@ fn query_unmapped_without_an_index_is_not_found() {
 // Region jobs that hand their records over in parts
 // ---------------------------------------------------------------------------------------------
 
-use crate::reader::{ParallelBamRecords, ParallelRawRecords};
+use crate::reader::{ParallelBamRecords, ParallelRawRecords, PullJob};
 use std::sync::{Condvar, atomic::AtomicUsize};
 
 /// The raw records of a query whose jobs send a part after `first` record bytes.
@@ -1681,6 +1681,46 @@ fn many_multi_part_jobs_give_exactly_the_records_of_a_linear_scan() {
     }
 }
 
+/// The record bytes of the first job of the query of `r` (all its records, as one slab holds
+/// them) and the length of its longest record.
+fn job_record_bytes(fast: &ParallelReader, r: &Region) -> (usize, usize) {
+    let (tasks, unbounded) = fast.plan_query(r).unwrap();
+    let task = tasks
+        .into_iter()
+        .find(|t| !t.targets.is_empty() && !t.bgzf_chunks.is_empty())
+        .unwrap();
+    let factory = fast.pull_factory(unbounded, CancelToken::new());
+    let mut stream = factory.stream().unwrap();
+    let (mut total, mut longest) = (0, 0);
+    crate::reader::scan_job(&mut stream, &PullJob::Region(task), unbounded, |raw| {
+        total += raw.len();
+        longest = longest.max(raw.len());
+        Ok(true)
+    })
+    .unwrap();
+    (total, longest)
+}
+
+use crate::reader::MAX_PART_BYTES;
+
+/// The fewest parts a job of `bytes` record bytes (longest record `longest`) sends when its
+/// first part limit is `first` and the limits double up to `MAX_PART_BYTES`: the least `k` with
+/// `bytes` below the most that `k` parts and the rest after them can hold.
+fn fewest_parts_covering(bytes: usize, longest: usize, first: usize) -> usize {
+    let mut limit = first;
+    let mut most_in_parts = 0;
+    for k in 0.. {
+        // The rest after `k` parts is below the next limit.
+        if bytes < most_in_parts + limit {
+            return k;
+        }
+        // Part `k + 1` is below its limit plus the longest record.
+        most_in_parts += limit + longest - 1;
+        limit = (limit * 2).min(MAX_PART_BYTES);
+    }
+    unreachable!()
+}
+
 #[test]
 fn the_parts_of_a_job_together_are_no_larger_than_its_one_buffer() {
     let big = super::cycle8_batch_a::big();
@@ -1694,7 +1734,22 @@ fn the_parts_of_a_job_together_are_no_larger_than_its_one_buffer() {
     let (n_one, slab_one, parts_one, _) = drain(usize::MAX);
     let (n_parts, slab_parts, parts_parts, (free, cap)) = drain(2 * 1024);
     assert_eq!(parts_one, 0);
-    assert!(parts_parts > 8, "{parts_parts} parts");
+    // Only the job the consumer is serving sends parts, and job 0 is that one from the start, so
+    // its parts do not depend on timing (later jobs add parts when they happen to still run
+    // when the consumer reaches them). Job 0 sends a part whenever its slab reaches the current
+    // limit (2 KiB, then 4, 8, ... up to `MAX_PART_BYTES`), checked after each record. So part
+    // `i` holds at least `limit_i` and less than `limit_i + longest record` bytes, and what
+    // is left at the end is below the next limit. Job 0 sends at least the fewest parts `k`
+    // for which these bounds can still cover its `job0_bytes`.
+    let job0_bytes = job_record_bytes(&fast, &r);
+    let job0_parts = fewest_parts_covering(job0_bytes.0, job0_bytes.1, 2 * 1024);
+    assert!(job0_parts > 0);
+    assert!(
+        parts_parts >= job0_parts,
+        "{parts_parts} parts, job 0 alone ({} record bytes, longest record {}) sends {job0_parts}",
+        job0_bytes.0,
+        job0_bytes.1
+    );
     assert_eq!(n_parts, n_one);
     // A job's parts sum up to what the one buffer held.
     assert_eq!(slab_parts, slab_one);

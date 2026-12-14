@@ -11,8 +11,6 @@
 
 ## Pileup
 
-- **`par_fetch_regions` over 1-bp sites** still groups sites by compressed bytes and reads the file between them (0.55-0.98x rust-htslib on the sparse workloads). The one-leaf rule of `par_pileup_sites` (`coalesce_raw_tiles`, `task_leaf_bp`) would apply; the region planner was left unchanged on purpose.
-- **`MultiBamReader::par_pileup_sites`** plans sites in `multi.rs` (`plan_sites_in_order`), not through `coalesce_raw_tiles`; check whether it has the same over-grouping.
 - **Checkpoint cache for deep regions**: a task that cannot decide admission restarts from further back and replays; with deep piles this is O(D^2 / W). Caching admission state at leaf boundaries would make restarts O(D).
 - **Adaptive initial look-back for long-read windows**: the look-back starts at a fixed size and grows 4x per attempt, so 20-60 kb reads can need several restarts. Start from the read-length scale seen in the index or the first chunk.
 - **`MultiBamReader` could take the union of the contigs of all samples**, not those of sample 0: windows and sites are planned with the header of the first reader, so with `regions = None` only its contigs are visited and a region on a contig that only a later sample has is `InvalidInput` (documented at `MultiBamReader::new`).
@@ -21,7 +19,7 @@
 
 - **TSan has not been run**: needs `rustup component add rust-src --toolchain nightly`, then `scripts/verify_strict.sh --sanitizers`.
 
-- **Flaky `cycle8_query::the_parts_of_a_job_together_are_no_larger_than_its_one_buffer`**: it asserts more than 8 parts, but how many parts are sent depends on how fast the consumer drains them; 1 of 20 release runs of the whole suite got exactly 8 (2026-12-13, under load). Assert on something timing-independent, or force the slow-consumer case.
+- **Dense no-cap `par_pileup_windows` (pre-opened chr20) read 2-9% slower in some runs after `d23c7c19a`**: instruction counts are flat (-0.2% for the whole `batched_pileup_bench`, -1.2% for the whole-region probe), so it looks like noise or code layout; if it shows up again, compare instruction counts first.
 
 ## Before release
 
