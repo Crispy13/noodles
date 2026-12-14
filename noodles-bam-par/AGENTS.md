@@ -31,6 +31,12 @@ Read `TESTING.md` before adding or changing tests.
   If the code changes afterwards, run them again.
 - For code changes, also run every benchmark before and after. Don't pick only
   the ones you expect to change.
+- When a change moves a benchmark beyond noise (confirmed by a 4-round rerun),
+  the same commit records it in `BENCHMARKS.md`: update the current-state table
+  and add a per-change entry with the before and after rows, copied from the
+  output files, with the program, input, threads, rounds and source path. Say
+  in one line that the other benchmarks were run and did not move. The
+  CHANGELOG keeps a short summary and points to `BENCHMARKS.md`.
 - With subagents, the main agent runs the full checks and benchmarks. A subagent
   runs the related tests and reports what it left unchecked.
 - Say what you ran, skipped and left untested.

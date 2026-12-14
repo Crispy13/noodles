@@ -7,6 +7,9 @@ again, except that ratios in prose are the ratio of two numbers in the table nex
 
 - [Cycle 8](#cycle-8): the noodles API and the fast API (`records`, `query`, `par_records`) against
   stock `noodles-bam`, the `io` writer, and the new chunk target for mid-size regions.
+- [Planner and pileup changes after Cycle 8](#planner-and-pileup-changes-after-cycle-8): site and
+  region tasks that stay near their targets, the per-region depth cap and the multi-BAM site
+  tasks, each against the code before it.
 - [Before Cycle 8](#before-cycle-8): the tables, the pileup numbers and the list of optimisations
   that were in the README. They were not measured again.
 
@@ -104,8 +107,150 @@ instead of 3). Records, depth and pileup sums are checked equal in the files.
 
 ### Batch C2
 
-No output of a C2 run was available when this page was written (`tmp/c8c2/` held only the check
-logs). Add its numbers here from its output files.
+Batch C2 (`e1dedbb8a`: noodles names, opening a BAM without an index, cancellation) did not aim at
+speed. Source: `tmp/c8c2/b/` (every benchmark, 2 alternating rounds, against `tmp/bins_B`, the
+code before batch C1) and `tmp/c8c2/re/` (`write_bench` and `stream_bench` again, 4 rounds). In
+the 2-round run no timing row of this crate was more than 5% slower. The `ergo_bench` rows of this
+crate that moved were faster (for example `query().read_record` over the whole file,
+426.25 / 381.69 -> 316.96 / 448.58 ms); the one slower row was rust-htslib's own (`fetch + read`,
+830.04 / 796.23 -> 866.38 / 937.46 ms). In the 4-round reruns no timing row moved more than 5%.
+
+## Planner and pileup changes after Cycle 8
+
+### Current state
+
+The code after the last entry below, `chr20_slice.bam`, 12 threads on both sides, CRC32 on, the
+site sets A, B and C described below. Median ms, rounds 1 to 4. Source:
+`tmp/sc/rr/batched_new_{1..4}.txt` (`batched_pileup_bench`) and
+`tmp/round_sched/probe_new_{1,2}.txt` (`sites_probe multi`, 2 rounds).
+
+| Sites | best rust-htslib batch | `par_pileup_sites` | `par_fetch_regions`, 2,000 bp regions | `MultiBamReader::par_pileup_sites`, 2 BAMs |
+|---|---:|---:|---:|---:|
+| A | 21.2 / 20.5 / 19.9 / 19.0 | 12.5 / 13.4 / 13.7 / 12.1 | 11.4 / 12.0 / 11.2 / 11.0 | 21.4 / 20.8 |
+| B | 90.6 / 96.2 / 95.8 / 87.5 | 21.3 / 22.3 / 22.6 / 20.5 | 18.4 / 20.2 / 19.6 / 19.8 | 38.2 / 37.2 |
+| C | 50.1 / 51.2 / 51.5 / 52.6 | 22.1 / 22.2 / 22.7 / 22.5 | 17.2 / 18.7 / 17.5 / 16.9 | 34.4 / 35.4 |
+
+`par_fetch_regions` returns records, the other three pileup columns. The multi column reads both
+BAMs; one `par_pileup_sites` run over one of them is in the third column.
+
+### Setup
+
+All rows here use `tmp/bench_data/chr20_slice.bam`, 12 threads on both sides, CRC32 on. Each
+change is measured against the code just before it, old and new alternating. Three sets of 1-bp
+sites recur:
+
+- **A**: 10,000 sparse sites in clusters of 5.
+- **B**: 19,600 sites on deep hotspot exons.
+- **C**: 50,000 sites in clusters of 10.
+
+How the site rows batch (`batched_pileup_bench`): rust-htslib gets the sites grouped into
+500, 2,000 and 10,000 bp batches by the same `build_batches` function the `par_pileup_windows`
+and batched `par_fetch_regions` rows use, runs `fetch` + `pileup` per batch on 12 pre-opened
+readers, and the fastest of the three batch sizes is the baseline of every row. Both sides run
+with unlimited `max_depth`. `par_pileup_sites` and the 1-bp `par_fetch_regions` rows get the raw
+1-bp sites and group them themselves.
+
+### Site tasks stay in one index leaf (`af10821e1`)
+
+`par_pileup_sites` used to join sites that were close in compressed bytes, so a task could stream
+every block between two distant sites. Now only sites of one index leaf (16 kb for a BAI) share a
+task. Source: `tmp/c8st/b/batched_{old,new}_{1,2}.txt` (old is `859837978`). Median ms,
+`run 1 / run 2`:
+
+| Sites | `par_pileup_sites` before | `par_pileup_sites` after | best rust-htslib batch (before runs / after runs) |
+|---|---:|---:|---:|
+| A | 32.1 / 32.2 | **11.7 / 12.4** | 18.5 / 18.3, 18.4 / 18.7 |
+| B | 39.1 / 35.6 | **20.1 / 20.0** | 84.7 / 87.3, 89.6 / 86.0 |
+| C | 51.7 / 50.3 | **21.0 / 24.4** | 49.2 / 47.4, 48.0 / 44.4 |
+
+The other benchmarks were run (`tmp/c8st/b/`, rerun 4 rounds in `tmp/c8st/re/`) and did not move
+beyond noise; the whole-file `ergo_bench` rows that read 5-8% slower ran the same instructions in a
+control build with the rule switched off (`tmp/c8st/ctl/`).
+
+### The depth cap counts per region (`d23c7c19a`)
+
+At the default cap (`max_depth` 8000 on both sides), `par_pileup_sites` now follows rust-htslib's
+`fetch` + `pileup` per site. "Whole contig" is the earlier rule that ran the admission over the
+whole contig. Source: `tmp/depth_rule/cmp2/dc_{old,new}_{1,2}.txt` (tmp tooling
+`depth_cap_bench`, rust-htslib at its best batch size). Median ms, `run 1 / run 2`:
+
+| Sites | `par_pileup_sites`, whole contig | `par_pileup_sites`, per region | rust-htslib (whole-contig runs / per-region runs) |
+|---|---:|---:|---:|
+| A | 22.2 / 22.8 | **12.2 / 11.5** | 18.8 / 19.0, 18.8 / 18.9 |
+| B | 41.5 / 41.8 | **21.8 / 23.0** | 87.3 / 86.8, 86.4 / 89.3 |
+| C | 42.3 / 40.1 | **20.9 / 22.7** | 51.9 / 48.4, 48.1 / 50.4 |
+
+The same sites as 500 bp windows (`par_pileup_windows`): A 22.6 / 23.0 -> 11.2 / 11.0, B
+81.1 / 82.3 -> 61.7 / 62.9, C 44.2 / 43.0 -> 25.0 / 25.0. Site restarts on A, B and C:
+304 / 199 / 446 -> 0.
+
+The other benchmarks were run (`tmp/dr/b/`, rerun 4 rounds in `tmp/dr/re/`) and did not move
+beyond noise, except that the dense no-cap `par_pileup_windows` rows of `batched_pileup_bench`
+read 2-9% slower in some runs with equal instruction counts (noted in `TODO.md`).
+
+### Region tasks stop streaming between distant short regions (`db5946748`)
+
+`par_fetch_regions` and `par_query*` over several regions take a region shorter than an index leaf
+into a task only if it starts in a leaf the task already reaches or touches the task's last
+region. Source: `tmp/r1/rr/batched_{old,new}_{1..4}.txt` (4 rounds; old is `d23c7c19a`). Rows:
+`par_fetch_regions` over the sites grouped into 2,000 bp regions, 64 KiB merge gap. Median ms,
+rounds 1 to 4:
+
+| Sites | `par_fetch_regions` before | `par_fetch_regions` after | best rust-htslib batch (after runs) |
+|---|---:|---:|---:|
+| A | 27.4 / 26.7 / 26.5 / 26.4 | **11.2 / 11.0 / 10.9 / 11.0** | 19.2 / 19.2 / 19.4 / 19.0 |
+| B | 20.7 / 21.1 / 21.3 / 20.9 | **18.8 / 19.8 / 18.6 / 18.5** | 89.0 / 87.7 / 90.9 / 89.4 |
+| C | 38.3 / 40.4 / 38.5 / 38.7 | **17.8 / 17.3 / 17.4 / 18.2** | 51.7 / 50.1 / 50.0 / 53.1 |
+
+- `region_bench`, `par_fetch_regions` over 3000 regions of 5 kb
+  (`tmp/r1/b/region_{old,new}_{1,2}.txt`, 2 rounds): 74.6 / 75.9 -> 64.0 / 63.9 ms.
+- Regions of at least a leaf are still grouped by bytes. A first version of the rule cut every
+  region into its own task, and `write_bench`'s `par_query_to_writer` over 1000 regions of 16-48 kb
+  (level 1, pass-through) went from 169.5 / 167.3 to 212.5 / 216.6 ms (`tmp/nx/b/write_*`). With
+  the final rule (`tmp/r1/rr/write_*`, 4 rounds) it is 178.5 / 195.3 / 176.5 / 200.7 before and
+  176.4 / 184.8 / 179.4 / 200.5 after; with `recompress(true)` 386.1 / 379.7 / 389.3 / 386.2
+  before and 387.8 / 381.4 / 402.7 / 387.1 after.
+
+The other benchmarks were run (`tmp/r1/b/`, rerun 4 rounds in `tmp/r1/rr/`) and did not move
+beyond noise.
+
+### Multi-BAM site tasks stay in one index leaf (`db5946748`)
+
+`MultiBamReader::par_pileup_sites` now groups sites like `ParallelReader::par_pileup_sites` above.
+No benchmark program covered it, so this is the tmp tooling `sites_probe` in `multi` mode: two
+readers of the same BAM, median of 7 runs. "Two single runs" is twice what one
+`ParallelReader::par_pileup_sites` run inflates on the same sites. The columns and depths of every
+run equal those of the single readers. Source: `tmp/round_multi/multi_probe_before.txt` (one run)
+and `tmp/round_multi/multi_probe_final_{1,2}.txt`.
+
+| Sites | blocks inflated before | after | two single runs | multi ms before | after |
+|---|---:|---:|---:|---:|---:|
+| A | 11,486 | **4,252 / 4,252** | 3,266 | 54.1 | **28.7 / 30.2** |
+| B | 8,794 | **7,634 / 7,634** | 7,634 | 41.3 | **36.3 / 36.5** |
+| C | 16,860 | **6,864 / 6,864** | 5,732 | 75.2 | **43.2 / 43.4** |
+
+The other benchmarks were run (`tmp/mu/b/`, rerun 4 rounds in `tmp/mu/rr/`) and did not move
+beyond noise; the whole-file `ergo_bench` query rows that read 8-14% slower on medians ran the same
+number of instructions (`tmp/round_multi/perf_{r1,mu}.txt`).
+
+### Multi-BAM site tasks run in the single reader's order
+
+`MultiBamReader::par_pileup_sites` sorted every task largest first and handed them out one at a
+time, so neighbouring small tasks went to different workers and a block they shared was inflated
+by both. It now uses the single reader's order (heavy tasks first, the rest in file order, four at
+a time). Source: `tmp/round_sched/probe_{old,new}_{1,2}.txt` (`sites_probe multi`, old is
+`db5946748`, 2 alternating rounds):
+
+| Sites | blocks inflated before | after | two single runs | multi ms before | after |
+|---|---:|---:|---:|---:|---:|
+| A | 4,252 / 4,252 | **3,264 / 3,264** | 3,266 | 28.9 / 28.0 | **21.4 / 20.8** |
+| B | 7,634 / 7,634 | 7,634 / 7,634 | 7,634 | 36.6 / 36.7 | 38.2 / 37.2 |
+| C | 6,864 / 6,864 | **5,718 / 5,718** | 5,732 | 42.5 / 42.7 | **34.4 / 35.4** |
+
+The other benchmarks were run (`tmp/sc/b/`, rerun 4 rounds in `tmp/sc/rr/`) and did not move
+beyond noise; the rows that read 5-8% slower are on single-reader paths this change does not touch,
+and `write_bench` ran the same number of instructions on both builds
+(`tmp/round_sched/perf_w_{mu,sc}.txt`).
 
 ## Before Cycle 8
 
@@ -151,27 +296,9 @@ Every head-to-head comparison below runs **both engines on 12 threads** with reu
 | VCF variant REF/ALT count (`WES_IL_N_1`, 50,000 sites) | `3,198.7 ms` (Stock `noodles` 12T Rayon) | **`3,045.5 ms`** (`par_fetch_regions`, 12T) | **`1.05×`** · **`148.7 MB` RSS** · exact parity |
 | VCF site-pileup (`WES_IL_N_1`: 9.7k `7.1x` / 20k `38x` / 48.7k `7.7x`, pre-opened 12T) | `13.7 ms` / `107.2 ms` / `49.2 ms` (best `rust-htslib` pre-opened 12T batched `fetch+pileup`) | **`13.4`** / **`26.5`** / **`33.2 ms`** (`par_fetch_regions` batched) · **`15.3`** / **`74.2`** / **`41.8 ms`** (`par_pileup_windows`) · `17.2` / **`54.3`** / **`46.8 ms`** (1-bp `par_pileup_sites`) | **`1.02×`** / **`4.05×`** / **`1.48×`** (`par_fetch_regions`) · **`1.98×`** / **`1.05×`** unbatched `par_pileup_sites` (B, C) · **`3.94×`** / **`1.32×`** unbatched `par_fetch` (B, C) · CRC32 ON · exact parity |
 
-How the site rows batch (`batched_pileup_bench`): rust-htslib gets the sites grouped into
-500, 2,000 and 10,000 bp batches by the same `build_batches` function the `par_pileup_windows`
-and batched `par_fetch_regions` rows use, runs `fetch` + `pileup` per batch on 12 pre-opened
-readers, and the fastest of the three batch sizes is the baseline of every row. Both sides run
-with unlimited `max_depth`. `par_pileup_sites` and the 1-bp `par_fetch_regions` rows get the raw
-1-bp sites and group them themselves.
-
-A separate comparison at the default cap (`max_depth` 8000 on both sides, so `par_pileup_sites`
-follows `rust-htslib`'s `fetch` + `pileup` per site) is in the tmp tooling `depth_cap_bench`.
-`chr20_slice.bam`, 12 threads, `rust-htslib` at its best batch size, 2 rounds, ms. "Whole contig"
-is the earlier rule that ran the admission over the whole contig:
-
-| Sites | `par_pileup_sites`, whole contig | `par_pileup_sites`, per site | `rust-htslib` |
-|---|---:|---:|---:|
-| 10k sparse | 22.2 / 22.8 | **12.2 / 11.5** | 19-20 |
-| deep (19.6k) | 41.5 / 41.8 | **21.8 / 23.0** | ~88 |
-| 50k | 42.3 / 40.1 | **20.9 / 22.7** | ~50 |
-
-The same sites as 500 bp windows (`par_pileup_windows`): 22.6 / 23.0 -> 11.2 / 11.0, deep
-81.1 / 82.3 -> 61.7 / 62.9, 50k 44.2 / 43.0 -> 25.0 / 25.0. Site restarts on the three sets:
-304 / 199 / 446 -> 0.
+How the site rows batch is described under
+[Planner and pileup changes after Cycle 8](#planner-and-pileup-changes-after-cycle-8). The rows
+above predate the leaf rules there.
 
 ### Pileup numbers
 

@@ -1129,7 +1129,7 @@ pub(crate) fn region_task_sched_weight(t: &RegionTask) -> u64 {
 }
 
 #[inline]
-fn schedule_tasks_hybrid<T>(
+pub(crate) fn schedule_tasks_hybrid<T>(
     tasks: &mut [T],
     target_bytes: u64,
     est_bytes: impl Fn(&T) -> u64,

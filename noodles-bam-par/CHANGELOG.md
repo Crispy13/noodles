@@ -167,6 +167,12 @@
     ms, C 75 -> 43 ms (one run before, two after; one single-reader run takes 11.7, 21.5 and
     23 ms).
 
+  * bam-par/pileup: `MultiBamReader::par_pileup_sites` runs its tasks in the single reader's
+    order (heavy tasks first, the rest in file order, four at a time), so neighbouring sites
+    share a worker and its block cache instead of each inflating the blocks they share. Results
+    are unchanged. Two BAMs now inflate what two single runs do (A 4,252 -> 3,264 blocks, 28 ->
+    21 ms); numbers in `BENCHMARKS.md`.
+
   * bam-par/docs: the README and the crate docs of `lib.rs` are rewritten and shortened. They
     start with the noodles API (`use noodles_bam_par as bam;`), then the fast API with one table
     of which method to use and in which order each method returns its results (the `_fold`

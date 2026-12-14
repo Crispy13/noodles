@@ -763,6 +763,7 @@ impl MultiBamReader {
     fn run_multi_workers<W, R, Init, RunTask, Finish>(
         &self,
         len: usize,
+        single_prefix: usize,
         with_engines: bool,
         init: &Init,
         run_task: RunTask,
@@ -787,7 +788,23 @@ impl MultiBamReader {
         let num_bams = self.readers.len();
         let batch_cancel = CancelToken::new();
         let n_workers = self.worker_count(len);
+        // Like `ParallelReader::run_pooled_workers`: past `single_prefix`, many small tasks are
+        // claimed four at a time, so neighbouring tasks share a worker and its block caches.
+        let tail_stride = if len > n_workers.saturating_mul(32) && len > 512 {
+            4
+        } else {
+            1
+        };
         let next_idx = AtomicUsize::new(0);
+        let claim_slice = || -> Option<(usize, usize)> {
+            let step = if tail_stride > 1 && next_idx.load(Ordering::Relaxed) >= single_prefix {
+                tail_stride
+            } else {
+                1
+            };
+            let start = next_idx.fetch_add(step, Ordering::Relaxed);
+            (start < len).then(|| (start, start.saturating_add(step).min(len)))
+        };
 
         let run = || {
             (0..n_workers)
@@ -798,10 +815,9 @@ impl MultiBamReader {
                     {
                         return Ok(None);
                     }
-                    let mut idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                    if idx >= len {
+                    let Some((mut start, mut end)) = claim_slice() else {
                         return Ok(None);
-                    }
+                    };
                     let mut streams = Vec::with_capacity(num_bams);
                     for r in &self.readers {
                         streams.push(r.checkout_stream(Some(&batch_cancel))?);
@@ -825,25 +841,32 @@ impl MultiBamReader {
                     };
                     let mut state = init();
                     loop {
-                        if let Err(e) = run_task(
-                            &mut state,
-                            &mut streams,
-                            engine_guard.engines,
-                            &mut samples,
-                            idx,
-                        ) {
-                            batch_cancel.cancel();
-                            return Err(e);
+                        for idx in start..end {
+                            if batch_cancel.is_cancelled()
+                                || self.readers.iter().any(|r| r.cancel_token().is_cancelled())
+                            {
+                                break;
+                            }
+                            if let Err(e) = run_task(
+                                &mut state,
+                                &mut streams,
+                                engine_guard.engines,
+                                &mut samples,
+                                idx,
+                            ) {
+                                batch_cancel.cancel();
+                                return Err(e);
+                            }
                         }
                         if batch_cancel.is_cancelled()
                             || self.readers.iter().any(|r| r.cancel_token().is_cancelled())
                         {
                             break;
                         }
-                        idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                        if idx >= len {
+                        let Some(next_slice) = claim_slice() else {
                             break;
-                        }
+                        };
+                        (start, end) = next_slice;
                     }
                     Ok(Some(finish(state)))
                 })
@@ -896,6 +919,7 @@ impl MultiBamReader {
         });
 
         let per_worker = self.run_multi_workers(
+            windows.len(),
             windows.len(),
             false,
             &|| (init(), Vec::new()),
@@ -1133,6 +1157,7 @@ impl MultiBamReader {
         let ctxs = self.admit_ctxs();
         let per_worker = self.run_multi_workers(
             windows.len(),
+            windows.len(),
             true,
             &Vec::new,
             |local, streams, engines, samples, w_idx| {
@@ -1219,6 +1244,7 @@ impl MultiBamReader {
 
         let ctxs = self.admit_ctxs();
         self.run_multi_workers(
+            windows.len(),
             windows.len(),
             true,
             &init,
@@ -1309,19 +1335,16 @@ impl MultiBamReader {
         for r in &self.readers {
             r.source_ref().advise_random();
         }
-        let mut tasks = self.plan_sites_in_order(sites, !config.skip_empty)?;
+        let (mut tasks, target_bytes) = self.plan_sites_with_target(sites, !config.skip_empty)?;
         if tasks.is_empty() {
             return Ok(Vec::new());
         }
-        tasks.sort_by(|a, b| {
-            b.estimated_comp_bytes
-                .cmp(&a.estimated_comp_bytes)
-                .then_with(|| a.task_index.cmp(&b.task_index))
-        });
+        let single_prefix = schedule_multi_site_tasks(&mut tasks, target_bytes);
 
         let ctxs = self.admit_ctxs();
         let per_worker = self.run_multi_workers(
             tasks.len(),
+            single_prefix,
             true,
             &Vec::new,
             |local, streams, engines, samples, w_idx| {
@@ -1390,19 +1413,16 @@ impl MultiBamReader {
         for r in &self.readers {
             r.source_ref().advise_random();
         }
-        let mut tasks = self.plan_sites_in_order(sites, !config.skip_empty)?;
+        let (mut tasks, target_bytes) = self.plan_sites_with_target(sites, !config.skip_empty)?;
         if tasks.is_empty() {
             return Ok(Vec::new());
         }
-        tasks.sort_by(|a, b| {
-            b.estimated_comp_bytes
-                .cmp(&a.estimated_comp_bytes)
-                .then_with(|| a.task_index.cmp(&b.task_index))
-        });
+        let single_prefix = schedule_multi_site_tasks(&mut tasks, target_bytes);
 
         let ctxs = self.admit_ctxs();
         self.run_multi_workers(
             tasks.len(),
+            single_prefix,
             true,
             &init,
             |acc, streams, engines, samples, w_idx| {
@@ -1414,18 +1434,30 @@ impl MultiBamReader {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn plan_sites_in_order(
         &self,
         sites: &[Region],
         include_empty: bool,
     ) -> io::Result<Vec<MultiSiteTask>> {
+        self.plan_sites_with_target(sites, include_empty)
+            .map(|(tasks, _)| tasks)
+    }
+
+    /// [`Self::plan_sites_in_order`], also returning the target task size in compressed bytes the
+    /// tasks were merged at (0 when there are no tasks), for [`schedule_multi_site_tasks`].
+    pub(crate) fn plan_sites_with_target(
+        &self,
+        sites: &[Region],
+        include_empty: bool,
+    ) -> io::Result<(Vec<MultiSiteTask>, u64)> {
         let primary = &self.readers[0];
         let cfg = primary.plan_config();
 
         let mut resolved: Vec<(usize, Position, Position)> =
             resolve_regions_parallel(primary.header(), sites, |ref_id, s, e, _, _| (ref_id, s, e))?;
         if resolved.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
         resolved.sort_by(|a, b| {
             a.0.cmp(&b.0)
@@ -1714,7 +1746,7 @@ impl MultiBamReader {
         };
 
         if raw_tiles.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
 
         // Never merge past the target the tiles were split at (see `coalesce_raw_tiles`).
@@ -1874,7 +1906,7 @@ impl MultiBamReader {
             );
         }
 
-        Ok(tasks)
+        Ok((tasks, eff_target))
     }
 }
 
@@ -1898,6 +1930,26 @@ impl MultiTarget {
     }
 }
 
+/// Orders site tasks for the workers of `par_pileup_sites` and returns the number of leading
+/// tasks that `MultiBamReader::run_multi_workers` claims one at a time.
+///
+/// The order is that of the single reader's site tasks (`schedule_tasks_hybrid` with
+/// `region_task_sched_weight`): with more than 256 tasks, the heavy ones (weight of at least half
+/// of `target_bytes`) come first, largest first, and the light ones follow in file order, so that
+/// a worker that claims several of them in a row walks neighbouring sites and finds the blocks
+/// they share in its streams; up to 256 tasks are all sorted largest first.
+pub(crate) fn schedule_multi_site_tasks(tasks: &mut [MultiSiteTask], target_bytes: u64) -> usize {
+    crate::planner::schedule_tasks_hybrid(
+        tasks,
+        target_bytes,
+        |t| {
+            t.estimated_comp_bytes
+                .saturating_add((t.targets.len() as u64).saturating_mul(4096))
+        },
+        |t| t.task_index,
+    )
+}
+
 pub(crate) struct MultiSiteTask {
     pub(crate) task_index: usize,
     reference_name: BString,
@@ -1905,7 +1957,7 @@ pub(crate) struct MultiSiteTask {
     pub(crate) targets: Vec<MultiTarget>,
     max_target_end: usize,
     per_bam: Vec<PerBamWindow>,
-    estimated_comp_bytes: u64,
+    pub(crate) estimated_comp_bytes: u64,
 }
 
 #[cfg(test)]
@@ -1955,6 +2007,7 @@ impl MultiBamReader {
         }
         let ctxs = self.admit_ctxs();
         let mut per_worker = self.run_multi_workers(
+            1,
             1,
             true,
             &|| None,
