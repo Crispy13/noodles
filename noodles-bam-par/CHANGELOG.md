@@ -18,11 +18,14 @@
     no column past the end of a contig; `par_depth_windows` skips windows without index data;
     results of several regions follow the header's contig order, not the order of the input.
 
-  * bam-par/docs, examples: `BENCHMARKS.md` holds the benchmark tables, "Under the Hood" and the
-    list of optimisations that were in the README, with the source of each number, and a
-    Cycle 8 section with numbers copied from the output files of the benchmark runs. New
-    examples `noodles_api` (`io::IndexedReader` whole file and region, `io::Writer`) and
-    `fast_query` (`ParallelReader::query`, `read_record`, `par_records`).
+  * bam-par/docs, examples: `BENCHMARKS.md` holds the benchmark tables, each with the output
+    files its numbers are copied from: the fast API against stock `noodles-bam`, and the
+    planner and pileup changes, with a current-state table. The older README numbers, which had no
+    output files, are left out (the README of `5fe581b32` has them). The crate docs and the
+    README name the fastest way for each task: the raw pull loop, one shared pool for many
+    independent BAMs, `MultiBamReader::par_pileup_sites`, the allocation-free `RecordRefExt`
+    methods. New examples `noodles_api` (`io::IndexedReader` whole file and region,
+    `io::Writer`) and `fast_query` (`ParallelReader::query`, `read_record`, `par_records`).
 
   * bam-par: `read_record(&mut bam::Record) -> io::Result<usize>` and
     `read_raw_record(&mut RawRecord) -> io::Result<usize>` on `StreamReader`,
@@ -397,8 +400,7 @@
     or complete one. The iterator checked the token, then dispatched, and the dispatch checks
     the token again; a cancel in between left nothing in flight, which the iterator took for
     "no more jobs". Now it is `Interrupted` (once, then `None`) whenever jobs are left. The
-    defect has been there since the pipelined pull iterators (commit `1466c3d65`, before
-    Cycle 8); it needs a cancel inside a window of a few nanoseconds, so it was never seen
+    defect has been there since the pipelined pull iterators (commit `1466c3d65`); it needs a cancel inside a window of a few nanoseconds, so it was never seen
     in practice.
 
   * bam-par/stream_reader: a cancel after the last record of a `StreamReader` no longer
@@ -408,7 +410,7 @@
     block was never reported. Now the empty batches in flight are waited for and checked before
     the clean end is reported, and a failure is returned once as the error of that call (as any
     stream error; then the reader is finished). A cancel after the last record of an intact
-    stream is still a clean end. Introduced with the visible cancellation of Cycle 8.
+    stream is still a clean end. Introduced with the visible cancellation (`e1dedbb8a`).
 
   * bam-par/block_stream: a read of the source that failed (or panicked) while the compressed
     window of a stream was being refilled left the thread-local stream buffers claiming a

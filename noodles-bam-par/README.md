@@ -30,9 +30,9 @@ It has two layers:
 | Filter records | `ParallelReaderBuilder::filter` with a `RecordFilter` |
 | Write or convert | `io::Writer`, `ParallelWriter`, `ParallelReader::par_filter_to_writer`, `par_query_to_writer` |
 | Read `stdin` or a pipe | `StreamReader` |
-| Depth per base | `ParallelReader::par_depth` |
+| Depth per base | `ParallelReader::par_depth` (one region), `par_depth_windows` (many windows or regions) |
 | Pileup columns | `ParallelReader::pileup` (see `PileupQuery`) |
-| Tumor and normal, cohorts | `MultiBamReader::par_pileup` |
+| Tumor and normal, cohorts | `MultiBamReader::par_pileup` (a region), `MultiBamReader::par_pileup_sites` (sites); independent BAMs: see the cohort example below |
 | Pileup at VCF sites | `ParallelReader::par_pileup_sites` |
 | Cancel a run, show progress | `CancelToken`, `Progress` |
 
@@ -152,6 +152,8 @@ let (reads, bases) = per_chunk.iter().fold((0u64, 0u64), |a, b| (a.0 + b.0, a.1 
 | Light work, one region (usually fastest) | `ParallelReader::par_query_fold` | one value per task, in genomic order |
 | Light work, many regions (usually fastest) | `ParallelReader::par_fetch_regions` | one value per task, sorted by contig and start (not in the order of your slice; `TargetRegion::original_index` is the index in it) |
 | The same, one accumulator per thread | `ParallelReader::par_fetch_regions_fold` | one value per worker thread; which records each holds is not fixed, so merge in any order |
+| A loop, raw fields only (no decode into `bam::Record`; the fastest loop) | `ParallelReader::raw_records` with `ParallelRawRecords::read_raw_record`, reusing one `RawRecord` | file order |
+| Many independent BAMs (a cohort, no lockstep) | one shared pool (`ParallelReaderBuilder::thread_pool`) and `readers.par_iter()` calling `ParallelReader::par_pileup_sites_fold`, `par_fold_records` or `par_fetch_regions_fold` per reader (example below) | the order of that call, per reader |
 
 The number of chunks and tasks depends on the file, the region and the thread count: merge the
 values, do not index them. `par_query_fold` and `par_fetch_regions` take zero-copy closures like
@@ -171,7 +173,7 @@ Common mistakes:
 Stock `noodles-bam` with a 12-thread `MultithreadedReader` / `MultithreadedWriter` against this
 crate on 12 threads. File: `chr20_slice.bam` (297.8 MiB), AMD Ryzen 7 5800X (12 logical CPUs),
 median of 7 iterations, two separate runs shown as `run 1 / run 2`. Light work is a count and a
-flag sum per record. Details, sources and older numbers are in [BENCHMARKS.md](BENCHMARKS.md).
+flag sum per record. Details and sources are in [BENCHMARKS.md](BENCHMARKS.md).
 
 | Workload | `noodles-bam`, 12 threads | `noodles-bam-par`, 12 threads |
 |---|---|---|
@@ -268,10 +270,12 @@ Which pileup API:
 | Many regions | `reader.pileup_regions(&regions)` |
 | Only some sites (VCF) | `par_pileup_sites` / `par_pileup_sites_fold` |
 | Your own windows, per-window state | `par_pileup_windows` / `par_pileup_windows_fold` |
-| Depth only | `par_depth` |
-| Tumor/normal, cohorts | `MultiBamReader::par_pileup*` |
+| Depth only | `par_depth` (one region) / `par_depth_windows` (many windows or regions) |
+| Tumor/normal, cohorts | `MultiBamReader::par_pileup` (a region), `MultiBamReader::par_pileup_sites` (sites) and its siblings; independent BAMs: one pool and a `_fold` call per reader (see the cohort example below) |
 
-Columns at the sites of a VCF only (nearby sites share BGZF blocks, so pass them all at once):
+Columns at the sites of a VCF only (nearby sites share BGZF blocks, so pass them all at once).
+Write a site as `chr20:100000-100000`: `chr20:100000` alone is the region from that position to
+the end of the contig in noodles.
 
 ```rust
 use noodles_bam_par::{ParallelReader, PileupConfig};
@@ -304,6 +308,37 @@ multi.par_pileup(&region, PileupConfig::default().with_min_base_quality(20), |co
     let _tumor_depth = col.sample(0).depth();
     let _normal_depth = col.sample(1).depth();
     Ok(())
+})?;
+```
+
+Many independent BAMs (a cohort whose samples do not need to meet in one column): open every
+reader on one shared pool and run one `_fold` call per reader inside it. Use `MultiBamReader`
+only when the columns of all samples must meet:
+
+```rust
+use std::{io, sync::Arc};
+use noodles_bam_par::{ParallelReader, PileupConfig, rayon::{ThreadPoolBuilder, prelude::*}};
+use noodles_core::Region;
+
+let pool = Arc::new(ThreadPoolBuilder::new().num_threads(12).build()?);
+let readers = ["a.bam", "b.bam", "c.bam"]
+    .iter()
+    .map(|path| ParallelReader::builder(path).thread_pool(Arc::clone(&pool)).build())
+    .collect::<io::Result<Vec<_>>>()?;
+let sites: Vec<Region> = vec!["chr20:100000-100000".parse()?, "chr20:250000-250000".parse()?];
+
+// One total per BAM, in the order of `readers`.
+let totals: Vec<u64> = pool.install(|| {
+    readers
+        .par_iter()
+        .map(|reader| {
+            let per_thread = reader.par_pileup_sites_fold(&sites, PileupConfig::default(), || 0u64, |n, col| {
+                *n += col.depth() as u64;
+                Ok(())
+            })?;
+            Ok(per_thread.iter().sum())
+        })
+        .collect::<io::Result<_>>()
 })?;
 ```
 
@@ -424,13 +459,15 @@ A panic in your closure is re-raised in the thread that made the call; the reade
 - Pileup: `ParallelReader::par_pileup_sites` and `ParallelReader::par_pileup_windows` return one
   value per task or window, in genomic order; their `_fold` versions (also on `MultiBamReader`)
   return one value per worker thread, in no fixed order. See `PileupConfig`.
-- Records: `RecordRefExt` (alignment end, aux tags, sequence and quality decoding),
-  `RecordFilter` (checked on the raw record header), `RawRecord`.
+- Records: `RecordRefExt` (alignment end, aux tags, sequence and quality decoding; on
+  `RecordRef`, `Record` and `RawRecord`). Its fast methods are `alignment_end_fast`,
+  `decode_sequence_into` and `decode_quality_ascii_into`: they allocate nothing per record (the
+  decoders fill a buffer that you reuse). `RecordFilter` is checked on the raw record header.
 - Writing: `ParallelWriterBuilder` (compression level, threads, pool, `recompress`).
 - BGZF: `bgzf::Reader` and `bgzf::Builder` (threads, pool, CRC check, read-ahead).
 - Tails: `ParallelReader::par_unmapped` reads the records with no reference sequence.
 
-Speed numbers and how the pipeline works are in [BENCHMARKS.md](BENCHMARKS.md).
+Speed numbers, with their sources, are in [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Examples and checks
 

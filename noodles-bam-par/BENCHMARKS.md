@@ -4,16 +4,16 @@ All numbers on this page were measured on one machine: AMD Ryzen 7 5800X, 12 log
 verification on. "12 threads vs 12 threads" means both sides use 12 threads. Each section says
 where its numbers come from. Numbers are copied from the output files, not rounded or computed
 again, except that ratios in prose are the ratio of two numbers in the table next to them.
+Older numbers had no output files to check them against and are no longer listed; the README of
+commit `5fe581b32` has them.
 
-- [Cycle 8](#cycle-8): the noodles API and the fast API (`records`, `query`, `par_records`) against
-  stock `noodles-bam`, the `io` writer, and the new chunk target for mid-size regions.
-- [Planner and pileup changes after Cycle 8](#planner-and-pileup-changes-after-cycle-8): site and
-  region tasks that stay near their targets, the per-region depth cap and the multi-BAM site
-  tasks, each against the code before it.
-- [Before Cycle 8](#before-cycle-8): the tables, the pileup numbers and the list of optimisations
-  that were in the README. They were not measured again.
+- [Against stock noodles-bam](#against-stock-noodles-bam): the noodles API and the fast API
+  (`records`, `query`, `par_records`) against stock `noodles-bam`, the `io` writer, and the chunk
+  target for mid-size regions.
+- [Pileup and planner changes](#pileup-and-planner-changes): the current state, then each change
+  against the code before it.
 
-## Cycle 8
+## Against stock noodles-bam
 
 ### The fast API against stock `noodles-bam`, 12 threads vs 12 threads
 
@@ -86,13 +86,13 @@ finishes, then inflates and checksums the file; both outputs are 23.4 MiB):
 | stock `MultithreadedWriter`, 12 threads | 621.9 [599.3-709.7] |
 | `io::Writer` | 214.7 [206.4-244.2] |
 
-### Chunk target for mid-size regions (batch A)
+### Chunk target for mid-size regions (`7cc71fdcd`)
 
 Source: `tmp/c8a_final/onembp4_new_1.txt`, `onembp4_new_2.txt` (this code) and `onembp4_old_1.txt`,
-`onembp4_old_2.txt` (the code before batch A). Program: `one_mbp_bench`, input `chr20_slice.bam`.
-This one used **4 threads**, not 12. 30 regions of 1 Mbp, median of 5, ms for all 30 regions.
+`onembp4_old_2.txt` (the code before this change). Program: `one_mbp_bench`, input
+`chr20_slice.bam`. This one used **4 threads**, not 12. 30 regions of 1 Mbp, median of 5, ms for all 30 regions.
 "Explicit 4 MiB+1" is the old fixed chunk target. "Default" is what a reader without an explicit
-target does: before batch A the same as the explicit one, now adaptive (7 parts per region
+target does: before this change the same as the explicit one, now adaptive (7 parts per region
 instead of 3). Records, depth and pileup sums are checked equal in the files.
 
 | Call | Before, default | Now, explicit 4 MiB+1 | Now, default |
@@ -105,17 +105,17 @@ instead of 3). Records, depth and pileup sums are checked equal in the files.
 (`run 1 / run 2`.) The output of `par_query_to_writer` is 35999183 bytes with the old plan and
 36003976 bytes with the default plan, with 614015 records in both.
 
-### Batch C2
+### Noodles names, opening without an index, cancellation (`e1dedbb8a`)
 
-Batch C2 (`e1dedbb8a`: noodles names, opening a BAM without an index, cancellation) did not aim at
-speed. Source: `tmp/c8c2/b/` (every benchmark, 2 alternating rounds, against `tmp/bins_B`, the
-code before batch C1) and `tmp/c8c2/re/` (`write_bench` and `stream_bench` again, 4 rounds). In
-the 2-round run no timing row of this crate was more than 5% slower. The `ergo_bench` rows of this
-crate that moved were faster (for example `query().read_record` over the whole file,
-426.25 / 381.69 -> 316.96 / 448.58 ms); the one slower row was rust-htslib's own (`fetch + read`,
-830.04 / 796.23 -> 866.38 / 937.46 ms). In the 4-round reruns no timing row moved more than 5%.
+This change did not aim at speed. Source: `tmp/c8c2/b/` (every benchmark, 2 alternating rounds,
+against `tmp/bins_B`, the code before `5fe581b32`) and `tmp/c8c2/re/` (`write_bench` and
+`stream_bench` again, 4 rounds). In the 2-round run no timing row of this crate was more than 5%
+slower. The `ergo_bench` rows of this crate that moved were faster (for example
+`query().read_record` over the whole file, 426.25 / 381.69 -> 316.96 / 448.58 ms); the one slower
+row was rust-htslib's own (`fetch + read`, 830.04 / 796.23 -> 866.38 / 937.46 ms). In the 4-round
+reruns no timing row moved more than 5%.
 
-## Planner and pileup changes after Cycle 8
+## Pileup and planner changes
 
 ### Current state
 
@@ -251,93 +251,3 @@ The other benchmarks were run (`tmp/sc/b/`, rerun 4 rounds in `tmp/sc/rr/`) and 
 beyond noise; the rows that read 5-8% slower are on single-reader paths this change does not touch,
 and `write_bench` ran the same number of instructions on both builds
 (`tmp/round_sched/perf_w_{mu,sc}.txt`).
-
-## Before Cycle 8
-
-Everything below is copied unchanged from the README as it was at commit `5fe581b32`. The raw
-output files of these measurements are not in the repository, and they were not repeated in
-Cycle 8, so treat them as the numbers of the earlier cycles. The headings and wording of the
-tables are the old README's.
-
-### Read, write, filter and stream benchmarks
-
-**Benchmarks** (297.84 MiB chr20 slice of a real WES BAM, 6,337,700 records, 12 threads on both sides, CRC32 ON, filter `mapped_primary` + `MAPQ >= 20` keeping 3,548,664 records, release build, 5 iterations per run; ranges span repeated runs):
-
-| Workload | Baseline | `noodles-bam-par` | Speedup |
-|---|---:|---:|---|
-| BAM -> BAM filter + write | `~1,630-1,670 ms` stock `noodles` `MultithreadedReader` + `MultithreadedWriter` (12 workers each) · `~1,470-1,570 ms` `rust-htslib` (12 + 12 threads) | **`~1,000-1,150 ms`** | **`1.4-1.7×`** vs `noodles` · **`1.4-1.5×`** vs `rust-htslib` |
-| BAM subset by 1,000 regions (3,154,163 records, level 6, `par_query_to_writer`) | `~1,730-1,800 ms` `rust-htslib` `fetch` + write (12 + 12 threads) | **`~390-500 ms`** | **`3.5-4.4×`**, mostly from copying unchanged BGZF blocks while `rust-htslib` re-deflates everything |
-| Streaming read from a `File` + filter | `514-545 ms` stock `noodles_bgzf::io::MultithreadedReader` + `noodles_bam::io::Reader::read_record` | **`250-261 ms`** (`StreamReader`) | **`1.9-2.2×`** |
-| Streaming read from a pipe (`cat file \|`) + filter | `~770-850 ms` stock (same as above) | **`~330-380 ms`** (`StreamReader`) | **`2.2-2.4×`** |
-| Pull iteration, whole file, `ParallelReader::raw_records()` (owned `RawRecord` / `read_raw_record` reused buffer) | `~550-570 ms` stock `MultithreadedReader` + `read_record` | **`~150-170 ms`** | **`3.4-3.8×`** |
-| Pull iteration, whole file, `ParallelReader::records()` (owned `bam::Record` / `read_record` reused record) | `~550-570 ms` (same) | **`~160-200 ms`** | **`2.8×`** owned · **`3.2-3.5×`** `read_record` |
-| Sequence + quality ASCII decoding (FASTQ-style), inside `par_fold_records` | `237.1 ms` `Sequence::iter` + `QualityScores::iter` | **`123.3 ms`** (`RecordRefExt` AVX2 `decode_sequence_into` + `decode_quality_ascii_into`) | **`1.92×`** |
-
-The decoding row measures decoding only: both sides run inside the same `ParallelReader::par_fold_records`, so it isolates the record-decoding cost, not I/O.
-
-### Fair release benchmarks
-
-**Fair Release Benchmarks (12T vs 12T on AMD Ryzen 7 5800X, CRC32 ON, Exact Parity Verified)**
-
-Every head-to-head comparison below runs **both engines on 12 threads** with reusable buffers (`bam::Record`, worker scratch), libdeflate BGZF decoding, and exact bit-for-bit parity verified:
-
-| Workload | Baseline (12T) | `noodles-bam-par` (12T `Pread`) | 12T Speedup / Notes |
-|---|---:|---:|---|
-| `NA12878.chrom20` (298 MiB, 3.24M reads) — Whole-BAM scan (scalar) | `1,214.7 ms` (Stock `noodles` 12T) | **`195.3 ms`** | **`6.22×`** · `--unindexed`: `193.6 ms` |
-| `NA12878.chrom20` — `--tlen 90-150` header pushdown (4,710 kept) | — | **`104.1 ms`** (`min 100.5 ms`) | **`2.86–2.97 GB/s`** comp |
-| `NA12878.mapped` (16.2 GB WGS, 172.7M reads, `--unindexed`) | — | **`9,164.3 ms` med** (`min 9,101.6 ms`) | `open: 1.1 ms` · **`9.2 MB` RSS** |
-| `WES_IL_N_1` (`chr20:1-20M`, depth=100.5M, read-centric `par_windows_with`) | `105.5 ms` equal-bp / `116.7 ms` byte-win (Stock `noodles` 12T Rayon) | **`95.0 ms`** (69 wins) | **`1.11×`–`1.23×`** · exact 0-mismatch |
-| `WES_IL_N_1` (`chr20:1-20M`, `par_pileup` base+qual+indel) | `360.0 ms` pre-opened 12T `rust-htslib` Rayon (`2,748.8 ms` `set_threads(12)`) | **`142.0 ms`** | **`2.53×`** vs pre-opened 12T `htslib` · **`19.36×`** vs `set_threads(12)` · exact parity (`5.41M` cols) |
-| `WES_IL_N_1` (10,000 BEDs, depth=11.66M) | `780.6 ms` (Stock `noodles` 12T naive Rayon) | **`277.7 ms`** (7,886 coalesced tasks) | **`2.81×`** · exact parity |
-| Paired Tumor/Normal (`WES_IL_T_1` + `WES_IL_N_1`, 26.6 GB, `chr20:1-20M`, `par_windows_with`) | `202.7 ms` (Stock `noodles` 12T paired Rayon, 61 tiles) | **`189.3 ms`** (`MultiBamReader`, 61 wins) | **`1.07×`** · `1,029.7 MB` RSS · exact match |
-| Paired Tumor/Normal `mpileup` (`MultiBamReader::par_pileup`, `chr20:1-20M`) | `1,260.2 ms` byte-win / `1,333.2 ms` equal-bp (12T `rust-htslib` Rayon) | **`367.6 ms`** (`301.0 ms` / `299.4 MB` RSS standalone) | **`3.43×`–`3.63×`** vs 12T `htslib` · `9.17M` cols · exact parity |
-| `WES_IL_N_1` (`--unmapped`, 0.7 MiB tail, 14,244 reads) | — *(upstream `query_unmapped` is 1T only: `23.9 ms`)* | **`19.6 ms`** (`scan=5.8 ms`) | exact parity |
-| VCF variant REF/ALT count (`chrom20`, 1k / 10k / 50k sites) | `114.2` / `1,080.3` / `5,277.9 ms` (Stock `noodles` 12T Rayon) | **`10.2` / `107.7` / `109.2 ms`** | **`11.2×` / `10.0×` / `48.4×`** vs 12T |
-| VCF variant REF/ALT count (`WES_IL_N_1`, 50,000 sites) | `3,198.7 ms` (Stock `noodles` 12T Rayon) | **`3,045.5 ms`** (`par_fetch_regions`, 12T) | **`1.05×`** · **`148.7 MB` RSS** · exact parity |
-| VCF site-pileup (`WES_IL_N_1`: 9.7k `7.1x` / 20k `38x` / 48.7k `7.7x`, pre-opened 12T) | `13.7 ms` / `107.2 ms` / `49.2 ms` (best `rust-htslib` pre-opened 12T batched `fetch+pileup`) | **`13.4`** / **`26.5`** / **`33.2 ms`** (`par_fetch_regions` batched) · **`15.3`** / **`74.2`** / **`41.8 ms`** (`par_pileup_windows`) · `17.2` / **`54.3`** / **`46.8 ms`** (1-bp `par_pileup_sites`) | **`1.02×`** / **`4.05×`** / **`1.48×`** (`par_fetch_regions`) · **`1.98×`** / **`1.05×`** unbatched `par_pileup_sites` (B, C) · **`3.94×`** / **`1.32×`** unbatched `par_fetch` (B, C) · CRC32 ON · exact parity |
-
-How the site rows batch is described under
-[Planner and pileup changes after Cycle 8](#planner-and-pileup-changes-after-cycle-8). The rows
-above predate the leaf rules there.
-
-### Pileup numbers
-
-These were the bullets under "Choosing the right pileup API" in the README.
-
-Measured on `WES_IL_N_1 chr20:1-20M`, **12T pre-opened vs 12T pre-opened**, CRC32 ON):
-- **`pileup(...)` / `par_pileup*`** (**`142.0 ms`**): fluent `pysam`-style per-base columns (`base`, `qual`, `indel`, `RecordRef`) with 16-byte packed `SegmentEntry` and 64B `ActiveCursor` slab; **`2.53×`** faster than **12T pre-opened Rayon-sharded `rust-htslib`** (`360.0 ms`) and **`19.36×`** faster than **`rust-htslib set_threads(12)`** (`2,748.8 ms`).
-- **`par_pileup_sites`**: site-jumping `PileupColumn` over discrete/clustered sites (deduplicates same-16kb-bin queries, skips gap bases and non-hitting read copies; **`54.3 ms`** vs `107.2 ms` best batched `rust-htslib` [`1.98×`] on 20k `38x` hotspot sites, and **`46.8 ms`** vs `49.2 ms` [`1.05×`] on 48.7k `7.7x` shallow sites without manual batching).
-- **`par_depth` / `par_depth_windows`** (`1 line`): zero-copy `samtools depth` coverage via `O(N_reads + L)` in-place difference arrays + 1-op CIGAR fast path without per-column active-read buffering.
-- **`par_windows_with`** (**`95.0 ms`**): zero-copy custom read-centric loops (**`1.11×`–`1.23×`** faster than **12T Rayon-sharded stock `noodles-bam`**: `105.5 ms` equal-bp / `116.7 ms` byte-win).
-- **`MultiBamReader::par_pileup` / `par_pileup_sites`** (**`367.6 ms`** head-to-head; `301.0 ms` standalone): `O(depth)` streaming lockstep multi-sample `mpileup` over joint byte-balanced windows (**`3.43×`–`3.63×`** faster than 12T Rayon `rust-htslib`) and site-jumping cohort pileup (`par_pileup_sites`).
-
-### Under the Hood: How It Makes BAM Loading Faster
-
-Stock queue-based BGZF readers only parallelize decompression while funnelling all records through **1 consumer thread**. `noodles-bam-par` runs the entire pipeline end-to-end on each core in L2-resident 64 KiB blocks:
-
-```text
-Stock queue reader:  [BGZF Workers] ──► [Bounded Queue] ──► [1 Consumer: parse + filter + user code]  (1-core bottleneck)
-noodles-bam-par:     [Worker 0..N: pread/mmap ─► inflate+CRC32 ─► 32B filter ─► zero-copy callback]   (scales linearly)
-```
-
-All **9 optimizations**, ranked by measured runtime reduction:
-
-1. **End-to-end per-core pipeline (`−84%`, `6.22×` whole-BAM 12T scalar)**: Eliminates the serial consumer thread and cross-thread queue churn; I/O, `libdeflate` inflate+CRC32, validation, filtering, and callbacks run per core (`chrom20` 12T: `1,214.7 ms -> 195.3 ms`; `16.2 GB` WGS unindexed: `9.1 s` / `9.2 MB` RSS).
-2. **Compressed-byte-weighted windows + pooled workers + 64B `ActiveCursor` slab & 16B `SegmentEntry` (`2.53×` dense vs pre-opened 12T `rust-htslib`, `4.05×` batched hotspot VCF)**: Splits pileup and `MultiBamReader` cohorts by compressed bytes, pools warm `BlockStream` & `PileupEngine` allocations across queries with 4-block decompressed LRU cache + 32 KiB sparse seek read-ahead, jumps gap bases in `par_pileup_sites`, keeps a `64 B` `Copy` cursor slab with 2-branch interior match fast path, and packs `base`/`qual`/2-bit `indel_kind` inline in 16-byte `SegmentEntry` (`WES chr20:1-20M`: `142.0 ms` vs `360.0 ms` pre-opened 12T `rust-htslib`).
-3. **`O(depth)` `.bai`/`.csi` query + `[min_off, max_off]` clamping + same-bin dedup & LPT scheduling (`−64%`, `2.81×` on 10k BEDs; `2.29×` on 48.7k 1-bp `par_pileup_sites`)**: Direct bin lookup + `htslib`-exact `[min_off, max_off]` chunk clamping trims trailing parent-bin chunks, same-16kb-bin query dedup avoids redundant index lookups, and hybrid LPT + genomic scheduling eliminates tail stragglers.
-4. **Adaptive `64–256 KiB` L2-resident `pread` vs `mmap` (`−62%` vs `mmap` on 16.2 GB WGS)**: Fits hot worker buffers inside L2 cache (`~8–9 MB` RSS vs `13.15 GB` mapped RSS), avoids multi-GB minor page-fault/dTLB shootdowns, and clamps read-ahead to region spans (`--tlen 90-150`: `104.1 ms`, `min 100.5 ms` = `2.97 GB/s`).
-5. **Zero-allocation raw CIGAR & O(1) raw `aux_*` scanning (`RecordRefExt`, `−29%` on CIGAR-heavy loops)**: `alignment_end_fast()` reads packed 4-byte CIGAR words inline (1-op fast path + AVX2 8-op path; no `Box<dyn Cigar>` heap allocation; `1,216 ms -> 862 ms`) and `aux_*()` skips tags in O(1) pointer steps with SIMD NUL scan.
-6. **Zero-copy `RecordRef<'_>` over the sliding inflate buffer (+ 1-copy `RawRecord`)**: Eliminates per-record `memcpy` into `bam::Record` (bundled in #1; only cross-block straddling records touch a reusable `spill_buf`).
-7. **32-byte header `RecordFilter` pushdown + branchless validation**: Rejects non-matching reads directly from the raw 32-byte BAM header inside `BlockStream` before full bounds validation or callback dispatch (`--tlen 90-150`: `195.3 ms -> 104.1 ms`, `min 100.5 ms` = `2.97 GB/s`).
-8. **O(1) BGZF framing + 4-record sync (`plan_unindexed_file`, `−99.7%` open time)**: Skips `.bai` parsing (`16.2 GB` WGS open: `458 ms -> 1.1 ms`, `9.2 MB` RSS) and unlocks full multi-core scaling on unindexed or unsorted BAMs.
-9. **Per-block atomics & bounded sliding-window ordering (`~180×` fewer atomics)**: Updates `Progress` / checks `CancelToken` once per BGZF block (not per record) and preserves strict genomic order via `max_in_flight` backpressure (`6.9 MB` RSS).
-
-**Example — why byte-weighted windows beat fixed-bp splits and 1T `pileup()`:**
-
-```text
-Exon (1000x depth)     Intron (2x depth)               Exon (800x depth)
-[w0][w1][w2][w3]       [             w4             ]  [w5][w6][w7]
-└─── ~4 MiB compressed each; strictly disjoint emit_interval [start, end] ───┘
-```
-
-Unlike single-threaded `pysam`/`rust-htslib` `pileup()` iterators, each worker owns a disjoint `task.emit_interval` (`[start, end]`) and reuses a thread-local `scratch[pos - start]` buffer across windows.
