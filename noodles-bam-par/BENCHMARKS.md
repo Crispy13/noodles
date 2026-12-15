@@ -34,6 +34,7 @@ commit `5fe581b32` has them.
   - [Multi-BAM site tasks run in the single reader's order (`7b9c5adfb`)](#multi-bam-site-tasks-run-in-the-single-readers-order-7b9c5adfb)
   - [Fetch admission skips the end heap before a region's first base](#fetch-admission-skips-the-end-heap-before-a-regions-first-base)
   - [Upstream merge (`2a8298d79`): stock noodles-bgzf readers and writers](#upstream-merge-2a8298d79-stock-noodles-bgzf-readers-and-writers)
+  - [The record decoder reads the payload in place](#the-record-decoder-reads-the-payload-in-place)
 
 ## Current state
 
@@ -41,32 +42,38 @@ Every benchmark of the full run (`tmp/c8_bench_all.sh`), input `tmp/bench_data/c
 (297.8 MiB) unless a table says otherwise, 12 threads on both sides, CRC32 on. A cell is
 `round 1 / round 2 / ...`. Each table names its program and files.
 
-The tables with a stock noodles column, and the pull, stream and long-read tables, are from the
-merged code `2a8298d79` (upstream `noodles` with its rewritten `MultithreadedReader` and
-`MultithreadedWriter`): 4 rounds in `tmp/mg/rr/`. The other tables are from the code of `7b9c5adfb`
-or later (each names its files). The full run on the merged code (`tmp/mg/full/`, 2 rounds, rerun 4
-rounds in `tmp/mg/rr/`) moved none of this crate's rows beyond noise, except one `ergo_bench` row
+The fast API tables and the `ergo_bench` tables are from the code with the one-copy record
+decoder: 4 rounds in `tmp/sq/rr/`
+([The record decoder reads the payload in place](#the-record-decoder-reads-the-payload-in-place)).
+The other tables with a stock noodles column, and the pull, stream and long-read tables, are from
+the merged code `2a8298d79` (upstream `noodles` with its rewritten `MultithreadedReader` and
+`MultithreadedWriter`): 4 rounds in `tmp/mg/rr/`; the decoder change did not move them beyond
+noise. The other tables are from the code of `7b9c5adfb` or later (each names its files). The full
+run on the merged code (`tmp/mg/full/`, 2 rounds, rerun 4 rounds in `tmp/mg/rr/`) moved none of
+this crate's rows beyond noise, except one `ergo_bench` row
 ([Upstream merge](#upstream-merge-2a8298d79-stock-noodles-bgzf-readers-and-writers)).
 
 ### Where this crate is not faster
 
-- **One loop over the whole file on the caller's thread.** Stock `MultithreadedReader` takes
-  249.55-259.06 ms with light work, `bam_records()` 338.75-357.26 ms and `bam_records().next_into()`
-  219.86-243.19 ms (`ergo_bench`); the `fast_api_bench` rows are in
-  [the fast API table](#the-fast-api-against-stock-noodles-bam-12-threads-vs-12-threads). With heavy
-  work stock takes 1413.95-1532.01 ms and `bam_records()` 1495.16-1516.86 ms. The same work on the
-  workers (`par_records()`, `par_fold_records`) takes 127.68-150.44 ms light and 270.20-290.66 ms
-  heavy. Noted in `TODO.md`.
+- **One loop over the whole file on the caller's thread, with light work.** In `fast_api_bench`,
+  stock `records()` takes 272.4-282.3 ms in three rounds (352.3 ms in the fourth) and
+  `ParallelReader::records()` 305.7-321.0 ms
+  ([the fast API table](#the-fast-api-against-stock-noodles-bam-12-threads-vs-12-threads)). In
+  `ergo_bench` the rounds overlap: stock 267.59-335.14 ms, `bam_records()` 291.59-360.29 ms,
+  `bam_records().next_into()` 211.70-268.46 ms. With heavy work the two are about equal (stock
+  2573.0-2677.3 ms, `records()` 2583.2-2658.1 ms). The same work on the workers
+  (`par_records()`, `par_fold_records`) takes 107.6-155.4 ms light and 387.0-462.9 ms heavy.
+  Noted in `TODO.md`.
 - **`StreamReader`** on a file takes 264.6-278.2 ms against stock 206.5-207.6 ms, and on a pipe
   323.1-331.5 against 316.1-322.1 ms.
-- **`bam_records().par_bridge()`** takes 2877.06-2957.77 ms on the whole file: rayon's bridge pulls
+- **`bam_records().par_bridge()`** takes 2563.79-2705.99 ms on the whole file: rayon's bridge pulls
   one record at a time through a lock. Use `par_records()` or a `par_fold_*` call.
 - **Unindexed long reads**: `par_fold_records` takes 113.7-115.5 ms against stock 96.8-102.2 ms,
   and `raw_records()` 293.7-305.8 ms, of which 185.1-188.0 ms is planning before the first record
   (`TODO.md`).
-- **`io::IndexedReader` on large regions**: 1 x 64 Mbp takes 582.3-820.3 ms against stock
-  469.2-546.0 ms (`fast_api_bench`, light work); `ParallelReader::query(..).records()` takes
-  308.0-324.7 ms there.
+- **`io::IndexedReader` on large regions**: 1 x 64 Mbp takes 595.1-637.6 ms against stock
+  472.0-492.7 ms (`fast_api_bench`, light work); `ParallelReader::query(..).records()` takes
+  301.8-329.7 ms there.
 - **One window per 1-bp site** in `par_pileup_windows` is slower than rust-htslib on 500 bp
   batches (A 25.6-28.1 against 19.2-21.3 ms, B 234.1-254.9 against 98.0-110.8 ms). Pass sites
   to `par_pileup_sites` (A 12.1-13.7 ms) or group them into windows first.
@@ -208,19 +215,20 @@ a `mapped_primary` + MAPQ >= 20 filter (3,548,664 records kept), one loop on the
 | `bam_records()`, owned `bam::Record` | 201.5 / 197.9 / 201.7 / 199.8 |
 | `bam_records()`, reused `Record` (`next_into`) | 165.8 / 163.3 / 164.7 / 165.4 |
 
-`ergo_bench` whole file (`tmp/mg/rr/ergo_new_{1..4}.txt`, 4 rounds, median ms of 5), no filter,
+`ergo_bench` whole file (`tmp/sq/rr/ergo_new_{1..4}.txt`, 4 rounds, median ms of 5, built on
+the code with the one-copy record decoder), no filter,
 6,337,700 records. Light work reads the flags; heavy work also counts GC, sums qualities and
 hashes the CIGAR. The two "workers" rows are a stand-in for `par_records()` written in the bench
 with `par_map_chunks`.
 
 | Loop | light | heavy |
 |---|---:|---:|
-| stock `MultithreadedReader` `records()` | 259.06 / 249.55 / 257.95 / 257.78 | 1425.00 / 1532.01 / 1415.57 / 1413.95 |
-| `bam_records()` `for` loop | 339.21 / 338.75 / 342.08 / 357.26 | 1513.89 / 1495.16 / 1509.63 / 1516.86 |
-| `bam_records().next_into()` | 219.86 / 222.23 / 243.19 / 226.03 | 1349.39 / 1346.57 / 1351.04 / 1343.76 |
-| `bam_records().par_bridge()` (rayon) | 2877.06 / 2957.77 / 2888.47 / 2888.54 | 3078.44 / 3054.94 / 3050.05 / 3049.35 |
-| owned `bam::Record` on the workers | 146.95 / 150.44 / 145.77 / 145.30 | 290.66 / 285.74 / 288.65 / 289.37 |
-| reused `bam::Record` on the workers | 129.72 / 127.96 / 128.61 / 127.68 | 274.38 / 270.39 / 270.20 / 272.27 |
+| stock `MultithreadedReader` `records()` | 300.72 / 273.71 / 335.14 / 267.59 | 1507.99 / 1497.37 / 1608.95 / 1478.92 |
+| `bam_records()` `for` loop | 291.59 / 308.76 / 360.29 / 308.92 | 1533.48 / 1474.03 / 1671.61 / 1564.36 |
+| `bam_records().next_into()` | 211.70 / 229.04 / 268.46 / 223.70 | 1422.72 / 1411.73 / 1557.66 / 1472.78 |
+| `bam_records().par_bridge()` (rayon) | 2563.79 / 2673.57 / 2705.99 / 2626.33 | 2927.14 / 2878.86 / 3021.43 / 3007.94 |
+| owned `bam::Record` on the workers | 142.82 / 149.15 / 148.18 / 143.79 | 284.39 / 292.40 / 296.38 / 291.99 |
+| reused `bam::Record` on the workers | 123.26 / 125.82 / 130.53 / 124.48 | 269.28 / 271.58 / 276.69 / 273.12 |
 
 Streaming from a `Read` with `StreamReader` (`stream_bench`, `tmp/mg/rr/stream_new_{1..4}.txt`,
 4 rounds, median ms of 5, same filter as `pull_bench`):
@@ -242,7 +250,7 @@ records made by `gen_longread`; `tmp/mg/rr/long_new_{1..4}.txt`, 4 rounds, media
 
 ### Region queries
 
-`ergo_bench` regions (`tmp/mg/rr/ergo_new_{1..4}.txt`, 4 rounds, median ms of 5), random regions
+`ergo_bench` regions (`tmp/sq/rr/ergo_new_{1..4}.txt`, 4 rounds, median ms of 5), random regions
 with a fixed seed, light work. The two stand-in rows are written in the bench with
 `par_query_ordered` (workers fill a buffer per task, the caller decodes in order); the shipped
 `ParallelReader::query` is measured in [the fast API
@@ -250,12 +258,12 @@ table](#the-fast-api-against-stock-noodles-bam-12-threads-vs-12-threads).
 
 | Reader | 300 x 1 kb | 100 x 100 kb | 10 x 5 Mbp | 1 x 64 Mbp |
 |---|---:|---:|---:|---:|
-| noodles `query().records()`, 1 thread | 328.71 / 336.74 / 327.73 / 329.51 | 324.45 / 334.25 / 326.26 / 326.52 | 751.72 / 735.30 / 751.99 / 762.99 | 1359.86 / 1393.05 / 1360.60 / 1385.03 |
-| noodles `MultithreadedReader` `query().records()` | 3415.79 / 3361.70 / 3352.23 / 3343.18 | 1240.15 / 1240.29 / 1232.26 / 1238.83 | 349.66 / 357.41 / 359.16 / 375.11 | 475.77 / 473.30 / 474.76 / 508.28 |
-| rust-htslib `fetch` + `read` | 189.73 / 192.30 / 192.79 / 191.51 | 209.71 / 215.50 / 212.74 / 212.54 | 483.65 / 494.18 / 655.43 / 491.64 | 786.94 / 881.44 / 839.87 / 850.18 |
-| `par_query_fold` | 115.98 / 119.98 / 115.83 / 115.61 | 135.93 / 134.64 / 135.66 / 134.21 | 72.26 / 73.62 / 72.47 / 72.12 | 114.14 / 109.62 / 110.21 / 112.10 |
-| stand-in `query().records()`, owned `bam::Record` | 121.78 / 124.19 / 121.18 / 121.24 | 236.71 / 224.96 / 234.27 / 234.31 | 318.98 / 342.30 / 322.11 / 275.33 | 510.39 / 439.23 / 479.79 / 477.35 |
-| stand-in `query().read_record` | 121.33 / 123.50 / 121.68 / 121.09 | 216.24 / 197.18 / 211.77 / 230.16 | 248.49 / 293.69 / 302.96 / 222.35 | 429.56 / 312.32 / 385.57 / 406.99 |
+| noodles `query().records()`, 1 thread | 336.36 / 326.66 / 343.52 / 336.13 | 326.76 / 329.53 / 359.93 / 338.73 | 777.30 / 758.74 / 797.80 / 778.86 | 1460.15 / 1377.12 / 1508.69 / 1460.83 |
+| noodles `MultithreadedReader` `query().records()` | 3577.32 / 3423.37 / 3731.81 / 3433.54 | 1269.76 / 1263.06 / 1359.51 / 1252.40 | 383.26 / 365.14 / 412.86 / 387.33 | 497.54 / 459.37 / 573.07 / 533.08 |
+| rust-htslib `fetch` + `read` | 198.75 / 207.79 / 199.69 / 204.09 | 215.16 / 216.11 / 214.76 / 204.67 | 494.31 / 495.78 / 476.35 / 475.90 | 829.93 / 787.56 / 863.53 / 810.02 |
+| `par_query_fold` | 115.08 / 121.12 / 114.91 / 120.42 | 137.75 / 134.88 / 136.46 / 135.71 | 77.18 / 73.94 / 77.38 / 75.01 | 111.09 / 115.08 / 115.39 / 113.37 |
+| stand-in `query().records()`, owned `bam::Record` | 123.76 / 122.03 / 121.12 / 127.19 | 224.98 / 221.76 / 250.53 / 216.30 | 395.60 / 257.39 / 290.61 / 251.77 | 491.07 / 451.13 / 575.25 / 448.45 |
+| stand-in `query().read_record` | 120.75 / 113.24 / 120.08 / 124.99 | 225.44 / 193.95 / 246.58 / 209.07 | 280.42 / 215.84 / 389.54 / 200.72 | 490.30 / 391.98 / 525.25 / 359.44 |
 
 `region_bench` (`tmp/sc/b/region_new_{1,2}.txt`, 2 rounds, median ms of 7), `chr20:60001-64334007`:
 
@@ -344,9 +352,10 @@ chunk target in KiB. Tuning data: the default target is adaptive and is not one 
 
 ### The fast API against stock `noodles-bam`, 12 threads vs 12 threads
 
-Source: `tmp/mg/stock/fast_new_{1..4}.txt` (4 rounds of `tmp/fair_12t_bench/src/bin/fast_api_bench`,
-12 threads, 7 iterations, input `tmp/bench_data/chr20_slice.bam`, 297.8 MiB), built on the merged
-code `2a8298d79`, so stock is upstream `noodles` with its rewritten `MultithreadedReader`. Each cell
+Source: `tmp/sq/rr/fast_new_{1..4}.txt` (4 rounds of `tmp/fair_12t_bench/src/bin/fast_api_bench`,
+12 threads, 7 iterations, input `tmp/bench_data/chr20_slice.bam`, 297.8 MiB), built on the code
+with the one-copy record decoder, on top of the merge `2a8298d79`, so stock is upstream `noodles`
+with its rewritten `MultithreadedReader`. Each cell
 is the median in ms of the 7 iterations, rounds 1 to 4. The files also hold the min and max of each
 row and a check that every row returns equal results. The same runs on the upstream before the merge
 are in `tmp/mg/stock/fast_old_{1..4}.txt` ([Upstream merge](#upstream-merge-2a8298d79-stock-noodles-bgzf-readers-and-writers)).
@@ -360,38 +369,37 @@ threads. `ParallelReader` and the `io` readers use the global pool set to 12 thr
 
 | Method | Whole file | 300 x 1 kbp | 100 x 100 kbp | 10 x 5 Mbp | 1 x 64 Mbp |
 |---|---:|---:|---:|---:|---:|
-| stock `noodles-bam`, 12-thread `MultithreadedReader`, `records()` | 275.8 / 287.0 / 268.7 / 273.9 | 3437.2 / 3434.2 / 3357.1 / 3388.6 | 1285.4 / 1296.2 / 1305.9 / 1277.9 | 352.3 / 353.9 / 385.5 / 350.6 | 482.5 / 474.6 / 546.0 / 469.2 |
-| `io::Reader` / `io::IndexedReader` `records()` | 378.7 / 376.2 / 385.4 / 375.7 | 163.4 / 164.0 / 181.7 / 163.1 | 182.7 / 181.0 / 237.1 / 175.3 | 324.2 / 327.7 / 456.9 / 321.4 | 586.9 / 594.9 / 820.3 / 582.3 |
-| `ParallelReader::records()` / `query(..).records()` | 337.9 / 332.7 / 334.6 / 317.1 | 91.2 / 91.4 / 88.8 / 90.0 | 175.8 / 175.3 / 171.1 / 171.0 | 216.8 / 219.8 / 204.4 / 208.0 | 324.7 / 322.9 / 313.4 / 308.0 |
-| `read_record` (whole file: `bam_records().next_into()`, which forwards to `read_record`) | 248.3 / 249.9 / 240.3 / 237.8 | 90.7 / 90.6 / 89.7 / 90.2 | 160.6 / 163.6 / 161.3 / 158.6 | 168.9 / 163.9 / 169.8 / 164.7 | 253.4 / 243.2 / 237.4 / 241.7 |
-| `par_records()` / `query(..).par_records()` | 148.7 / 151.3 / 147.5 / 147.8 | 78.9 / 78.4 / 77.8 / 77.5 | 160.9 / 161.3 / 155.1 / 157.3 | 103.0 / 102.4 / 101.1 / 100.7 | 147.3 / 147.3 / 145.3 / 143.5 |
-| `par_fold_records` / `par_query_fold` (zero-copy closure) | 109.9 / 108.2 / 106.3 / 108.0 | 76.2 / 75.8 / 75.5 / 75.1 | 136.9 / 138.0 / 133.8 / 136.0 | 72.2 / 70.7 / 70.4 / 70.4 | 112.0 / 111.9 / 110.8 / 111.5 |
+| stock `noodles-bam`, 12-thread `MultithreadedReader`, `records()` | 279.5 / 282.3 / 352.3 / 272.4 | 3462.4 / 3414.2 / 3624.1 / 3502.3 | 1302.1 / 1292.2 / 1390.8 / 1335.6 | 363.5 / 355.7 / 354.1 / 370.7 | 492.3 / 492.7 / 472.0 / 473.8 |
+| `io::Reader` / `io::IndexedReader` `records()` | 381.3 / 372.5 / 413.1 / 400.9 | 162.9 / 163.3 / 168.4 / 167.3 | 176.4 / 179.3 / 177.7 / 184.0 | 332.1 / 338.7 / 330.6 / 344.2 | 595.1 / 634.6 / 595.7 / 637.6 |
+| `ParallelReader::records()` / `query(..).records()` | 305.7 / 306.4 / 321.0 / 319.0 | 89.9 / 90.4 / 94.8 / 90.5 | 170.8 / 168.7 / 169.5 / 170.2 | 197.5 / 208.0 / 201.1 / 203.8 | 301.8 / 304.1 / 306.6 / 329.7 |
+| `read_record` (whole file: `bam_records().next_into()`, which forwards to `read_record`) | 231.2 / 220.8 / 256.2 / 225.9 | 89.6 / 90.3 / 92.5 / 91.8 | 159.4 / 155.2 / 155.9 / 160.8 | 151.3 / 166.0 / 159.1 / 151.1 | 222.8 / 231.6 / 230.9 / 232.2 |
+| `par_records()` / `query(..).par_records()` | 150.6 / 149.0 / 155.4 / 150.9 | 76.2 / 77.3 / 84.4 / 78.6 | 160.2 / 156.7 / 154.6 / 157.8 | 99.9 / 102.9 / 99.7 / 102.2 | 145.3 / 142.2 / 143.4 / 144.0 |
+| `par_fold_records` / `par_query_fold` (zero-copy closure) | 109.3 / 108.6 / 107.6 / 107.9 | 74.0 / 76.2 / 77.8 / 78.5 | 138.6 / 135.4 / 136.3 / 139.3 | 70.5 / 71.7 / 71.0 / 72.0 | 112.3 / 112.0 / 111.6 / 110.4 |
 
 **Heavy work** (median ms, rounds 1 to 4)
 
 | Method | Whole file | 300 x 1 kbp | 100 x 100 kbp | 10 x 5 Mbp | 1 x 64 Mbp |
 |---|---:|---:|---:|---:|---:|
-| stock `noodles-bam`, 12-thread `MultithreadedReader`, `records()` | 2561.0 / 2651.5 / 2580.0 / 2579.8 | 3455.4 / 3453.4 / 3380.0 / 3406.0 | 1754.3 / 1762.9 / 1805.4 / 1734.7 | 1539.4 / 1567.0 / 1756.5 / 1557.3 | 2736.2 / 2791.1 / 3163.9 / 2775.7 |
-| `io::Reader` / `io::IndexedReader` `records()` | 2713.7 / 2718.1 / 2790.6 / 2753.5 | 177.7 / 179.6 / 196.0 / 176.5 | 614.5 / 618.5 / 736.8 / 613.7 | 1553.5 / 1560.8 / 1876.9 / 1543.7 | 3043.9 / 2971.9 / 3547.6 / 2927.8 |
-| `ParallelReader::records()` / `query(..).records()` | 2640.7 / 2634.7 / 2688.4 / 2661.0 | 102.4 / 101.8 / 100.8 / 101.0 | 529.6 / 527.2 / 564.8 / 542.0 | 1386.6 / 1382.5 / 1405.8 / 1416.8 | 2568.8 / 2590.7 / 2661.0 / 2651.1 |
-| `read_record` (whole file: `bam_records().next_into()`, which forwards to `read_record`) | 2524.7 / 2540.0 / 2666.0 / 2690.8 | 102.1 / 101.3 / 100.1 / 100.0 | 506.0 / 513.7 / 540.0 / 525.2 | 1316.6 / 1329.7 / 1395.6 / 1351.6 | 2496.7 / 2492.0 / 2617.7 / 2544.3 |
-| `par_records()` / `query(..).par_records()` | 425.6 / 428.7 / 415.1 / 428.9 | 92.2 / 91.8 / 90.6 / 89.9 | 374.5 / 377.3 / 368.9 / 378.2 | 279.4 / 279.7 / 285.8 / 282.8 | 428.0 / 425.4 / 437.7 / 422.9 |
-| `par_fold_records` / `par_query_fold` (zero-copy closure) | 391.8 / 392.9 / 392.0 / 392.0 | 89.4 / 87.7 / 88.1 / 87.5 | 390.0 / 395.7 / 381.2 / 388.0 | 247.0 / 245.4 / 257.5 / 243.8 | 394.6 / 396.2 / 403.7 / 388.2 |
+| stock `noodles-bam`, 12-thread `MultithreadedReader`, `records()` | 2643.6 / 2677.3 / 2660.1 / 2573.0 | 3465.4 / 3435.8 / 3563.8 / 3750.7 | 1752.9 / 1772.5 / 1755.6 / 1796.2 | 1581.2 / 1608.8 / 1565.3 / 1600.0 | 2811.2 / 2920.1 / 2778.2 / 2956.6 |
+| `io::Reader` / `io::IndexedReader` `records()` | 2757.7 / 2743.3 / 2758.5 / 2681.8 | 178.5 / 176.5 / 181.6 / 181.2 | 611.4 / 613.2 / 609.9 / 634.5 | 1529.7 / 1576.8 / 1546.3 / 1575.6 | 2925.2 / 3107.8 / 2936.0 / 2978.3 |
+| `ParallelReader::records()` / `query(..).records()` | 2637.3 / 2601.0 / 2583.2 / 2658.1 | 101.5 / 100.9 / 101.3 / 101.1 | 530.6 / 538.1 / 521.3 / 541.9 | 1356.5 / 1368.7 / 1353.2 / 1406.3 | 2536.1 / 2691.5 / 2562.4 / 2572.7 |
+| `read_record` (whole file: `bam_records().next_into()`, which forwards to `read_record`) | 2494.9 / 2490.8 / 2565.3 / 2630.3 | 101.7 / 101.3 / 101.2 / 100.1 | 506.5 / 500.6 / 508.0 / 525.0 | 1293.7 / 1264.0 / 1304.0 / 1362.5 | 2437.6 / 2454.9 / 2460.2 / 2475.5 |
+| `par_records()` / `query(..).par_records()` | 416.8 / 418.2 / 462.9 / 462.5 | 92.1 / 90.3 / 90.5 / 92.3 | 373.2 / 375.0 / 369.7 / 382.3 | 281.1 / 282.0 / 275.9 / 286.9 | 424.3 / 441.0 / 457.4 / 433.8 |
+| `par_fold_records` / `par_query_fold` (zero-copy closure) | 387.0 / 390.4 / 405.3 / 398.7 | 89.3 / 87.7 / 87.1 / 92.1 | 391.4 / 388.8 / 390.9 / 398.6 | 245.0 / 245.4 / 240.2 / 247.5 | 396.9 / 416.5 / 406.1 / 396.1 |
 
 What the tables show:
 
-- **One loop over the whole file: stock is faster.** With light work, stock takes
-  268.7-287.0 ms, `ParallelReader::records()` 317.1-337.9 ms and `io::Reader` 375.7-385.4 ms; with
-  heavy work stock takes 2561.0-2651.5 ms and `records()` 2634.7-2688.4 ms.
+- **One loop over the whole file: stock is faster with light work, about equal with heavy work.**
+  With light work, stock takes 272.4-282.3 ms in three rounds and 352.3 ms in the fourth,
+  `ParallelReader::records()` 305.7-321.0 ms and `io::Reader` 372.5-413.1 ms; with heavy work
+  stock takes 2573.0-2677.3 ms and `records()` 2583.2-2658.1 ms.
 - **Work on the workers is faster than stock**: on the whole file `par_records()` takes
-  147.5-151.3 ms and `par_fold_records` 106.3-109.9 ms with light work, 415.1-428.9 and
-  391.8-392.9 ms with heavy work.
+  149.0-155.4 ms and `par_fold_records` 107.6-109.3 ms with light work, 416.8-462.9 and
+  387.0-405.3 ms with heavy work.
 - **Region queries are faster than stock in every cell** except the `io::IndexedReader` row on
-  large regions: 1 x 64 Mbp is slower (light 582.3-820.3 against 469.2-546.0 ms, heavy
-  2927.8-3547.6 against 2736.2-3163.9 ms) and 10 x 5 Mbp is about equal (light 321.4-456.9
-  against 350.6-385.5 ms, heavy 1543.7-1876.9 against 1539.4-1756.5 ms). Stock with 12 threads is slow on
-  300 regions of 1 kbp (3357.1-3437.2 ms); stock with 1 thread takes 335.2-341.6 ms on them (the
-  `io` table below).
+  1 x 64 Mbp, which is slower (light 595.1-637.6 against 472.0-492.7 ms, heavy 2925.2-3107.8
+  against 2778.2-2956.6 ms). Stock with 12 threads is slow on 300 regions of 1 kbp
+  (3414.2-3624.1 ms); stock with 1 thread takes 335.2-341.6 ms on them (the `io` table below).
 
 ### The `io` API against stock `noodles-bam`
 
@@ -643,3 +651,81 @@ program with a row beyond 5%), and this crate's rows did not move beyond noise, 
 |---|---:|---:|
 | `ergo_bench`, `bam_records()` `for` loop, light | 318.70 / 305.38 / 329.39 / 316.96 | 339.21 / 338.75 / 342.08 / 357.26 |
 | `fast_api_bench`, `ParallelReader::bam_records()`, light | 332.8 / 332.0 / 330.2 / 336.9 | 338.4 / 342.3 / 339.1 / 324.7 |
+
+### The record decoder reads the payload in place
+
+`BamRecordDecoder` turns a record's bytes into a `bam::Record` by running stock `read_record`
+over them, so the record is validated exactly as stock validates it. It used to copy each
+record's bytes into a buffer of its own first, and stock then copied them again into the record.
+Its reader now reads straight from the caller's slice, so each record is copied once. It is used
+by `ParallelReader::records()`, `bam_records()`, `read_record` / `next_into`, the `query(..)`
+record loops, `StreamReader` and `par_records()`. Results are unchanged: the decoder tests
+compare every record, and 9 malformed payloads, with stock.
+
+Before is `tmp/bins_mg1` (the code of `d3e9653f0`), after is `tmp/bins_dc1` (this change), both
+built with `RUSTFLAGS="-C llvm-args=-align-all-functions=6"`, old and new alternating, 12 threads
+on both sides, input `tmp/bench_data/chr20_slice.bam`. Sources: `tmp/sq/rr/<bench>_{old,new}_{1..4}.txt`
+(`fast_api_bench` median of 7, `ergo_bench` and `pull_bench` median of 5, `trait_route` median of 7).
+The control rows run stock code in the same process; they show how much the machine moved between
+the rounds. Median ms, rounds 1 to 4:
+
+| Row | before | after |
+|---|---:|---:|
+| `fast_api_bench`, whole file, light: stock `records()` (control) | 283.7 / 336.1 / 326.8 / 299.4 | 279.5 / 282.3 / 352.3 / 272.4 |
+| `fast_api_bench`, whole file, light: `ParallelReader::records()` | 326.6 / 338.4 / 439.9 / 348.7 | 305.7 / 306.4 / 321.0 / 319.0 |
+| `fast_api_bench`, whole file, light: `bam_records()` | 331.4 / 341.4 / 379.2 / 336.9 | 310.7 / 299.1 / 324.9 / 298.6 |
+| `fast_api_bench`, whole file, light: `bam_records().next_into()` | 244.9 / 255.5 / 328.0 / 268.4 | 231.2 / 220.8 / 256.2 / 225.9 |
+| `fast_api_bench`, 10 x 5 Mbp, light: stock `query().records()` (control) | 361.7 / 355.0 / 391.9 / 381.5 | 363.5 / 355.7 / 354.1 / 370.7 |
+| `fast_api_bench`, 10 x 5 Mbp, light: `query(..).records()` | 222.1 / 219.6 / 249.7 / 229.7 | 197.5 / 208.0 / 201.1 / 203.8 |
+| `fast_api_bench`, 10 x 5 Mbp, light: `query(..).read_record` | 169.7 / 167.1 / 183.0 / 174.1 | 151.3 / 166.0 / 159.1 / 151.1 |
+| `fast_api_bench`, 1 x 64 Mbp, light: stock `query().records()` (control) | 478.4 / 479.8 / 543.4 / 564.8 | 492.3 / 492.7 / 472.0 / 473.8 |
+| `fast_api_bench`, 1 x 64 Mbp, light: `query(..).records()` | 318.2 / 324.0 / 353.3 / 344.5 | 301.8 / 304.1 / 306.6 / 329.7 |
+| `fast_api_bench`, 1 x 64 Mbp, light: `query(..).read_record` | 237.6 / 232.6 / 254.2 / 280.0 | 222.8 / 231.6 / 230.9 / 232.2 |
+| `ergo_bench`, whole file, light: stock `records()` (control) | 266.64 / 265.94 / 294.65 / 275.43 | 300.72 / 273.71 / 335.14 / 267.59 |
+| `ergo_bench`, whole file, light: `bam_records()` `for` loop | 323.08 / 310.02 / 379.39 / 346.42 | 291.59 / 308.76 / 360.29 / 308.92 |
+| `ergo_bench`, whole file, light: `bam_records().next_into()` | 233.75 / 233.24 / 252.40 / 283.19 | 211.70 / 229.04 / 268.46 / 223.70 |
+| `ergo_bench`, whole file, light: `bam_records().par_bridge()` | 2855.10 / 2859.43 / 3026.43 / 2981.79 | 2563.79 / 2673.57 / 2705.99 / 2626.33 |
+| `ergo_bench`, whole file, heavy: `bam_records().par_bridge()` | 3117.45 / 3191.19 / 3122.09 / 3205.25 | 2927.14 / 2878.86 / 3021.43 / 3007.94 |
+| `trait_route`, whole file, light: noodles `read_record` over inflated memory (control) | 104.5 / 108.0 / 102.7 / 102.4 | 112.4 / 109.6 / 119.7 / 102.8 |
+| `trait_route`, whole file, light: stock `MultithreadedReader` + `read_record` (control) | 188.1 / 217.6 / 187.0 / 183.6 | 210.7 / 182.3 / 230.4 / 174.2 |
+| `trait_route`, whole file, light: `bam_records()` | 346.3 / 386.7 / 343.1 / 325.6 | 295.4 / 313.7 / 339.4 / 290.5 |
+| `trait_route`, whole file, light: `next_into()` | 238.5 / 284.2 / 240.0 / 237.9 | 220.0 / 244.9 / 270.1 / 217.7 |
+
+In `fast_api_bench`, every round after is below every round before for `records()`,
+`bam_records()`, both 10 x 5 Mbp rows and the 1 x 64 Mbp `read_record` row; the other rows are
+lower in each round but overlap across rounds. Both `par_bridge()` rows are lower in every round.
+`ergo_bench`'s `for` loop and `trait_route`'s `bam_records()` are lower in each of the 4 rounds,
+the `next_into()` rows of both in 3 of 4. The `trait_route` ceiling, which runs only stock code,
+read higher after (102.8-119.7 against 102.4-108.0 ms).
+
+Did not move: the `pull_bench` loops (`bam_records()` 225.8 / 211.7 / 204.0 / 207.7 before,
+190.4 / 207.4 / 206.4 / 198.7 after; its stock control 221.2 / 254.2 / 220.2 / 240.2 and
+222.2 / 251.0 / 256.1 / 218.3), `StreamReader` (`stream_bench`, `tmp/sq/full/`, 2 rounds, file
+284.4 / 283.0 before, 282.0 / 283.1 after), the heavy-work loops, and `par_records()`. With heavy
+work the record loop is a small part of the time. In `ergo_bench`, heavy `next_into()` read
+higher in every round (1367.00 / 1347.66 / 1361.67 / 1424.27 before, 1422.72 / 1411.73 /
+1557.66 / 1472.78 after), and so did its stock control (1427.68 / 1388.20 / 1441.86 / 1455.99
+before, 1507.99 / 1497.37 / 1608.95 / 1478.92 after).
+
+Unresolved: three `io_api_bench` rows read 6-8% higher after, and `io::Reader` and
+`io::IndexedReader` do not run the decoder (they read through stock `bam::io::Reader` over this
+crate's `bgzf::Reader`). The same `io::IndexedReader` loop in `fast_api_bench` did not move, and
+`trait_route`'s rows over the same reader read lower after. The cause was not found:
+
+| Row | before | after |
+|---|---:|---:|
+| `io_api_bench`, 10 x 5 Mbp: stock 12 threads `query().records()` (control) | 353.3 / 368.8 / 359.0 / 363.7 | 366.5 / 375.7 / 391.9 / 367.7 |
+| `io_api_bench`, 10 x 5 Mbp: `io::Reader` `query().records()` | 332.6 / 327.9 / 334.3 / 332.1 | 365.1 / 337.6 / 359.8 / 357.2 |
+| `io_api_bench`, 10 x 5 Mbp: `io::IndexedReader` `query().records()` | 334.0 / 324.8 / 332.4 / 330.9 | 349.0 / 329.1 / 371.1 / 355.1 |
+| `io_api_bench`, 1 x 64 Mbp: stock 12 threads `query().records()` (control) | 477.1 / 508.5 / 476.8 / 543.6 | 506.2 / 484.5 / 594.1 / 482.8 |
+| `io_api_bench`, 1 x 64 Mbp: `io::IndexedReader` `query().records()` | 600.7 / 585.4 / 598.9 / 655.6 | 642.9 / 654.6 / 711.1 / 640.0 |
+| `fast_api_bench`, 10 x 5 Mbp: `io::IndexedReader` `query().records()` | 330.5 / 321.5 / 355.2 / 370.1 | 332.1 / 338.7 / 330.6 / 344.2 |
+| `fast_api_bench`, 1 x 64 Mbp: `io::IndexedReader` `query().records()` | 609.2 / 596.0 / 660.7 / 645.9 | 595.1 / 634.6 / 595.7 / 637.6 |
+
+The other benchmarks were run (`tmp/sq/full/`, 2 rounds, and `trait_route`, `fast_api_bench`,
+`io_api_bench` in `tmp/sq/b/`, 2 rounds; rerun 4 rounds in `tmp/sq/rr/` for every program with a
+row beyond 5%: `fast_api_bench`, `io_api_bench`, `ergo_bench`, `pull_bench`,
+`batched_pileup_bench`, `depth_cap_bench`, `csi_bench`, `longread_bench`, `write_bench`,
+`trait_route`) and did not move beyond noise. The `write_bench` `recompress(true)` rows were not
+measured: the bench binaries were built without the bench's `new_api` feature, so they print NaN
+before and after.

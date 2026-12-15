@@ -436,22 +436,52 @@ impl RecordRefExt for RawRecord {
     }
 }
 
-/// Reusable `Read` over one framed BAM record (4-byte `block_size` followed by the payload).
+/// `Read` over one framed BAM record: the 4-byte `block_size`, then the payload, read straight
+/// from the caller's slice (no copy of its own).
 ///
-/// The backing `Vec` is kept between records, so reloading it never allocates once it has grown
-/// to the largest record seen.
-#[derive(Default)]
+/// It points at the slice only while [`read_framed`] runs: `read_framed` sets the pointer, runs
+/// the stock `read_record` and clears it again (also on a panic). Outside that call the feeder is
+/// empty and reads nothing.
 pub(crate) struct Feeder {
-    framed: Vec<u8>,
+    /// `block_size`, little-endian.
+    len: [u8; 4],
+    /// Start of the payload slice, or null when no record is loaded.
+    src: *const u8,
+    /// Length of the payload slice.
+    src_len: usize,
+    /// Bytes served so far: the 4 length bytes first, then the payload.
     pos: usize,
+}
+
+// SAFETY: `src` is only dereferenced inside `read_framed`, on the thread that runs it, while the
+// slice it points into is borrowed by that call; between calls it is null. Moving the feeder to
+// another thread therefore never moves a live borrow.
+unsafe impl Send for Feeder {}
+
+impl Default for Feeder {
+    fn default() -> Self {
+        Self {
+            len: [0; 4],
+            src: std::ptr::null(),
+            src_len: 0,
+            pos: 0,
+        }
+    }
 }
 
 impl Feeder {
     #[inline]
     fn load(&mut self, raw: &[u8], len: u32) {
-        self.framed.clear();
-        self.framed.extend_from_slice(&len.to_le_bytes());
-        self.framed.extend_from_slice(raw);
+        self.len = len.to_le_bytes();
+        self.src = raw.as_ptr();
+        self.src_len = raw.len();
+        self.pos = 0;
+    }
+
+    #[inline]
+    fn unload(&mut self) {
+        self.src = std::ptr::null();
+        self.src_len = 0;
         self.pos = 0;
     }
 }
@@ -459,7 +489,20 @@ impl Feeder {
 impl Read for Feeder {
     #[inline]
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let rest = &self.framed[self.pos..];
+        if self.src.is_null() {
+            return Ok(0);
+        }
+        if self.pos < 4 {
+            let rest = &self.len[self.pos..];
+            let n = rest.len().min(buf.len());
+            buf[..n].copy_from_slice(&rest[..n]);
+            self.pos += n;
+            return Ok(n);
+        }
+        // SAFETY: `src` is non-null, so `load` set it from a live `&[u8]` of `src_len` bytes that
+        // `read_framed` borrows for the whole time the pointer is set (see `Feeder`).
+        let src = unsafe { std::slice::from_raw_parts(self.src, self.src_len) };
+        let rest = &src[self.pos - 4..];
         let n = rest.len().min(buf.len());
         buf[..n].copy_from_slice(&rest[..n]);
         self.pos += n;
@@ -467,13 +510,23 @@ impl Read for Feeder {
     }
 }
 
+/// Clears the feeder when `read_framed` returns or unwinds.
+struct Unload<'a>(&'a mut bam::io::Reader<Feeder>);
+
+impl Drop for Unload<'_> {
+    fn drop(&mut self) {
+        self.0.get_mut().unload();
+    }
+}
+
 /// Allocation-free decoder from validated raw BAM payload bytes into [`noodles_bam::Record`].
 ///
-/// It owns one persistent [`bam::io::Reader`] over a reusable [`Feeder`]. Each decode runs the
-/// stock `read_record` (so validation and errors are exactly those of noodles), which fills the
-/// reader's own buffer and then swaps it with the destination record's buffer. The two buffers
-/// therefore ping-pong between the reader and the caller's record: once both have grown to the
-/// largest record, no allocation or zero-fill happens per record.
+/// It owns one persistent [`bam::io::Reader`] over a [`Feeder`] that reads the payload in place.
+/// Each decode runs the stock `read_record` (so validation and errors are exactly those of
+/// noodles), which copies the payload once into the reader's own buffer and then swaps it with the
+/// destination record's buffer. The two buffers therefore ping-pong between the reader and the
+/// caller's record: once both have grown to the largest record, no allocation or zero-fill happens
+/// per record.
 pub(crate) struct BamRecordDecoder {
     reader: bam::io::Reader<Feeder>,
     /// Scratch record used by [`Self::decode_owned`].
@@ -489,7 +542,8 @@ impl Default for BamRecordDecoder {
     }
 }
 
-/// Frames `raw` into `feeder` and runs the stock `read_record`, which validates the record.
+/// Points the feeder at `raw` (after its `block_size`) and runs the stock `read_record`, which
+/// validates the record. The feeder is cleared again before this returns.
 #[inline]
 fn read_framed(
     reader: &mut bam::io::Reader<Feeder>,
@@ -499,7 +553,10 @@ fn read_framed(
     let len_u32 = u32::try_from(raw.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "BAM record exceeds u32::MAX"))?;
     reader.get_mut().load(raw, len_u32);
-    let n = reader.read_record(dst)?;
+    let guard = Unload(reader);
+    let n = guard.0.read_record(dst);
+    drop(guard);
+    let n = n?;
     if n == 0 {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,

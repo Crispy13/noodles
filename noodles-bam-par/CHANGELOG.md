@@ -178,6 +178,15 @@
     are unchanged. Two BAMs now inflate what two single runs do (A 4,252 -> 3,264 blocks, 28 ->
     21 ms); numbers in `BENCHMARKS.md`.
 
+  * bam-par/perf: the record decoder behind `records()`, `bam_records()`, `read_record` /
+    `next_into`, the `query(..)` record loops, `StreamReader` and `par_records()` runs stock
+    `read_record` over the record's bytes in place, instead of first copying them into a buffer of
+    its own: each record is copied once, not twice. Validation and errors are unchanged. With light
+    work the whole-file `ParallelReader::records()` takes 305.7-321.0 ms instead of
+    326.6-439.9 ms and `query(..).records()` on 10 x 5 Mbp 197.5-208.0 instead of 219.6-249.7 ms
+    (`fast_api_bench`, 12T); numbers in `BENCHMARKS.md`. The decoder now holds a raw pointer to
+    the caller's slice during one decode (two `unsafe` items, checked with ASan and Miri).
+
   * bam-par/docs: the comparisons with stock `noodles` in the README ("How fast") and
     `BENCHMARKS.md` use upstream after the merge `2a8298d79`, whose rewritten `MultithreadedReader`
     is about twice as fast on a whole file. Stock is now faster for one loop over the whole file

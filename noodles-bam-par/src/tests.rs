@@ -12991,7 +12991,7 @@ mod cycle7_perf {
     }
 
     /// Raw payloads of every record of the BAM at `path`, read by stock noodles.
-    fn stock_payloads(path: &Path) -> io::Result<Vec<Vec<u8>>> {
+    pub(super) fn stock_payloads(path: &Path) -> io::Result<Vec<Vec<u8>>> {
         let mut reader = File::open(path).map(noodles_bam::io::Reader::new)?;
         let header = reader.read_header()?;
         let mut out = Vec::new();
@@ -13217,7 +13217,7 @@ mod cycle7_perf {
     // ----- C2 ------------------------------------------------------------------------------
 
     /// The pre-C2 implementation, kept as the behavioural reference.
-    fn legacy_raw_bytes_into_bam_record(raw: &[u8], dst: &mut Record) -> io::Result<()> {
+    pub(super) fn legacy_raw_bytes_into_bam_record(raw: &[u8], dst: &mut Record) -> io::Result<()> {
         use std::io::Read as _;
         let len_u32 = u32::try_from(raw.len()).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidData, "BAM record exceeds u32::MAX")
@@ -21493,4 +21493,5 @@ mod cycle8_query;
 mod cycle8_stream_cancel;
 mod depth_per_region;
 mod multi_sites_plan;
+mod record_decoder;
 mod sites_plan;

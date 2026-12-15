@@ -178,14 +178,14 @@ Light work is a count and a flag sum per record. Details and sources are in
 
 | Workload | `noodles-bam`, 12 threads | `noodles-bam-par`, 12 threads |
 |---|---|---|
-| Whole file, light work | `records()` 275.8 / 287.0 / 268.7 / 273.9 ms | `records()` 337.9 / 332.7 / 334.6 / 317.1 ms, `par_records()` 148.7 / 151.3 / 147.5 / 147.8 ms, `par_fold_records` 109.9 / 108.2 / 106.3 / 108.0 ms |
-| 300 regions of 1 kbp, `query().records()`, light work | 3437.2 / 3434.2 / 3357.1 / 3388.6 ms (1 thread: 335.2-341.6 ms) | `records()` 91.2 / 91.4 / 88.8 / 90.0 ms, `par_query_fold` 76.2 / 75.8 / 75.5 / 75.1 ms |
+| Whole file, light work | `records()` 279.5 / 282.3 / 352.3 / 272.4 ms | `records()` 305.7 / 306.4 / 321.0 / 319.0 ms, `par_records()` 150.6 / 149.0 / 155.4 / 150.9 ms, `par_fold_records` 109.3 / 108.6 / 107.6 / 107.9 ms |
+| 300 regions of 1 kbp, `query().records()`, light work | 3462.4 / 3414.2 / 3624.1 / 3502.3 ms (1 thread: 335.2-341.6 ms) | `records()` 89.9 / 90.4 / 94.8 / 90.5 ms, `par_query_fold` 74.0 / 76.2 / 77.8 / 78.5 ms |
 
-Stock is faster for one loop over the whole file on your thread. This crate is faster when the work
-per record runs on the workers (`par_records()`, the `par_fold_*` calls), on region queries, and in
-pileup and depth, where it is compared with rust-htslib. With heavy work per record (bases,
-qualities and CIGAR) the whole-file loop takes 2634.7-2688.4 ms against 2561.0-2651.5 ms for stock,
-and `par_records()` 415.1-428.9 ms. Writing alone is not faster than stock; reading and writing
+Stock is faster for one loop over the whole file on your thread with light work. This crate is
+faster when the work per record runs on the workers (`par_records()`, the `par_fold_*` calls), on
+region queries, and in pileup and depth, where it is compared with rust-htslib. With heavy work per
+record (bases, qualities and CIGAR) the whole-file loop takes 2583.2-2658.1 ms against
+2573.0-2677.3 ms for stock, and `par_records()` 416.8-462.9 ms. Writing alone is not faster than stock; reading and writing
 together is (BENCHMARKS.md, Writing).
 
 ## Other tasks
