@@ -178,6 +178,12 @@
     are unchanged. Two BAMs now inflate what two single runs do (A 4,252 -> 3,264 blocks, 28 ->
     21 ms); numbers in `BENCHMARKS.md`.
 
+  * bam-par/pileup: with a depth cap, the admission of each site or region keeps the ends of the
+    reads that start at or before its first base in a plain vector instead of a heap, since none
+    of them can expire there. Results are unchanged. On about 8,000x deep sites, 8,120 dense
+    sites with `max_depth` 8000 take 345-376 ms instead of 384-401 ms (`par_pileup_sites`, 12T);
+    numbers in `BENCHMARKS.md`.
+
   * bam-par/docs: the README and the crate docs of `lib.rs` are rewritten and shortened. They
     start with the noodles API (`use noodles_bam_par as bam;`), then the fast API with one table
     of which method to use and in which order each method returns its results (the `_fold`

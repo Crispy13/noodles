@@ -91,6 +91,12 @@ pub(crate) enum Verdict {
 /// entries are kept in a plain vector (a push is a store, a prune a filter); once a prune finds a
 /// live set of [`HEAP_SWITCH`] entries or more, or when `maxcnt` is small to begin with, they live
 /// in a min-heap where pruning pops only the expired entries.
+///
+/// A queue that is cleared with a *floor* starts in a prefix phase: the caller guarantees that
+/// every entry is `>= floor` (a fetch region starting at `floor` only ever pushes ends of reads
+/// that overlap it), so while `P <= floor` no entry can expire. Pushes then only store into
+/// the vector, whatever the mode, and [`EndQueue::exact`] is `len()` without a prune. The first
+/// call with `P > floor` leaves the prefix and continues as above.
 #[derive(Debug)]
 struct EndQueue {
     heap: BinaryHeap<Reverse<u64>>,
@@ -100,6 +106,9 @@ struct EndQueue {
     /// `len()` is exact for this `P` (all entries `>= P`). `u64::MAX` = none.
     pruned_for: u64,
     compact_at: usize,
+    /// In the prefix phase: every entry is `>= floor`, and all of them are in `vec`.
+    in_prefix: bool,
+    floor: u64,
 }
 
 /// A live set of this many entries (after a prune) moves a vector queue to the heap.
@@ -115,15 +124,47 @@ impl EndQueue {
             vec_mode: false,
             pruned_for: u64::MAX,
             compact_at: MIN_COMPACT,
+            in_prefix: false,
+            floor: 0,
         }
     }
 
-    fn clear(&mut self, vec_mode: bool) {
+    /// Empties the queue. `floor = Some(f)`: every entry pushed from now on is `>= f`, which
+    /// starts the prefix phase (see the type docs).
+    fn clear(&mut self, vec_mode: bool, floor: Option<u64>) {
         self.heap.clear();
         self.vec.clear();
         self.vec_mode = vec_mode;
         self.pruned_for = u64::MAX;
         self.compact_at = MIN_COMPACT;
+        self.in_prefix = floor.is_some();
+        self.floor = floor.unwrap_or(0);
+    }
+
+    /// Ends the prefix phase at the first `p > floor`: the entries move to the structure of the
+    /// current mode, pruned for `p`.
+    #[cold]
+    fn leave_prefix(&mut self, p: u64) {
+        self.in_prefix = false;
+        if self.vec_mode {
+            self.compact(p);
+        } else {
+            let v: Vec<Reverse<u64>> = self
+                .vec
+                .drain(..)
+                .filter(|&e| e >= p)
+                .map(Reverse)
+                .collect();
+            self.heap = BinaryHeap::from(v);
+            self.pruned_for = p;
+            self.compact_at = (2 * self.heap.len()).max(MIN_COMPACT);
+        }
+    }
+
+    /// Whether the entries live in the heap (memory and path checks in tests).
+    #[cfg(test)]
+    fn uses_heap(&self) -> bool {
+        !self.in_prefix && !self.vec_mode
     }
 
     /// Upper bound of the number of entries with `end0 >= P` for the current `P`.
@@ -136,6 +177,13 @@ impl EndQueue {
     /// Exact number of entries with `end0 >= p`. `p` must not decrease between calls.
     #[inline]
     fn exact(&mut self, p: u64) -> usize {
+        if self.in_prefix {
+            if p <= self.floor {
+                // Every entry is `>= floor >= p`.
+                return self.vec.len();
+            }
+            self.leave_prefix(p);
+        }
         if self.pruned_for != p {
             self.prune(p);
         }
@@ -181,6 +229,14 @@ impl EndQueue {
     #[inline(always)]
     fn push(&mut self, end0: u64, p: u64) {
         debug_assert!(end0 >= p);
+        if self.in_prefix {
+            if p <= self.floor {
+                debug_assert!(end0 >= self.floor);
+                self.vec.push(end0);
+                return;
+            }
+            self.leave_prefix(p);
+        }
         if self.vec_mode {
             self.vec.push(end0);
             if self.vec.len() > self.compact_at {
@@ -210,13 +266,13 @@ pub(crate) enum Complete {
 ///
 /// ```text
 /// let mut a = Admission::new(max_depth);
-/// a.begin_contig(tid, Complete::All);        // the stream holds every read of the fetch
-/// for read in reads_of_the_fetch_in_file_order {   // mapped, passed the user filter, overlap the region
+/// a.begin_fetch(tid, Complete::All, region_start0);  // the stream holds every read of the fetch
+/// for read in reads_of_the_fetch_in_file_order {      // mapped, passed the user filter, overlap the region
 ///     match a.admit(start0, end0) { Verdict::Keep => ..., _ => ... }
 /// }
 /// ```
 ///
-/// `admit` is O(1) amortized (a heap push and a length compare) while the live depth stays
+/// `admit` is O(1) amortized (a queue push and a length compare) while the live depth stays
 /// below `maxcnt`; once the upper bound reaches `maxcnt` the exact count is recomputed at most
 /// once per distinct start.
 #[derive(Debug)]
@@ -254,21 +310,45 @@ impl Admission {
         }
     }
 
-    /// Changes `maxcnt` (the next [`Self::begin_contig`] resets all other state), so pooled
+    /// Changes `maxcnt` (the next [`Self::begin_fetch`] resets all other state), so pooled
     /// instances can be reused across calls with different configurations.
     pub(crate) fn set_maxcnt(&mut self, maxcnt: usize) {
         self.maxcnt = maxcnt;
         self.unlimited = maxcnt >= UNLIMITED;
     }
 
-    /// Starts a new fetch stream (resets all state, keeps allocations).
+    /// Starts a new fetch stream (resets all state, keeps allocations). The stream must hold
+    /// only reads that overlap the fetch region, whose first base is `region_start0` (0-based), by
+    /// htslib's overlap test.
     ///
     /// * [`Complete::All`]: the stream holds every read of the fetch, so every verdict is exact
     ///   (including the `tid 0 / pos 0` iterator quirk).
     /// * [`Complete::From`]: an index-query suffix stream; starts below `q` yield
     ///   [`Verdict::Unknown`]. The first-read-at-start rule is only applied to complete starts and
     ///   the `tid 0 / pos 0` quirk not at all (a suffix is never the start of the iterator).
+    ///
+    /// `region_start0` changes only the work, never a verdict: every read of the stream has
+    /// `end0 > region_start0`, or is a zero-span read at `start0 >= region_start0`, so while the
+    /// reads start at or before `region_start0` every kept read still counts and the end queues
+    /// need no pruning (see [`EndQueue`]). For a one-base region that holds for every read.
+    pub(crate) fn begin_fetch(&mut self, tid: usize, complete: Complete, region_start0: u64) {
+        self.begin(tid, complete, Some(region_start0));
+    }
+
+    /// [`Self::begin_fetch`] without the overlap guarantee (a whole contig, as the tests feed it):
+    /// the end queues are pruned from the first read on.
+    #[cfg(test)]
     pub(crate) fn begin_contig(&mut self, tid: usize, complete: Complete) {
+        self.begin(tid, complete, None);
+    }
+
+    /// Whether the end queue of the kept reads has switched to its heap.
+    #[cfg(test)]
+    pub(crate) fn known_uses_heap(&self) -> bool {
+        self.known.uses_heap()
+    }
+
+    fn begin(&mut self, tid: usize, complete: Complete, floor: Option<u64>) {
         self.quirk0 = tid == 0 && matches!(complete, Complete::All);
         (self.all_complete, self.complete_from) = match complete {
             Complete::All => (true, 0),
@@ -276,8 +356,8 @@ impl Admission {
         };
         self.cur_p = u64::MAX;
         let vec_mode = self.maxcnt > VEC_MODE_MIN_MAXCNT;
-        self.known.clear(vec_mode);
-        self.unknown.clear(vec_mode);
+        self.known.clear(vec_mode, floor);
+        self.unknown.clear(vec_mode, floor);
         self.unknown_max_end0 = 0;
         self.unknown_min_start0 = u64::MAX;
     }
@@ -415,7 +495,9 @@ pub(crate) struct Seg {
 /// The regions are sorted and disjoint. Only the first one can start before the stream (its
 /// verdicts are then a suffix, see the [module docs](self)); every other region is complete.
 /// Admissions are created lazily with the first read that overlaps the region and recycled once
-/// the reads have moved past it, so a task with many regions holds a handful of them.
+/// the reads have moved past it, so a task with many regions holds a handful of them. Each one
+/// is started with its region's first base ([`Admission::begin_fetch`]), so the reads that start
+/// at or before it (all of them, for a one-base site) need no pruning of the end queues.
 #[derive(Debug)]
 pub(crate) struct FetchAdmission {
     maxcnt: usize,
@@ -491,7 +573,8 @@ impl FetchAdmission {
             (self.one_start, self.one_end) = (seg.start, seg.end);
             self.one.set_maxcnt(self.maxcnt);
             let complete = first_from.map_or(Complete::All, Complete::From);
-            self.one.begin_contig(self.tid, complete);
+            self.one
+                .begin_fetch(self.tid, complete, (seg.start - 1) as u64);
         }
     }
 
@@ -569,7 +652,7 @@ impl FetchAdmission {
                 Some(q) if j == 0 => Complete::From(q),
                 _ => Complete::All,
             };
-            adm.begin_contig(self.tid, complete);
+            adm.begin_fetch(self.tid, complete, (self.segs[j].start - 1) as u64);
             self.slots.push_back(adm);
         }
     }

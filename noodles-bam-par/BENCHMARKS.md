@@ -32,6 +32,7 @@ commit `5fe581b32` has them.
   - [Region tasks stop streaming between distant short regions (`db5946748`)](#region-tasks-stop-streaming-between-distant-short-regions-db5946748)
   - [Multi-BAM site tasks stay in one index leaf (`db5946748`)](#multi-bam-site-tasks-stay-in-one-index-leaf-db5946748)
   - [Multi-BAM site tasks run in the single reader's order (`7b9c5adfb`)](#multi-bam-site-tasks-run-in-the-single-readers-order-7b9c5adfb)
+  - [Fetch admission skips the end heap before a region's first base](#fetch-admission-skips-the-end-heap-before-a-regions-first-base)
 
 ## Current state
 
@@ -132,15 +133,15 @@ same files): rust-htslib 302.1 / 314.5 / 296.9 / 282.5 ms, `par_pileup_windows` 
 apart, at 2,000x, 8,000x or 12,000x (113, 157 and 130 targets). Reads are 150 bp, with 1%
 mismatches, a 1-3 bp indel in 2% of them and 3% flagged duplicates. "Sparse" has 3 sites per
 target plus 120 sites between targets (1,320 sites); "dense" has 20 per target plus the same 120
-(8,120 sites). Files `tmp/deep_sites/r4/{sparse,dense}_{1..4}.txt`, 4 rounds, median ms of 5 (one
+(8,120 sites). Files `tmp/ea/deep/{sparse,dense}_new_{1..4}.txt`, 4 rounds, median ms of 5 (one
 fetch per site: median of 3).
 
 | Sites | Cap | rust-htslib, best batch | rust-htslib, one fetch per site | `par_pileup_sites` | `par_pileup_windows`, 500 bp |
 |---|---|---:|---:|---:|---:|
-| Sparse | 8000 | 1074.4 / 985.1 / 926.6 / 1071.1 | 1835.2 / 1775.4 / 1613.2 / 2069.0 | 202.8 / 187.7 / 186.5 / 194.0 | 345.7 / 317.5 / 312.6 / 313.8 |
-| Sparse | none | 1660.2 / 1461.4 / 1371.0 / 1477.0 | 2429.0 / 2439.9 / 2295.3 / 2433.6 | 186.0 / 183.2 / 184.0 / 183.5 | 462.9 / 417.5 / 416.4 / 429.5 |
-| Dense | 8000 | 1416.2 / 1317.1 / 1324.7 / 1301.6 | 12572.7 / 11119.7 / 10891.6 / 11104.6 | 411.3 / 401.0 / 387.1 / 409.0 | 527.0 / 507.9 / 483.4 / 513.8 |
-| Dense | none | 2118.5 / 2026.0 / 2030.4 / 2050.2 | 16284.7 / 15684.3 / 16987.0 / 15702.1 | 325.7 / 320.7 / 343.8 / 317.1 | 707.1 / 719.8 / 761.8 / 756.7 |
+| Sparse | 8000 | 927.2 / 888.2 / 875.0 / 893.4 | 1551.3 / 1514.9 / 1510.8 / 1552.2 | 180.0 / 179.8 / 179.8 / 183.1 | 311.7 / 309.3 / 306.2 / 314.2 |
+| Sparse | none | 1379.7 / 1350.6 / 1330.3 / 1332.1 | 2260.8 / 2202.5 / 2150.9 / 2230.4 | 190.9 / 184.9 / 184.2 / 186.4 | 416.3 / 410.8 / 398.8 / 399.8 |
+| Dense | 8000 | 1378.7 / 1274.5 / 1289.1 / 1293.5 | 11239.7 / 10668.7 / 10641.6 / 10740.4 | 375.6 / 349.8 / 344.8 / 348.4 | 504.0 / 477.3 / 472.8 / 478.2 |
+| Dense | none | 2117.3 / 1986.1 / 2047.4 / 2002.2 | 18482.0 / 15009.6 / 15257.5 / 15482.6 | 344.3 / 320.0 / 312.8 / 321.2 | 713.1 / 675.5 / 671.6 / 674.7 |
 
 Without a cap, every depth is the same on both sides. With the cap, the bench's reader leaves out
 duplicates before the cap is applied, while rust-htslib counts them toward the cap and skips them
@@ -149,8 +150,10 @@ toward the cap: then `par_pileup_sites` gives the same counts as one rust-htslib
 and `par_pileup_windows` the same as rust-htslib's 500 bp batches, at every site of both sets
 (`tmp/deep_sites/parity_{sparse,dense}.txt`, 1 round). No row restarted a window.
 
-On the dense set, `par_pileup_sites` is slower with the cap than without it, although it admits
-fewer reads (`TODO.md`, Pileup).
+On the dense set, `par_pileup_sites` is still slower with the cap than without it, although it
+admits fewer reads, but by less than before
+([Fetch admission skips the end heap before a region's first base](#fetch-admission-skips-the-end-heap-before-a-regions-first-base);
+`TODO.md`, Pileup).
 
 ### Many BAMs
 
@@ -538,3 +541,32 @@ The other benchmarks were run (`tmp/sc/b/`, rerun 4 rounds in `tmp/sc/rr/`) and 
 beyond noise; the rows that read 5-8% slower are on single-reader paths this change does not touch,
 and `write_bench` ran the same number of instructions on both builds
 (`tmp/round_sched/perf_w_{mu,sc}.txt`).
+
+### Fetch admission skips the end heap before a region's first base
+
+With a depth cap, each site or region of `par_pileup_sites` and `par_pileup_windows` runs its own
+admission, which keeps the ends of the reads it kept. Above 1,024 kept reads these ends went into a
+heap. A read that starts at or before the region's first base still covers it, so none of these
+ends can expire; they now go into a plain vector, and the heap is built only once a read starts
+past the first base. For a 1-bp site that never happens. The verdicts do not change. Source:
+`depth_cap_bench <bam> 5 --sites <tsv> --uncapped` on `tmp/bench_data/deep_sites.bam` (see
+[Deep sites, about 8000x](#deep-sites-about-8000x)), 12 threads on both sides, files
+`tmp/ea/deep/{sparse,dense}_{old,new}_{1..4}.txt` (old is `80dbde7c8`, 4 alternating rounds).
+Median ms of 5, rounds 1 to 4:
+
+| Sites | Cap | `par_pileup_sites` before | `par_pileup_sites` after | `par_pileup_windows`, 500 bp, before | after |
+|---|---|---:|---:|---:|---:|
+| Sparse | 8000 | 186.2 / 186.8 / 184.7 / 183.6 | 180.0 / 179.8 / 179.8 / 183.1 | 311.0 / 316.7 / 311.2 / 306.9 | 311.7 / 309.3 / 306.2 / 314.2 |
+| Sparse | none | 186.2 / 187.5 / 185.0 / 186.2 | 190.9 / 184.9 / 184.2 / 186.4 | 403.6 / 405.9 / 401.1 / 405.0 | 416.3 / 410.8 / 398.8 / 399.8 |
+| Dense | 8000 | 400.9 / 385.1 / 386.9 / 384.2 | **375.6 / 349.8 / 344.8 / 348.4** | 487.1 / 471.3 / 470.1 / 472.3 | 504.0 / 477.3 / 472.8 / 478.2 |
+| Dense | none | 330.3 / 322.9 / 315.8 / 395.6 | 344.3 / 320.0 / 312.8 / 321.2 | 710.3 / 678.9 / 664.5 / 676.8 | 713.1 / 675.5 / 671.6 / 674.7 |
+
+Every depth and restart count is the same before and after. With the cap, the dense set is still
+slower than without it: the per-site loop and the drop lists remain (`TODO.md`, Pileup).
+
+The other benchmarks were run (`tmp/ea/full/`, 2 rounds; rerun 4 rounds in `tmp/ea/rerun/`) and did
+not move beyond noise. The `batched_pileup_bench` site rows that read 5-9% slower run without a cap,
+where the changed code is not reached. The capped run on the same 50,000 sites
+(`depth_cap_bench` C, `par_pileup_sites`) read 21.9 / 23.0 / 22.6 / 21.7 before and
+22.6 / 20.1 / 22.9 / 22.4 after. `htslib_admission_diff all` against real htslib found 0
+mismatches before and after, with the same column counts (`tmp/ea/hdiff_{before,after}.txt`).

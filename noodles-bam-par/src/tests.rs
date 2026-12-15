@@ -14086,10 +14086,10 @@ mod admission_suite {
     }
 
     /// Deterministic splitmix64.
-    struct Rng(u64);
+    pub(super) struct Rng(u64);
 
     impl Rng {
-        fn new(seed: u64) -> Self {
+        pub(super) fn new(seed: u64) -> Self {
             Self(seed)
         }
         fn next(&mut self) -> u64 {
@@ -14100,13 +14100,13 @@ mod admission_suite {
             z ^ (z >> 31)
         }
         /// Uniform in `lo..=hi`.
-        fn range(&mut self, lo: u64, hi: u64) -> u64 {
+        pub(super) fn range(&mut self, lo: u64, hi: u64) -> u64 {
             lo + self.next() % (hi - lo + 1)
         }
-        fn chance(&mut self, pct: u64) -> bool {
+        pub(super) fn chance(&mut self, pct: u64) -> bool {
             self.next() % 100 < pct
         }
-        fn pick<T: Copy>(&mut self, xs: &[T]) -> T {
+        pub(super) fn pick<T: Copy>(&mut self, xs: &[T]) -> T {
             xs[(self.next() % xs.len() as u64) as usize]
         }
     }
@@ -14600,16 +14600,16 @@ mod admission_suite {
     /// *effective* one (CG already resolved).
     #[derive(Clone, Debug)]
     pub(super) struct SimRead {
-        id: u32,
-        tid: i32,
-        pos: i64,
-        flag: u16,
-        cigar: Vec<(u8, u32)>,
+        pub(super) id: u32,
+        pub(super) tid: i32,
+        pub(super) pos: i64,
+        pub(super) flag: u16,
+        pub(super) cigar: Vec<(u8, u32)>,
     }
 
     impl SimRead {
         /// Port of `bam_cigar2rlen` (sam.c L665): `bam_cigar_type(op) & 2`.
-        fn rlen(&self) -> i64 {
+        pub(super) fn rlen(&self) -> i64 {
             self.cigar
                 .iter()
                 .filter(|(c, _)| matches!(*c, 0 | 2 | 3 | 7 | 8))
@@ -14617,7 +14617,7 @@ mod admission_suite {
                 .sum()
         }
         /// Mapped, placed, i.e. what `bam_plp_push` does not skip.
-        fn mapped(&self) -> bool {
+        pub(super) fn mapped(&self) -> bool {
             self.tid >= 0 && self.flag & 4 == 0
         }
     }
@@ -14860,15 +14860,15 @@ mod admission_suite {
         });
     }
 
-    struct SimOut {
+    pub(super) struct SimOut {
         runs: Vec<Run>,
-        kept: Vec<u32>,
-        errored: bool,
+        pub(super) kept: Vec<u32>,
+        pub(super) errored: bool,
     }
 
     /// Drives the simulator like `bam_plp_auto`. Columns (non-empty only, as htslib returns them)
     /// are run-length merged on the fly; `columns_of` below expands them for tiny unit tests.
-    fn run_sim(reads: &[SimRead], maxcnt: usize) -> SimOut {
+    pub(super) fn run_sim(reads: &[SimRead], maxcnt: usize) -> SimOut {
         let mut sim = HtsPlpSim::new(maxcnt.min(i32::MAX as usize) as i64);
         let mut it = reads.iter();
         let mut runs = Vec::new();
@@ -14968,7 +14968,7 @@ mod admission_suite {
     // ------------------------------------------------------------------------------------------
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    enum Class {
+    pub(super) enum Class {
         Shallow,
         PileNearMaxcnt,
         DeepSaturated,
@@ -15116,7 +15116,7 @@ mod admission_suite {
     }
 
     /// Several contigs (skipping tids), placed-unmapped and unplaced reads, ids assigned.
-    fn gen_stream(rng: &mut Rng) -> (Vec<SimRead>, usize, Class) {
+    pub(super) fn gen_stream(rng: &mut Rng) -> (Vec<SimRead>, usize, Class) {
         let class = rng.pick(&CLASSES);
         let maxcnt = if rng.chance(25) {
             rng.pick(&[0usize, 1, 2, 3, 7, 8000, usize::MAX])
@@ -21477,6 +21477,7 @@ mod cycle7_batch_a {
     }
 }
 
+mod admission_fetch_start;
 mod audit_c8;
 mod audit_pileup;
 mod csi_loffset;
