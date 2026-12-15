@@ -14,6 +14,7 @@ use self::{
 };
 use crate::{
     FileDefinition,
+    codecs::Encoders,
     io::writer::{Context, Record},
 };
 
@@ -23,6 +24,7 @@ use crate::{
 pub struct Writer<W> {
     inner: W,
     context: Context,
+    encoders: Encoders,
     records: Vec<Record>,
     record_count: usize,
     record_counter: u64,
@@ -267,7 +269,7 @@ where
         }
 
         self.records[self.record_count].try_clone_from_alignment_record(
-            &self.context.reference_sequence_repository,
+            &mut self.context,
             header,
             record,
         )?;
@@ -285,6 +287,7 @@ where
         write_container(
             &mut self.inner,
             &self.context,
+            &mut self.encoders,
             header,
             self.record_counter,
             &mut self.records[..self.record_count],

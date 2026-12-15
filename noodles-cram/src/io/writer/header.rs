@@ -68,10 +68,9 @@ pub(crate) fn add_missing_reference_sequence_checksums(
             .other_fields_mut()
             .entry(tag::MD5_CHECKSUM)
         {
-            let sequence = reference_sequence_repository
-                .get(name)
-                .transpose()?
-                .expect("missing reference sequence");
+            let sequence = reference_sequence_repository.get(name)?.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "missing reference sequence")
+            })?;
 
             let checksum = calculate_normalized_sequence_digest(&sequence[..]);
 
@@ -92,7 +91,10 @@ mod tests {
     fn test_add_missing_reference_sequence_checksums() -> Result<(), Box<dyn std::error::Error>> {
         use std::num::NonZero;
 
-        use fasta::record::{Definition, Sequence};
+        use fasta::{
+            self,
+            record::{Definition, Sequence},
+        };
         use sam::header::record::value::{
             Map,
             map::{ReferenceSequence, reference_sequence::tag},
@@ -112,7 +114,9 @@ mod tests {
         let sq0_md5_checksum = BString::from("be19336b7e15968f7ac7dc82493d9cd8");
         let sq1_md5_checksum = BString::from("d80f22a19aeeb623b3e4f746c762f21d");
 
-        let repository = fasta::Repository::new(reference_sequences);
+        let repository = fasta::Repository::new(fasta::repository::adapters::Records::from(
+            reference_sequences,
+        ));
 
         let mut header = sam::Header::builder()
             .add_reference_sequence(

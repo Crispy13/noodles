@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+  * bgzf/io: Add thread pool (`ThreadPool`).
+
+    A thread pool can now be shared among multithreader reader and writers via
+    their builders (`Builder::set_thread_pool`).
+
+  * bgzf/io/multithreaded_reader: Add `Builder`.
+
+  * bgzf/io/multithreaded_writer: Add optional deferred position tracking
+    ([#371]).
+
+    Given the design of `bgzf::io::MultithreadedWriter`, it cannot track
+    positions like `bgzf::io::Writer`. Instead, it uses a `LogicalPosition`
+    that can later be resolved to a `VirtualPosition`.
+
+[#371]: https://github.com/zaeleus/noodles/pull/371
+
+### Fixed
+
+  * bgzf/io/reorder_receiver: Drain results in order.
+
 ## 0.54.0 - 2026-12-03
 
 ### Changed

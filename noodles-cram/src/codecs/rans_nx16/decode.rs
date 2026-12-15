@@ -6,13 +6,11 @@ mod stripe;
 
 use std::io;
 
-use super::{ALPHABET_SIZE, Flags};
+use super::{ALPHABET_SIZE, Flags, LOWER_BOUND};
 use crate::io::reader::num::{read_u8, read_u32_le, read_uint7_as};
 
 pub fn decode(mut src: &[u8], mut uncompressed_size: usize) -> io::Result<Vec<u8>> {
     let flags = read_flags(&mut src)?;
-
-    let state_count = flags.state_count();
 
     if flags.has_uncompressed_size() {
         uncompressed_size = read_uncompressed_size(&mut src)?;
@@ -31,21 +29,31 @@ pub fn decode(mut src: &[u8], mut uncompressed_size: usize) -> io::Result<Vec<u8
     };
 
     let rle_context = if flags.is_rle() {
-        let (ctx, len) = rle::read_context(&mut src, state_count, uncompressed_size)?;
+        let (ctx, len) = if flags.contains(Flags::N32) {
+            rle::read_context::<32>(&mut src, uncompressed_size)?
+        } else {
+            rle::read_context::<4>(&mut src, uncompressed_size)?
+        };
+
         uncompressed_size = len;
         Some(ctx)
     } else {
         None
     };
 
-    let mut dst = vec![0; uncompressed_size];
-
-    if flags.is_uncompressed() {
-        dst.copy_from_slice(src);
-    } else if flags.order() == 0 {
-        order_0::decode(&mut src, &mut dst, state_count)?;
+    let mut dst = if flags.is_uncompressed() {
+        split_off(&mut src, uncompressed_size)?.to_vec()
     } else {
-        order_1::decode(&mut src, &mut dst, state_count)?;
+        let mut dst = vec![0; uncompressed_size];
+
+        match (flags.order(), flags.contains(Flags::N32)) {
+            (0, false) => order_0::decode::<4>(&mut src, &mut dst)?,
+            (0, true) => order_0::decode::<32>(&mut src, &mut dst)?,
+            (_, false) => order_1::decode::<4>(&mut src, &mut dst)?,
+            (_, true) => order_1::decode::<32>(&mut src, &mut dst)?,
+        }
+
+        dst
     };
 
     if let Some(ctx) = rle_context {
@@ -67,16 +75,16 @@ fn read_uncompressed_size(src: &mut &[u8]) -> io::Result<usize> {
     read_uint7_as(src)
 }
 
-fn read_alphabet(src: &mut &[u8]) -> io::Result<[bool; ALPHABET_SIZE]> {
+fn read_alphabet<'a>(src: &mut &[u8], dst: &'a mut [u8; ALPHABET_SIZE]) -> io::Result<&'a [u8]> {
     const NUL: u8 = 0x00;
-
-    let mut alphabet = [false; ALPHABET_SIZE];
 
     let mut sym = read_u8(src)?;
     let mut prev_sym = sym;
+    let mut len = 0;
 
     loop {
-        alphabet[usize::from(sym)] = true;
+        dst[len] = sym;
+        len += 1;
 
         sym = read_u8(src)?;
 
@@ -84,45 +92,83 @@ fn read_alphabet(src: &mut &[u8]) -> io::Result<[bool; ALPHABET_SIZE]> {
             break;
         }
 
-        if sym - 1 == prev_sym {
-            let len = read_u8(src)?;
+        if sym <= prev_sym {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid alphabet",
+            ));
+        }
 
-            for _ in 0..len {
-                alphabet[usize::from(sym)] = true;
-                sym += 1;
+        if sym - 1 == prev_sym {
+            let run_len = read_u8(src)?;
+
+            for _ in 0..run_len {
+                dst[len] = sym;
+                len += 1;
+
+                sym = sym.checked_add(1).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid alphabet")
+                })?;
             }
         }
 
         prev_sym = sym;
     }
 
-    Ok(alphabet)
+    Ok(&dst[..len])
 }
 
-fn read_states(src: &mut &[u8], state_count: usize) -> io::Result<Vec<u32>> {
-    (0..state_count).map(|_| read_u32_le(src)).collect()
-}
-
-fn state_cumulative_frequency(s: u32, bits: u32) -> u32 {
-    s & ((1 << bits) - 1)
-}
-
-fn cumulative_frequencies_symbol(cumulative_frequencies: &[u32], frequency: u32) -> u8 {
-    let mut sym = 0;
-
-    while sym < 255 && frequency >= cumulative_frequencies[usize::from(sym + 1)] {
-        sym += 1;
+fn normalization_shift(sum: u32, bits: u32) -> io::Result<u32> {
+    if sum == 0 || sum > (1 << bits) || !sum.is_power_of_two() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid frequency table",
+        ));
     }
 
-    sym
+    Ok(bits - sum.trailing_zeros())
 }
 
-fn state_step(s: u32, f: u32, g: u32, bits: u32) -> u32 {
-    f * (s >> bits) + (s & ((1 << bits) - 1)) - g
+fn read_states<const N: usize>(src: &mut &[u8]) -> io::Result<[u32; N]> {
+    let mut states = [0; N];
+
+    for state in &mut states {
+        let s = read_u32_le(src)?;
+
+        if s < LOWER_BOUND {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid state"));
+        }
+
+        *state = s;
+    }
+
+    Ok(states)
+}
+
+fn state_cumulative_frequency(s: u32, bits: u32) -> u16 {
+    (s & ((1 << bits) - 1)) as u16
+}
+
+fn state_step(s: u32, frequency: u16, offset: u16, bits: u32) -> u32 {
+    u32::from(frequency) * (s >> bits) + u32::from(offset)
+}
+
+fn states_renormalize(states: &mut [u32; 4], buf: &[[u8; 2]; 4]) -> usize {
+    let mut i = 0;
+
+    for state in states {
+        let n = u16::from_le_bytes(buf[i]);
+        let next_state = (*state << 16) | u32::from(n);
+        let m = usize::from(*state < LOWER_BOUND);
+        *state = [*state, next_state][m];
+        i += m;
+    }
+
+    i
 }
 
 fn state_renormalize(mut s: u32, src: &mut &[u8]) -> io::Result<u32> {
-    if s < (1 << 15) {
+    if s < LOWER_BOUND {
         s = (s << 16) + read_u16_le(src).map(u32::from)?;
     }
 
@@ -140,13 +186,8 @@ fn read_u16_le(src: &mut &[u8]) -> io::Result<u16> {
 }
 
 fn split_off<'a>(src: &mut &'a [u8], len: usize) -> io::Result<&'a [u8]> {
-    let (buf, rest) = src
-        .split_at_checked(len)
-        .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
-
-    *src = rest;
-
-    Ok(buf)
+    src.split_off(..len)
+        .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))
 }
 
 #[cfg(test)]
@@ -219,6 +260,18 @@ mod tests {
 
         assert_eq!(decode(&src, 0)?, b"noodles");
 
+        // incomplete uncompressed data
+        let src = [
+            0x20, // flags = CAT
+            0x07, // uncompressed len = 7
+            0x6e, 0x6f,
+        ];
+
+        assert!(matches!(
+            decode(&src, 0),
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof
+        ));
+
         Ok(())
     }
 
@@ -250,6 +303,106 @@ mod tests {
         ];
 
         assert_eq!(decode(&src, 0)?, b"noodles");
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_read_alphabet() -> io::Result<()> {
+        let mut buf = [0; ALPHABET_SIZE];
+
+        let src = [
+            0x00, // sym = 0
+            0x00, // NUL
+        ];
+        assert_eq!(read_alphabet(&mut &src[..], &mut buf)?, &[0x00]);
+
+        let src = [
+            b'd', // sym = 'd'
+            b'e', 0x00, // sym = 'e', run_len = 0
+            b'l', // sym = 'l'
+            b'n', // sym = 'n'
+            b'o', 0x00, // sym = 'o', run_len = 0
+            b's', // sym = 's'
+            0x00, // NUL
+        ];
+        assert_eq!(read_alphabet(&mut &src[..], &mut buf)?, b"delnos");
+
+        let src = [
+            b'd', // sym = 'd'
+            b'e', 0x02, // sym = 'e', run_len = 2
+            0x00, // NUL
+        ];
+        assert_eq!(read_alphabet(&mut &src[..], &mut buf)?, b"defg");
+
+        let src = [
+            0x00, // sym = 0
+            0x01, 0xfe, // sym = 1, run_len = 254
+            0x00, // NUL
+        ];
+        let expected: Vec<_> = (0..=u8::MAX).collect();
+        assert_eq!(read_alphabet(&mut &src[..], &mut buf)?, expected);
+
+        // symbols out of order
+        let src = [
+            b'e', // sym = 'e'
+            b'd', // sym = 'd'
+            0x00, // NUL
+        ];
+        assert!(matches!(
+            read_alphabet(&mut &src[..], &mut buf),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData
+        ));
+
+        // duplicate symbol
+        let src = [
+            b'd', // sym = 'd'
+            b'd', // sym = 'd'
+            0x00, // NUL
+        ];
+        assert!(matches!(
+            read_alphabet(&mut &src[..], &mut buf),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData
+        ));
+
+        // symbol overflow
+        let src = [
+            0xfe, // sym = 254
+            0xff, 0x01, // sym = 255, run_len = 1
+            0x00, // NUL
+        ];
+        assert!(matches!(
+            read_alphabet(&mut &src[..], &mut buf),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData
+        ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_normalization_shift() -> io::Result<()> {
+        assert_eq!(normalization_shift(1, 10)?, 10);
+        assert_eq!(normalization_shift(256, 10)?, 2);
+        assert_eq!(normalization_shift(1024, 10)?, 0);
+        assert_eq!(normalization_shift(4096, 12)?, 0);
+
+        // sum == 0
+        assert!(matches!(
+            normalization_shift(0, 10),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData
+        ));
+
+        // sum > (1 << bits)
+        assert!(matches!(
+            normalization_shift(2048, 10),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData
+        ));
+
+        // !sum.is_power_of_two()
+        assert!(matches!(
+            normalization_shift(3, 10),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData
+        ));
 
         Ok(())
     }

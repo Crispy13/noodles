@@ -14,13 +14,14 @@ use noodles_sam::{
 use super::{Feature, Record};
 use crate::{
     container::compression_header::preservation_map::substitution_matrix::Base,
+    io::writer::Context,
     record::{Flags, MateFlags},
 };
 
 impl Record {
     pub fn try_clone_from_alignment_record(
         &mut self,
-        reference_sequence_repository: &fasta::Repository,
+        ctx: &mut Context,
         header: &sam::Header,
         record: &dyn sam::alignment::Record,
     ) -> io::Result<()> {
@@ -54,19 +55,11 @@ impl Record {
 
         self.alignment_span_delta =
             if let (Some(id), Some(start)) = (reference_sequence_id, alignment_start) {
-                let (reference_sequence_name, _) = header
-                    .reference_sequences()
-                    .get_index(id)
-                    .expect("missing reference sequence ID");
-
-                let reference_sequence = reference_sequence_repository
-                    .get(reference_sequence_name)
-                    .transpose()?
-                    .expect("missing reference sequence");
+                let reference_sequence = ctx.get_reference_sequence(header, id)?;
 
                 cigar_to_features(
                     record.cigar().as_ref(),
-                    reference_sequence.as_ref(),
+                    reference_sequence,
                     cram_flags,
                     start,
                     &self.sequence,
@@ -123,7 +116,7 @@ fn get_read_group_id(header: &sam::Header, read_group_name: &BStr) -> io::Result
 
 fn cigar_to_features(
     cigar: &dyn sam::alignment::record::Cigar,
-    reference_sequence: &fasta::record::Sequence,
+    reference_sequence: &fasta::repository::Sequence,
     flags: Flags,
     alignment_start: Position,
     sequence: &Sequence,
@@ -400,7 +393,7 @@ mod tests {
 
     #[test]
     fn test_cigar_to_features() -> Result<(), Box<dyn std::error::Error>> {
-        let reference_sequence = fasta::record::Sequence::from(b"ACGT".to_vec());
+        let reference_sequence = fasta::repository::Sequence::from(&b"ACGT"[..]);
 
         let flags = Flags::default();
         let alignment_start = Position::MIN;
@@ -768,7 +761,7 @@ mod tests {
     #[test]
     fn test_cigar_to_features_with_quality_scores_stored_as_array()
     -> Result<(), Box<dyn std::error::Error>> {
-        let reference_sequence = fasta::record::Sequence::from(b"ACGT".to_vec());
+        let reference_sequence = fasta::repository::Sequence::from(&b"ACGT"[..]);
 
         let flags = Flags::QUALITY_SCORES_ARE_STORED_AS_ARRAY;
         let alignment_start = Position::MIN;

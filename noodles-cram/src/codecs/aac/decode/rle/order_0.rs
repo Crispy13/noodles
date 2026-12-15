@@ -1,42 +1,43 @@
-use std::io;
+use std::{array, io};
 
-use crate::codecs::aac::{
-    Model, RangeCoder,
-    decode::read_symbol_count,
-    rle::{CONTINUE, CONTINUE_CONTEXT, INITIAL_CONTEXT, MODEL_COUNT, MODEL_SYMBOL_COUNT},
+use super::{CHUNK_SIZE, invalid_run_length, read_run_length};
+use crate::codecs::{
+    aac::{
+        ALPHABET_SIZE,
+        decode::read_symbol_count,
+        rle::{MODEL_COUNT, MODEL_SYMBOL_COUNT},
+    },
+    range_coder::{self, Model},
 };
 
-pub(super) fn decode(src: &mut &[u8], dst: &mut [u8]) -> io::Result<()> {
+pub(super) fn decode(src: &mut &[u8], mut dst: &mut [u8]) -> io::Result<()> {
     let symbol_count = read_symbol_count(src)?;
-    let mut model = Model::new(symbol_count);
+    let mut model = Model::<ALPHABET_SIZE, 16>::new(symbol_count);
 
-    let mut rle_models = vec![Model::new(MODEL_SYMBOL_COUNT); MODEL_COUNT];
+    let mut rle_models: [_; MODEL_COUNT] =
+        array::from_fn(|_| Model::<{ MODEL_SYMBOL_COUNT.get() }>::new(MODEL_SYMBOL_COUNT));
 
-    let mut coder = RangeCoder::new(src)?;
+    let mut decoder = range_coder::Decoder::new(src)?;
 
-    let mut iter = dst.iter_mut();
+    while let Some(chunk) = dst.first_chunk_mut::<CHUNK_SIZE>() {
+        let sym = model.decode(src, &mut decoder)?;
+        *chunk = [sym; CHUNK_SIZE];
 
-    while let Some(d) = iter.next() {
-        let sym = model.decode(src, &mut coder)?;
+        let len = read_run_length(src, &mut decoder, &mut rle_models, sym)?;
 
-        *d = sym;
-
-        let mut rle_model = &mut rle_models[usize::from(sym)];
-
-        let mut n = rle_model.decode(src, &mut coder).map(usize::from)?;
-        let mut len = n;
-
-        rle_model = &mut rle_models[INITIAL_CONTEXT];
-
-        while n == CONTINUE {
-            n = rle_model.decode(src, &mut coder).map(usize::from)?;
-            len += n;
-            rle_model = &mut rle_models[CONTINUE_CONTEXT];
+        if len <= CHUNK_SIZE {
+            dst = &mut dst[len..];
+        } else {
+            let chunk = dst.split_off_mut(..len).ok_or_else(invalid_run_length)?;
+            chunk[CHUNK_SIZE..].fill(sym);
         }
+    }
 
-        for e in iter.by_ref().take(len) {
-            *e = sym;
-        }
+    while !dst.is_empty() {
+        let sym = model.decode(src, &mut decoder)?;
+        let len = read_run_length(src, &mut decoder, &mut rle_models, sym)?;
+        let chunk = dst.split_off_mut(..len).ok_or_else(invalid_run_length)?;
+        chunk.fill(sym);
     }
 
     Ok(())

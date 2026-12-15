@@ -1,16 +1,19 @@
 use std::io;
 
 use super::read_symbol_count;
-use crate::codecs::aac::{Model, RangeCoder};
+use crate::codecs::{
+    aac::ALPHABET_SIZE,
+    range_coder::{self, Model},
+};
 
 pub(super) fn decode(src: &mut &[u8], dst: &mut Vec<u8>) -> io::Result<()> {
     let symbol_count = read_symbol_count(src)?;
-    let mut model = Model::new(symbol_count);
+    let mut model = Model::<ALPHABET_SIZE, 16>::new(symbol_count);
 
-    let mut range_coder = RangeCoder::new(src)?;
+    let mut decoder = range_coder::Decoder::new(src)?;
 
     for b in dst {
-        *b = model.decode(src, &mut range_coder)?;
+        *b = model.decode(src, &mut decoder)?;
     }
 
     Ok(())

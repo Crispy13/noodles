@@ -1,6 +1,8 @@
 //! Multithreaded BGZF writer.
 
 mod builder;
+mod logical_position;
+mod position_resolver;
 
 use std::{
     io::{self, Write},
@@ -11,35 +13,33 @@ use std::{
 
 use crossbeam_channel::{Receiver, Sender};
 
-pub use self::builder::Builder;
+use self::position_resolver::PositionResolver;
+pub use self::{builder::Builder, logical_position::LogicalPosition};
 use super::{
-    ReorderReceiver,
+    ReorderReceiver, ThreadPool,
+    thread_pool::Job,
     writer::{BGZF_EOF, CompressionLevelImpl, MAX_BUF_SIZE},
 };
-use crate::deflate::Encoder;
+use crate::{VirtualPosition, deflate::Encoder};
 
-type DeflateTx = Sender<(usize, Buffer)>;
-type DeflateRx = Receiver<(usize, Buffer)>;
-type DoneTx = Sender<(usize, io::Result<Buffer>)>;
+pub(super) type DoneTx = Sender<(usize, io::Result<Buffer>)>;
 type RecycleTx = Sender<Buffer>;
 type RecycleRx = Receiver<Buffer>;
-
-const NON_WORKER_COUNT: usize = 2;
+type BlockSizeTx = Sender<usize>;
 
 enum State<W> {
     Paused(W),
     Running {
         writer_handle: JoinHandle<(W, io::Result<()>)>,
-        deflate_tx: DeflateTx,
+        done_tx: DoneTx,
         recycle_rx: RecycleRx,
-        next_id: usize,
     },
     Finished(W),
     Errored(W),
     Done,
 }
 
-struct Buffer {
+pub(super) struct Buffer {
     src: Vec<u8>,
     dst: Vec<u8>,
     crc32: u32,
@@ -62,9 +62,12 @@ pub struct MultithreadedWriter<W>
 where
     W: Write + Send + 'static,
 {
-    pool: rayon::ThreadPool,
+    pool: ThreadPool,
     state: State<W>,
     buffer: Buffer,
+    next_id: usize,
+    block_size_tx: Option<BlockSizeTx>,
+    position_resolver: Option<PositionResolver>,
     compression_level: CompressionLevelImpl,
 }
 
@@ -125,17 +128,80 @@ where
             State::Paused(inner) | State::Finished(inner) | State::Errored(inner) => inner,
             State::Running {
                 writer_handle,
-                deflate_tx,
+                done_tx,
                 recycle_rx,
-                ..
             } => {
-                drop(deflate_tx);
+                drop(done_tx);
                 drop(recycle_rx);
+
                 let (inner, _) = writer_handle.join().unwrap();
+
                 inner
             }
             State::Done => unreachable!(),
         }
+    }
+
+    /// Returns the current logical position of the stream.
+    ///
+    /// Use [`Self::resolve_virtual_position`] for the corresponding [`VirtualPosition`] after the
+    /// block is compressed and written.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use std::io;
+    /// use noodles_bgzf::{self as bgzf, io::multithreaded_writer::LogicalPosition};
+    /// let writer = bgzf::io::MultithreadedWriter::new(io::sink());
+    /// let position = writer.logical_position();
+    /// ```
+    pub fn logical_position(&self) -> LogicalPosition {
+        // SAFETY: `self.buffer.src.len() <= MAX_BUF_SIZE <= u16::MAX`.
+        let uncompressed_position = self.buffer.src.len() as u16;
+        LogicalPosition::new(self.next_id, uncompressed_position)
+    }
+
+    /// Resolves a logical position to a virtual position, if available.
+    ///
+    /// Positions must be resolved in ascending order.
+    ///
+    /// This returns `None` if position tracking is disabled; the virtual position is not ready to
+    /// be resolved, i.e., the block has not yet been compressed and written; or an earlier position
+    /// was already discarded.
+    ///
+    /// # Panics
+    ///
+    /// This panics if the stream flushed >= 256 TiB of compressed data.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use std::io::{self, Write};
+    /// use noodles_bgzf as bgzf;
+    ///
+    /// let mut writer = bgzf::io::multithreaded_writer::Builder::default()
+    ///     .track_positions(true)
+    ///     .build_from_writer(io::sink());
+    ///
+    /// writer.write_all(b"noodles")?;
+    ///
+    /// let position = writer.logical_position();
+    ///
+    /// writer.try_finish()?;
+    ///
+    /// assert_eq!(
+    ///     writer.resolve_virtual_position(position),
+    ///     bgzf::VirtualPosition::new(0, 7)
+    /// );
+    /// # Ok::<_, io::Error>(())
+    /// ```
+    pub fn resolve_virtual_position(
+        &mut self,
+        position: LogicalPosition,
+    ) -> Option<VirtualPosition> {
+        self.position_resolver
+            .as_mut()
+            .and_then(|resolver| resolver.resolve(position))
     }
 
     /// Attempts to finish the output stream by flushing any remaining buffers.
@@ -168,10 +234,17 @@ where
 
         match inner.write_all(&BGZF_EOF) {
             Ok(()) => {
+                if let Some(tx) = self.block_size_tx.take() {
+                    let _ = tx.send(BGZF_EOF.len());
+                }
+
+                self.next_id += 1;
                 self.state = State::Finished(inner);
+
                 Ok(())
             }
             Err(e) => {
+                self.block_size_tx.take();
                 self.state = State::Errored(inner);
                 Err(e)
             }
@@ -205,10 +278,9 @@ where
             unreachable!();
         };
 
-        let worker_count = self.pool.current_num_threads();
-        let buffer_count = worker_count + NON_WORKER_COUNT;
+        let worker_count = self.pool.worker_count().get();
+        let buffer_count = worker_count * 2;
 
-        let (deflate_tx, deflate_rx) = crossbeam_channel::bounded(buffer_count);
         let (done_tx, done_rx) = crossbeam_channel::bounded(buffer_count);
         let (recycle_tx, recycle_rx) = crossbeam_channel::bounded(buffer_count);
 
@@ -217,21 +289,12 @@ where
         }
 
         let reorder_rx = ReorderReceiver::new(done_rx, buffer_count);
-        let writer_handle = spawn_writer(inner, reorder_rx, recycle_tx);
-
-        spawn_deflaters(
-            &self.pool,
-            worker_count,
-            self.compression_level,
-            deflate_rx,
-            done_tx,
-        );
+        let writer_handle = spawn_writer(inner, reorder_rx, recycle_tx, self.block_size_tx.clone());
 
         self.state = State::Running {
             writer_handle,
-            deflate_tx,
+            done_tx,
             recycle_rx,
-            next_id: 0,
         };
     }
 
@@ -244,15 +307,14 @@ where
 
         let State::Running {
             writer_handle,
-            deflate_tx,
+            done_tx,
             recycle_rx,
-            ..
         } = state
         else {
             unreachable!();
         };
 
-        drop(deflate_tx);
+        drop(done_tx);
         drop(recycle_rx);
 
         let (inner, result) = writer_handle.join().unwrap();
@@ -281,9 +343,8 @@ where
         self.resume();
 
         let State::Running {
-            deflate_tx,
+            done_tx,
             recycle_rx,
-            next_id,
             ..
         } = &mut self.state
         else {
@@ -296,14 +357,17 @@ where
 
         next_buffer.src.clear();
 
-        let id = *next_id;
-        *next_id += 1;
+        let id = self.next_id;
+        self.next_id += 1;
 
         let buffer = mem::replace(&mut self.buffer, next_buffer);
 
-        if deflate_tx.send((id, buffer)).is_err() {
-            return self.pause();
-        }
+        self.pool.submit(Job::Deflate {
+            id,
+            buffer,
+            compression_level: self.compression_level,
+            done_tx: done_tx.clone(),
+        });
 
         Ok(())
     }
@@ -362,12 +426,13 @@ fn spawn_writer<W>(
     mut writer: W,
     reorder_rx: ReorderReceiver<Buffer>,
     recycle_tx: RecycleTx,
+    block_size_tx: Option<BlockSizeTx>,
 ) -> JoinHandle<(W, io::Result<()>)>
 where
     W: Write + Send + 'static,
 {
     thread::spawn(move || {
-        let result = write_frames(&mut writer, reorder_rx, recycle_tx);
+        let result = write_frames(&mut writer, reorder_rx, recycle_tx, block_size_tx);
         (writer, result)
     })
 }
@@ -376,6 +441,7 @@ fn write_frames<W>(
     writer: &mut W,
     mut reorder_rx: ReorderReceiver<Buffer>,
     recycle_tx: RecycleTx,
+    mut block_size_tx: Option<BlockSizeTx>,
 ) -> io::Result<()>
 where
     W: Write,
@@ -383,39 +449,23 @@ where
     use super::writer::write_frame;
 
     while let Some(buffer) = reorder_rx.recv()? {
-        write_frame(writer, &buffer.dst, buffer.crc32, buffer.src.len())?;
+        let block_size = write_frame(writer, &buffer.dst, buffer.crc32, buffer.src.len())?;
+
+        if let Some(tx) = block_size_tx.as_ref()
+            && tx.send(block_size).is_err()
+        {
+            block_size_tx = None;
+        }
+
         let _ = recycle_tx.send(buffer);
     }
 
     Ok(())
 }
 
-fn spawn_deflaters(
-    pool: &rayon::ThreadPool,
-    worker_count: usize,
-    compression_level: CompressionLevelImpl,
-    deflate_rx: DeflateRx,
-    done_tx: DoneTx,
-) {
-    for _ in 0..worker_count {
-        let deflate_rx = deflate_rx.clone();
-        let done_tx = done_tx.clone();
-
-        pool.spawn(move || {
-            let mut encoder = Encoder::new(compression_level);
-
-            while let Ok((id, mut buffer)) = deflate_rx.recv() {
-                let result = encoder.encode(&buffer.src, &mut buffer.dst).map(|crc32| {
-                    buffer.crc32 = crc32;
-                    buffer
-                });
-
-                if done_tx.send((id, result)).is_err() {
-                    break;
-                }
-            }
-        });
-    }
+pub(super) fn deflate(encoder: &mut Encoder, mut buffer: Buffer) -> io::Result<Buffer> {
+    buffer.crc32 = encoder.encode(&buffer.src, &mut buffer.dst)?;
+    Ok(buffer)
 }
 
 fn writer_finished() -> io::Error {

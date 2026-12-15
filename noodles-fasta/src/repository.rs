@@ -1,25 +1,18 @@
-//! Sequence repository and adapters.
+//! Sequence repository.
 
 mod adapter;
 pub mod adapters;
+mod sequence;
 
-pub use self::adapter::Adapter;
+use noodles_core::region::Interval;
 
-use std::{
-    collections::HashMap,
-    fmt, io,
-    sync::{Arc, RwLock},
-};
+pub use self::{adapter::Adapter, sequence::Sequence};
 
-use super::record::Sequence;
+use std::{fmt, io, ops::Range, sync::Arc};
 
-struct AdapterCache {
-    adapter: Box<dyn Adapter>,
-    cache: HashMap<Vec<u8>, Arc<Sequence>>,
-}
-
-/// A caching sequence repository.
-pub struct Repository(Arc<RwLock<AdapterCache>>);
+/// A sequence repository.
+#[derive(Clone)]
+pub struct Repository(Arc<dyn Adapter>);
 
 impl Repository {
     /// Creates a sequence repository.
@@ -27,64 +20,20 @@ impl Repository {
     where
         A: Adapter + 'static,
     {
-        Self(Arc::new(RwLock::new(AdapterCache {
-            adapter: Box::new(adapter),
-            cache: HashMap::new(),
-        })))
+        Self(Arc::new(adapter))
     }
 
-    /// Returns the sequence of the given name.
-    pub fn get(&self, name: &[u8]) -> Option<io::Result<Arc<Sequence>>> {
-        {
-            let lock = self.0.read().unwrap();
-
-            if let Some(sequence) = lock.cache.get(name) {
-                return Some(Ok(Arc::clone(sequence)));
-            }
-        }
-
-        let mut lock = self.0.write().unwrap();
-
-        let record = match lock.adapter.get(name)? {
-            Ok(record) => record,
-            Err(e) => return Some(Err(e)),
-        };
-
-        let s = lock
-            .cache
-            .entry(name.into())
-            .or_insert_with(|| Arc::new(record.sequence().clone()));
-
-        Some(Ok(Arc::clone(s)))
+    /// Looks up the sequence of the given name.
+    pub fn get(&self, name: &[u8]) -> io::Result<Option<Sequence>> {
+        self.0.get(name)
     }
 
-    /// Returns the number of cached sequences.
-    pub fn len(&self) -> usize {
-        self.0.read().unwrap().cache.len()
-    }
-
-    /// Returns whether any sequences are cached.
-    pub fn is_empty(&self) -> bool {
-        self.0.read().unwrap().cache.is_empty()
-    }
-
-    /// Clears the sequence cache.
-    pub fn clear(&self) {
-        self.0.write().unwrap().cache.clear();
-    }
-}
-
-impl Clone for Repository {
-    fn clone(&self) -> Self {
-        Self(self.0.clone())
-    }
-}
-
-impl fmt::Debug for Repository {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Repository")
-            .field("cache", &self.0.read().unwrap().cache)
-            .finish()
+    /// Looks up the subsequence of the given name and interval.
+    pub fn get_interval<I>(&self, name: &[u8], interval: I) -> io::Result<Option<Sequence>>
+    where
+        I: Into<Interval>,
+    {
+        self.0.get_interval(name, interval.into())
     }
 }
 
@@ -94,27 +43,50 @@ impl Default for Repository {
     }
 }
 
+impl fmt::Debug for Repository {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Repository").finish_non_exhaustive()
+    }
+}
+
+fn resolve_interval(interval: Interval) -> io::Result<Range<usize>> {
+    if let (Some(start), Some(end)) = (interval.start(), interval.end())
+        && start > end
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid interval",
+        ));
+    }
+
+    let start = interval
+        .start()
+        .map(|position| usize::from(position) - 1)
+        .unwrap_or(0);
+
+    let end = interval.end().map(usize::from).unwrap_or(usize::MAX);
+
+    Ok(start..end)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::{
-        Record,
-        record::{Definition, Sequence},
-    };
+    use super::{adapters::Records, *};
+    use crate::{Record, record::Definition};
 
     #[test]
     fn test_get() -> io::Result<()> {
         let sq0 = Record::new(
             Definition::new("sq0", None),
-            Sequence::from(b"ACGT".to_vec()),
+            crate::record::Sequence::from(b"ACGT".to_vec()),
         );
-        let repository = Repository::new(vec![sq0.clone()]);
+        let repository = Repository::new(Records::from(vec![sq0.clone()]));
 
         assert_eq!(
-            repository.get(b"sq0").transpose()?,
-            Some(Arc::new(sq0.sequence().clone()))
+            repository.get(b"sq0")?,
+            Some(Sequence::from(sq0.sequence().as_ref()))
         );
-        assert_eq!(repository.get(b"sq1").transpose()?, None);
+        assert!(repository.get(b"sq1")?.is_none());
 
         Ok(())
     }

@@ -1,5 +1,56 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+  * cram/io/writer/builder: Add compression presets.
+
+    Presets are static preconfigurations for the number of records per slice
+    and a block content-encoder map.
+
+  * cram/io/writer/builder/preset: Update medium preset.
+
+    All data series in the default (medium) preset were previously compressed
+    with gzip. Selected data series now use rANS 4x8 instead.
+
+### Fixed
+
+  * cram/codecs: Validate uncompressed data length ([#504]).
+
+    In rANS Nx16 and the adaptive arithmetic coder (AAC) decoders, this
+    previously panicked when the uncompressed data was truncated.
+
+  * cram/codecs/aac/encode: Encode symbol count 256 as 0 ([#500]).
+
+  * cram/codecs/aac/encode: Write empty input as uncompressed ([#500]).
+
+  * cram/codecs/fqzcomp/parameters: Fix reading array with nonzero first value
+    ([#492]).
+
+  * cram/codecs/fqzcomp/parameters: Validate run lengths and values in array
+    reader ([#504]).
+
+  * cram/codecs/rans_nx16/decode/stripe: Validate decoded chunk sizes.
+
+  * cram/codecs/rans_nx16/encode/order_1: Fix interleaving states ([#452]).
+
+  * cram/io: Return error on missing reference sequence.
+
+    This previously panicked.
+
+  * cram/io/reader/container: Validate landmark ranges ([#498]).
+
+  * cram/io/reader/container/slice: Check if external reference is required for
+    multi-reference slices ([#529]).
+
+[#452]: https://github.com/zaeleus/noodles/issues/452
+[#492]: https://github.com/zaeleus/noodles/issues/492
+[#498]: https://github.com/zaeleus/noodles/issues/498
+[#500]: https://github.com/zaeleus/noodles/issues/500
+[#504]: https://github.com/zaeleus/noodles/issues/504
+[#529]: https://github.com/zaeleus/noodles/issues/529
+
 ## 0.104.0 - 2026-12-03
 
 ### Added

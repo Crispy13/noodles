@@ -8,9 +8,12 @@ use std::env;
 
 use futures::TryStreamExt;
 use noodles_cram as cram;
-use noodles_fasta::{self as fasta, repository::adapters::IndexedReader};
+use noodles_fasta::{
+    self as fasta,
+    repository::adapters::{Cache, IndexedReader},
+};
 use noodles_sam as sam;
-use tokio::io;
+use tokio::io::{self, BufWriter};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -23,6 +26,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|src| fasta::io::indexed_reader::Builder::default().build_from_path(src))
         .transpose()?
         .map(IndexedReader::new)
+        .map(Cache::new)
         .map(fasta::Repository::new)
         .unwrap_or_default();
 
@@ -35,7 +39,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut records = reader.records(&header);
 
-    let mut writer = sam::r#async::io::Writer::new(io::stdout());
+    let stdout = io::stdout();
+    let mut writer = sam::r#async::io::Writer::new(BufWriter::new(stdout));
 
     while let Some(record) = records.try_next().await? {
         writer.write_alignment_record(&header, &record).await?;

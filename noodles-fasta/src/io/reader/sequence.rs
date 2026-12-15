@@ -2,6 +2,8 @@
 
 use std::io::{self, BufRead, Read};
 
+use memchr::memchr_iter;
+
 use super::DEFINITION_PREFIX;
 
 const LINE_FEED: u8 = b'\n';
@@ -35,6 +37,10 @@ where
         let amt = src.read(buf)?;
         self.consume(amt);
         Ok(amt)
+    }
+
+    fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
+        read_sequence(self.inner, buf)
     }
 }
 
@@ -99,44 +105,209 @@ where
     Ok(())
 }
 
-pub(super) fn read_sequence<R>(reader: &mut R, buf: &mut Vec<u8>) -> io::Result<usize>
+pub(super) fn read_sequence<R>(reader: &mut R, dst: &mut Vec<u8>) -> io::Result<usize>
 where
     R: BufRead,
 {
-    let mut reader = Reader::new(reader);
-    reader.read_to_end(buf)
-}
+    let start_len = dst.len();
+    let mut is_start_of_line = true;
 
-pub(super) fn read_sequence_limit<R>(
-    reader: &mut R,
-    max_bases: usize,
-    buf: &mut Vec<u8>,
-) -> io::Result<usize>
-where
-    R: BufRead,
-{
-    let mut reader = Reader::new(reader);
-    let mut len = 0;
-
-    while buf.len() < max_bases {
+    loop {
         let src = reader.fill_buf()?;
 
         if src.is_empty() {
             break;
         }
 
-        let remaining_bases = max_bases - buf.len();
-        let i = remaining_bases.min(src.len());
+        let (len, is_end_of_sequence) = read_sequence_inner(src, dst, &mut is_start_of_line);
+        reader.consume(len);
 
-        let bases = &src[..i];
-        buf.extend(bases);
-
-        reader.consume(i);
-
-        len += i;
+        if is_end_of_sequence {
+            break;
+        }
     }
 
-    Ok(len)
+    Ok(dst.len() - start_len)
+}
+
+enum Line<'a> {
+    Definition,
+    Sequence(&'a [u8]),
+}
+
+fn read_sequence_inner(
+    src: &[u8],
+    dst: &mut Vec<u8>,
+    is_start_of_line: &mut bool,
+) -> (usize, bool) {
+    let mut start = 0;
+
+    for end in memchr_iter(LINE_FEED, src) {
+        match parse_line(&src[start..end], *is_start_of_line) {
+            Line::Definition => return (start, true),
+            Line::Sequence(line) => dst.extend(line),
+        }
+
+        start = end + 1;
+        *is_start_of_line = true;
+    }
+
+    if start < src.len() {
+        match parse_line(&src[start..], *is_start_of_line) {
+            Line::Definition => return (start, true),
+            Line::Sequence(line) if !line.is_empty() => {
+                dst.extend(line);
+                *is_start_of_line = false;
+            }
+            Line::Sequence(_) => {}
+        }
+    }
+
+    (src.len(), false)
+}
+
+fn parse_line(line: &[u8], is_start_of_line: bool) -> Line<'_> {
+    if is_start_of_line && line.starts_with(&[DEFINITION_PREFIX]) {
+        Line::Definition
+    } else {
+        let line = line.strip_suffix(&[CARRIAGE_RETURN]).unwrap_or(line);
+        Line::Sequence(line)
+    }
+}
+
+pub(super) fn read_sequence_limit<R>(
+    reader: &mut R,
+    max_bases: usize,
+    dst: &mut Vec<u8>,
+) -> io::Result<usize>
+where
+    R: BufRead,
+{
+    let start_len = dst.len();
+    let mut remaining_bases = max_bases;
+    let mut is_start_of_line = true;
+
+    while remaining_bases > 0 {
+        let src = reader.fill_buf()?;
+
+        if src.is_empty() {
+            break;
+        }
+
+        let end = src.len().min(remaining_bases.saturating_add(1));
+        let buf = &src[..end];
+
+        let (len, is_end_of_sequence) =
+            read_sequence_limit_inner(buf, dst, &mut remaining_bases, &mut is_start_of_line);
+
+        reader.consume(len);
+
+        if is_end_of_sequence {
+            break;
+        }
+    }
+
+    Ok(dst.len() - start_len)
+}
+
+fn read_sequence_limit_inner(
+    src: &[u8],
+    dst: &mut Vec<u8>,
+    remaining_bases: &mut usize,
+    is_start_of_line: &mut bool,
+) -> (usize, bool) {
+    let mut start = 0;
+
+    for end in memchr_iter(LINE_FEED, src) {
+        match parse_line(&src[start..end], *is_start_of_line) {
+            Line::Definition => return (start, true),
+            Line::Sequence(line) => {
+                let n = line.len().min(*remaining_bases);
+                dst.extend(&line[..n]);
+                *remaining_bases -= n;
+
+                if *remaining_bases == 0 {
+                    return (start + n, true);
+                }
+            }
+        }
+
+        start = end + 1;
+        *is_start_of_line = true;
+    }
+
+    if start < src.len() {
+        match parse_line(&src[start..], *is_start_of_line) {
+            Line::Definition => return (start, true),
+            Line::Sequence(line) if !line.is_empty() => {
+                let n = line.len().min(*remaining_bases);
+                dst.extend(&line[..n]);
+                *remaining_bases -= n;
+
+                if *remaining_bases == 0 {
+                    return (start + n, true);
+                }
+
+                *is_start_of_line = false;
+            }
+            Line::Sequence(_) => {}
+        }
+    }
+
+    (src.len(), false)
+}
+
+pub(super) const MAX_BUF_SIZE: usize = 256 * 1024;
+
+pub(super) fn read_sequence_strided<R>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    start: usize,
+    len: usize,
+    line_base_count: usize,
+    line_width: usize,
+    dst: &mut Vec<u8>,
+) -> io::Result<usize>
+where
+    R: Read,
+{
+    if len == 0 {
+        return Ok(0);
+    }
+
+    let start_len = dst.len();
+    let buf_size = (MAX_BUF_SIZE / line_width) * line_width;
+
+    let mut offset = start % line_base_count;
+
+    let newline_count = (offset + len - 1) / line_base_count;
+    let newline_len = line_width - line_base_count;
+
+    let mut remaining = newline_count
+        .checked_mul(newline_len)
+        .and_then(|n| n.checked_add(len))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid line width"))?;
+
+    while remaining > 0 {
+        let n = remaining.min(buf_size - offset);
+        let buf_end = offset + n;
+
+        if buf.len() < buf_end {
+            buf.resize(buf_end, 0);
+        }
+
+        reader.read_exact(&mut buf[offset..buf_end])?;
+
+        for line in buf[..buf_end].chunks(line_width) {
+            let end = line.len().min(line_base_count);
+            dst.extend(&line[offset..end]);
+            offset = 0;
+        }
+
+        remaining -= n;
+    }
+
+    Ok(dst.len() - start_len)
 }
 
 #[cfg(test)]
@@ -196,6 +367,61 @@ mod tests {
         t(&mut buf, b"ACGT\n", 5, b"ACGT")?;
         t(&mut buf, b"ACGT\r\n>sq0\r\n", 5, b"ACGT")?;
         t(&mut buf, b"ACGT\r\nACGT\r\nAC\r\n", 5, b"ACGTA")?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_read_sequence_strided() -> io::Result<()> {
+        fn t(
+            dst: &mut Vec<u8>,
+            src: &[u8],
+            start: usize,
+            len: usize,
+            line_base_count: usize,
+            line_width: usize,
+            expected: &[u8],
+        ) -> io::Result<()> {
+            dst.clear();
+
+            let pos = (start / line_base_count) * line_width + (start % line_base_count);
+            let mut buf = Vec::new();
+
+            read_sequence_strided(
+                &mut &src[pos..],
+                &mut buf,
+                start,
+                len,
+                line_base_count,
+                line_width,
+                dst,
+            )?;
+
+            assert_eq!(dst, expected);
+
+            Ok(())
+        }
+
+        let mut buf = Vec::new();
+
+        t(&mut buf, b"ACGT\n", 0, 4, 4, 5, b"ACGT")?;
+        t(&mut buf, b"ACGT\n", 2, 2, 4, 5, b"GT")?;
+        t(&mut buf, b"ACGT\nACGT\nAC\n", 3, 6, 4, 5, b"TACGTA")?;
+
+        t(&mut buf, b"ACGT\r\nACGT\r\nAC\r\n", 3, 6, 4, 6, b"TACGTA")?;
+
+        assert!(matches!(
+            read_sequence_strided(
+                &mut io::empty(),
+                &mut Vec::new(),
+                0,
+                usize::MAX,
+                1,
+                MAX_BUF_SIZE,
+                &mut Vec::new(),
+            ),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData
+        ));
 
         Ok(())
     }

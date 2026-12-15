@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+  * bcf/fs/index: Fit CSI parameters from header contig lengths ([#538]).
+
+  * bcf/io/reader/header: Validate format version in header reader ([#453]).
+
+    This is to prevent reading BCF 2.1, which is not supported.
+
+[#453]: https://github.com/zaeleus/noodles/issues/453
+[#538]: https://github.com/zaeleus/noodles/issues/538
+
+### Fixed
+
+  * bcf/record/codec/decoder/samples/values: Infer first allele phasing for VCF
+    < 4.4 ([#530]).
+
+[#530]: https://github.com/zaeleus/noodles/issues/530
+
 ## 0.96.0 - 2026-12-03
 
 ### Changed

@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+  * fasta/repository: Move caching to an adapter.
+
+    `Repository` no longer caches sequences. This functionality moved to an
+    adapter as an LRU cache, i.e., `fasta::repository::adapters::Cache`.
+    Existing adapters can be wrapped to enable caching, e.g.,
+    `Cache::new(IndexedReader::new(...))`.
+
+  * fasta/repository: Add subsequence lookup (`Repository::get_interval`).
+
+  * fasta/repository: Change value to shared sequence.
+
+    This changes the returned value from a record sequence
+    (`fasta::record::Sequence`) to a shared repository sequence
+    (`fasta::repository::Sequence`).
+
+  * fasta/repository: Transpose `Repository::get` return value.
+
+    `Repository::get` now returns `io::Result<Option<_>>` instead of
+    `Option<io::Result<_>>`.
+
 ## 0.70.0 - 2026-12-03
 
 ### Changed

@@ -38,22 +38,16 @@ impl<T> ReorderReceiver<T> {
         Ok(None)
     }
 
-    pub(super) fn drain(mut self) -> Option<io::Error> {
-        let mut err = None;
-
-        for result in &mut self.results {
-            if let Some(Err(e)) = result.take() {
-                err.get_or_insert(e);
-            }
+    pub(super) fn drain(mut self) -> impl Iterator<Item = io::Result<T>> {
+        while let Ok((id, result)) = self.rx.recv() {
+            let i = id % self.results.len();
+            self.results[i] = Some(result);
         }
 
-        while let Ok((_, result)) = self.rx.recv() {
-            if let Err(e) = result {
-                err.get_or_insert(e);
-            }
-        }
+        let len = self.results.len();
+        self.results.rotate_left(self.next_id % len);
 
-        err
+        self.results.into_iter().flatten()
     }
 }
 

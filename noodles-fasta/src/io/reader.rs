@@ -9,7 +9,7 @@ pub use self::{builder::Builder, records::Records};
 
 use std::io::{self, BufRead, Seek, SeekFrom};
 
-use noodles_core::{Position, Region};
+use noodles_core::Region;
 
 use self::definition::read_definition;
 use crate::{Record, fai, record::Definition};
@@ -180,6 +180,8 @@ where
     /// The position of the stream is expected to be at the start or at the start of another
     /// definition.
     ///
+    /// # Examples
+    ///
     /// ```
     /// # use std::io;
     /// use noodles_fasta::{self as fasta, record::{Definition, Sequence}};
@@ -222,7 +224,7 @@ where
     /// use noodles_core::Region;
     /// use noodles_fasta::{self as fasta, fai, record::{Definition, Sequence}};
     ///
-    /// let line_base_count = const { NonZero::new(5).unwrap() };
+    /// let line_base_count = const { NonZero::new(4).unwrap() };
     /// let line_width = const { NonZero::new(5).unwrap() };
     /// let index = fai::Index::from(vec![
     ///     fai::Record::new("sq0", 4, 5, line_base_count, line_width),
@@ -249,23 +251,71 @@ where
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn query(&mut self, index: &fai::Index, region: &Region) -> io::Result<Record> {
-        use self::sequence::read_sequence_limit;
+        use self::sequence::{read_sequence_limit, read_sequence_strided};
         use crate::record::{Definition, Sequence};
 
-        let pos = index.query(region)?;
-        self.get_mut().seek(SeekFrom::Start(pos))?;
+        let record = index
+            .as_ref()
+            .iter()
+            .find(|r| r.name() == region.name())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid reference sequence name: {}", region.name()),
+                )
+            })?;
+
+        let interval = region.interval();
 
         let definition = Definition::new(region.to_string(), None);
 
-        let interval = region.interval();
-        let start = usize::from(interval.start().unwrap_or(Position::MIN));
-        let end = usize::from(interval.end().unwrap_or(Position::MAX));
-        let len = end - start + 1;
+        let sequence_length = usize::try_from(record.length())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
 
-        let mut raw_sequence = Vec::new();
-        read_sequence_limit(&mut self.inner, len, &mut raw_sequence)?;
+        // 0-based [start, end)
+        let start = interval
+            .start()
+            .map(|position| usize::from(position) - 1)
+            .unwrap_or_default();
 
-        let sequence = Sequence::from(raw_sequence);
+        let end = interval
+            .end()
+            .map(usize::from)
+            .unwrap_or(sequence_length)
+            .min(sequence_length);
+
+        let len = end.saturating_sub(start);
+
+        if len == 0 {
+            return Ok(Record::new(definition, Sequence::default()));
+        }
+
+        let pos = record.query(interval)?;
+        self.get_mut().seek(SeekFrom::Start(pos))?;
+
+        let mut dst = Vec::with_capacity(len);
+
+        let line_base_count = usize::try_from(record.line_base_count().get()).ok();
+        let line_width = usize::try_from(record.line_width().get()).ok();
+
+        if let (Some(lbc), Some(lw)) = (line_base_count, line_width)
+            && lbc <= lw
+            && lw <= sequence::MAX_BUF_SIZE
+        {
+            read_sequence_strided(
+                &mut self.inner,
+                &mut self.buf,
+                start,
+                len,
+                lbc,
+                lw,
+                &mut dst,
+            )?;
+        } else {
+            read_sequence_limit(&mut self.inner, len, &mut dst)?;
+        }
+
+        let sequence = Sequence::from(dst);
 
         Ok(Record::new(definition, sequence))
     }

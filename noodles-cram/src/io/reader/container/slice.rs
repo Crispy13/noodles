@@ -2,7 +2,7 @@ mod header;
 pub mod reader;
 mod records;
 
-use std::{borrow::Cow, io, iter, sync::Arc};
+use std::{borrow::Cow, io, iter};
 
 use noodles_core::Position;
 use noodles_fasta as fasta;
@@ -83,7 +83,7 @@ impl<'c> Slice<'c> {
     ///         let (core_data_src, external_data_srcs) = slice.decode_blocks()?;
     ///
     ///         let records = slice.records(
-    ///             fasta::Repository::default(),
+    ///             &fasta::Repository::default(),
     ///             &header,
     ///             &compression_header,
     ///             &core_data_src,
@@ -97,7 +97,7 @@ impl<'c> Slice<'c> {
     /// ```
     pub fn records<'h: 'c, 'ch: 'c>(
         &self,
-        reference_sequence_repository: fasta::Repository,
+        reference_sequence_repository: &fasta::Repository,
         header: &'h sam::Header,
         compression_header: &'ch CompressionHeader,
         core_data_src: &'c [u8],
@@ -122,10 +122,14 @@ impl<'c> Slice<'c> {
             initial_id,
         )?;
 
-        let mut reference_sequences = if reference_sequence_context.is_many() {
+        let preservation_map = compression_header.preservation_map();
+
+        let mut reference_sequences = if reference_sequence_context.is_many()
+            && preservation_map.external_reference_sequence_is_required()
+        {
             ReferenceSequences::Many(Vec::new())
         } else if let Some(sequence) = get_slice_reference_sequence(
-            &reference_sequence_repository,
+            reference_sequence_repository,
             header,
             compression_header,
             &self.header,
@@ -136,7 +140,6 @@ impl<'c> Slice<'c> {
             ReferenceSequences::None
         };
 
-        let preservation_map = compression_header.preservation_map();
         let substitution_matrix = preservation_map.substitution_matrix();
 
         let record_count = self.header.record_count();
@@ -174,7 +177,7 @@ impl<'c> Slice<'c> {
                             .expect("invalid reference sequence ID");
 
                         let i = get_record_reference_sequence_index(
-                            &reference_sequence_repository,
+                            reference_sequence_repository,
                             header,
                             reference_sequence_id,
                             sequences,
@@ -427,7 +430,7 @@ where
 enum ReferenceSequences<'c> {
     None,
     One(ReferenceSequence<'c>),
-    Many(Vec<(usize, Arc<fasta::record::Sequence>)>),
+    Many(Vec<(usize, fasta::repository::Sequence)>),
 }
 
 impl ReferenceSequences<'_> {
@@ -444,8 +447,9 @@ impl ReferenceSequences<'_> {
             Self::Many(sequences) => {
                 sequences
                     .get(i)
-                    .map(|(_, sequence)| crate::record::ReferenceSequence::External {
-                        sequence: (**sequence).as_ref(),
+                    .map(|(_, sequence)| crate::record::ReferenceSequence {
+                        start: Position::MIN,
+                        sequence: sequence.as_ref(),
                     })
             }
         }
@@ -459,7 +463,8 @@ enum ReferenceSequence<'c> {
         sequence: &'c [u8],
     },
     External {
-        sequence: Arc<fasta::record::Sequence>,
+        reference_start: Position,
+        sequence: fasta::repository::Sequence,
     },
 }
 
@@ -469,12 +474,16 @@ impl ReferenceSequence<'_> {
             Self::Embedded {
                 reference_start,
                 sequence,
-            } => crate::record::ReferenceSequence::Embedded {
-                reference_start: *reference_start,
+            } => crate::record::ReferenceSequence {
+                start: *reference_start,
                 sequence,
             },
-            Self::External { sequence } => crate::record::ReferenceSequence::External {
-                sequence: (**sequence).as_ref(),
+            Self::External {
+                reference_start,
+                sequence,
+            } => crate::record::ReferenceSequence {
+                start: *reference_start,
+                sequence: sequence.as_ref(),
             },
         }
     }
@@ -507,20 +516,23 @@ fn get_slice_reference_sequence<'c>(
             .map(|(name, _)| name)
             .expect("invalid slice reference sequence ID");
 
+        let reference_start = context.alignment_start();
+        let interval = reference_start..=context.alignment_end();
+
         let sequence = reference_sequence_repository
-            .get(reference_sequence_name)
-            .transpose()?
-            .expect("invalid slice reference sequence name");
+            .get_interval(reference_sequence_name, interval)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing reference sequence"))?;
 
         // § 8.5 "Slice header block" (2024-09-04): "MD5sums should not be validated if the stored
         // checksum is all-zero."
         if let Some(expected_md5) = slice_header.reference_md5() {
-            let interval = context.alignment_start()..=context.alignment_end();
-            let subsequence = &sequence[interval];
-            validate_sequence(subsequence, expected_md5)?;
+            validate_sequence(sequence.as_ref(), expected_md5)?;
         }
 
-        Ok(Some(ReferenceSequence::External { sequence }))
+        Ok(Some(ReferenceSequence::External {
+            reference_start,
+            sequence,
+        }))
     } else if let Some(block_content_id) = embedded_reference_bases_block_content_id {
         let sequence = external_data_srcs
             .iter()
@@ -541,7 +553,7 @@ fn get_record_reference_sequence_index(
     reference_sequence_repository: &fasta::Repository,
     header: &sam::Header,
     reference_sequence_id: usize,
-    reference_sequences: &mut Vec<(usize, Arc<fasta::record::Sequence>)>,
+    reference_sequences: &mut Vec<(usize, fasta::repository::Sequence)>,
 ) -> io::Result<usize> {
     if let Some((id, _)) = reference_sequences.last()
         && *id == reference_sequence_id
@@ -563,9 +575,8 @@ fn get_record_reference_sequence_index(
         .expect("invalid reference sequence ID");
 
     let sequence = reference_sequence_repository
-        .get(reference_sequence_name)
-        .transpose()?
-        .expect("invalid reference sequence name");
+        .get(reference_sequence_name)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing reference sequence"))?;
 
     let i = reference_sequences.len();
     reference_sequences.push((reference_sequence_id, sequence));

@@ -1,6 +1,6 @@
 use std::io;
 
-use crate::{Record, repository::Adapter};
+use crate::repository::{Adapter, Sequence};
 
 /// An empty adapter.
 ///
@@ -16,8 +16,8 @@ impl Empty {
 }
 
 impl Adapter for Empty {
-    fn get(&mut self, _: &[u8]) -> Option<io::Result<Record>> {
-        None
+    fn get(&self, _: &[u8]) -> io::Result<Option<Sequence>> {
+        Ok(None)
     }
 }
 
@@ -26,8 +26,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_get() {
-        let mut adapter = Empty::new();
-        assert!(adapter.get(b"sq0").is_none());
+    fn test_get() -> io::Result<()> {
+        let adapter = Empty::new();
+        assert!(adapter.get(b"sq0")?.is_none());
+        Ok(())
     }
 }
