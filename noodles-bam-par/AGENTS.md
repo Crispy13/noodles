@@ -2,8 +2,8 @@
 
 ## Crate rules
 
-- Work only inside this crate. Don't edit the upstream `noodles-*` crates, the
-  root `Cargo.toml` or this crate's `Cargo.toml`. Don't add dependencies.
+- Work only inside this crate. Don't edit the upstream `noodles-*` crates or the
+  root `Cargo.toml`. Add dependencies only to this crate's `Cargo.toml`.
 - Keep CRC32 verification on by default.
 - Commit or push only when asked.
 
