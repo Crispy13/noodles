@@ -178,6 +178,13 @@
     are unchanged. Two BAMs now inflate what two single runs do (A 4,252 -> 3,264 blocks, 28 ->
     21 ms); numbers in `BENCHMARKS.md`.
 
+  * bam-par/docs: the comparisons with stock `noodles` in the README ("How fast") and
+    `BENCHMARKS.md` use upstream after the merge `2a8298d79`, whose rewritten `MultithreadedReader`
+    is about twice as fast on a whole file. Stock is now faster for one loop over the whole file
+    on the caller's thread, against `StreamReader` and for writing alone; this crate stays
+    faster with work on the workers, on region queries and in pileup. The README's writing row,
+    which was already out of date before the merge, is replaced; numbers in `BENCHMARKS.md`.
+
   * bam-par/pileup: with a depth cap, the admission of each site or region keeps the ends of the
     reads that start at or before its first base in a plain vector instead of a heap, since none
     of them can expire there. Results are unchanged. On about 8,000x deep sites, 8,120 dense

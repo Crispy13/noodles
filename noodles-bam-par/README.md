@@ -170,20 +170,23 @@ Common mistakes:
 
 ### How fast
 
-Stock `noodles-bam` with a 12-thread `MultithreadedReader` / `MultithreadedWriter` against this
-crate on 12 threads. File: `chr20_slice.bam` (297.8 MiB), AMD Ryzen 7 5800X (12 logical CPUs),
-median of 7 iterations, two separate runs shown as `run 1 / run 2`. Light work is a count and a
-flag sum per record. Details and sources are in [BENCHMARKS.md](BENCHMARKS.md).
+Stock `noodles-bam` (upstream after the merge `2a8298d79`, with its rewritten 12-thread
+`MultithreadedReader`) against this crate on 12 threads. File: `chr20_slice.bam` (297.8 MiB), AMD
+Ryzen 7 5800X (12 logical CPUs), median of 7 iterations, four runs shown as `round 1 / 2 / 3 / 4`.
+Light work is a count and a flag sum per record. Details and sources are in
+[BENCHMARKS.md](BENCHMARKS.md).
 
 | Workload | `noodles-bam`, 12 threads | `noodles-bam-par`, 12 threads |
 |---|---|---|
-| Whole file, `records()`, light work | 599.4 / 594.5 ms | `records()` 354.3 / 335.5 ms, `par_records()` 158.8 / 152.2 ms, `par_fold_records` 113.0 / 111.0 ms |
-| 300 regions of 1 kbp, `query().records()`, light work | 2692.6 / 2686.3 ms (1 thread: 349.3 ms) | `records()` 97.4 / 93.2 ms, `par_query_fold` 79.3 / 78.4 ms |
-| Write 500,000 records, level 6 (one run) | 621.9 ms (`MultithreadedWriter`) | 214.7 ms (`io::Writer`) |
+| Whole file, light work | `records()` 275.8 / 287.0 / 268.7 / 273.9 ms | `records()` 337.9 / 332.7 / 334.6 / 317.1 ms, `par_records()` 148.7 / 151.3 / 147.5 / 147.8 ms, `par_fold_records` 109.9 / 108.2 / 106.3 / 108.0 ms |
+| 300 regions of 1 kbp, `query().records()`, light work | 3437.2 / 3434.2 / 3357.1 / 3388.6 ms (1 thread: 335.2-341.6 ms) | `records()` 91.2 / 91.4 / 88.8 / 90.0 ms, `par_query_fold` 76.2 / 75.8 / 75.5 / 75.1 ms |
 
-`records()` runs your loop on one thread. With heavy work per record (bases, qualities and CIGAR)
-the whole-file loop takes 2667.6 / 2710.6 ms against 2978.1 / 2984.9 ms for stock, so use
-`par_records()` (443.0 / 441.9 ms) or a closure (402.0 / 404.6 ms) for that.
+Stock is faster for one loop over the whole file on your thread. This crate is faster when the work
+per record runs on the workers (`par_records()`, the `par_fold_*` calls), on region queries, and in
+pileup and depth, where it is compared with rust-htslib. With heavy work per record (bases,
+qualities and CIGAR) the whole-file loop takes 2634.7-2688.4 ms against 2561.0-2651.5 ms for stock,
+and `par_records()` 415.1-428.9 ms. Writing alone is not faster than stock; reading and writing
+together is (BENCHMARKS.md, Writing).
 
 ## Other tasks
 
