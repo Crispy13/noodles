@@ -1,0 +1,30 @@
+[package]
+name = "noodles-bam-par-benchmarks"
+version = "0.0.0"
+publish = false
+edition = "2024"
+description = "Benchmark programs and oracles for noodles-bam-par (not part of the crate)"
+
+# Its own workspace, like `../fuzz`: rust-htslib (a git dependency that needs libclang) stays out
+# of the root workspace's lock file and out of the crate's tests. See ../BENCHMARKS.md.
+[workspace]
+members = ["."]
+
+[dependencies]
+libdeflater = "1.19.0"
+rayon = "1.12.0"
+regex = "1.13.2"
+
+noodles-bam = { path = "../../noodles-bam" }
+noodles-bam-par = { path = ".." }
+noodles-bgzf = { path = "../../noodles-bgzf", features = ["libdeflate"] }
+noodles-core = { path = "../../noodles-core" }
+noodles-csi = { path = "../../noodles-csi" }
+noodles-sam = { path = "../../noodles-sam" }
+
+# The tag is v1.0.2c2; a commit can't be moved, a tag can.
+rust-htslib = { git = "https://github.com/Crispy13/rust-htslib.git", rev = "3184c32f21b8b02e73aa9e949b16938c2b3ff143", default-features = false, features = ["libdeflate"] }
+
+# Copied from the root workspace, which this package can't inherit from.
+[lints.rust]
+missing_docs = "warn"

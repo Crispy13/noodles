@@ -1,0 +1,921 @@
+#!/usr/bin/env python3
+"""Compares two builds' benchmark runs row by row (Python standard library only).
+
+Usage:
+  bench_compare.py compare <round dir> [--with <rerun dir>]... [--history FILE] [--legacy]
+                   [--legacy-pool <dir>]... [--allow-rows REGEX] [--controls FILE]
+  bench_compare.py record <round dir> --round ID [--history FILE]
+  bench_compare.py planted <round dir> [--factors 1.03,1.05,1.10] [--history FILE]
+  bench_compare.py self-test
+
+A round dir holds `<name>_<old|new>_<r>.tsv` (rows from src/lib.rs), `<name>_<side>_<r>.txt`
+(the human output), optional `<name>_<side>_<r>.perf` (`perf stat -x,` output), `meta.json` and
+`fail.txt`, as written by bench_cycle.sh. `--legacy` reads the text outputs of the old
+`tmp/fair_12t_bench` runs instead (for validation against past rounds).
+
+Method:
+* The unit is one median per process run; iterations are never pooled.
+* Hard errors: a failed or partial run, NaN, a row missing from some runs, a different check
+  value, or a different non-timing token in the human output (after the masks in controls.json).
+* Change: the mean of the log run-medians of `new` minus that of `old` (with the ABBA order of
+  bench_cycle.sh this cancels a linear drift).
+* Noise bands per row: max(2%, k sigma sqrt(1/n_old + 1/n_new)) with k = 2 (screen) and k = 3
+  (moved), sigma being the robust spread (1.4826 MAD) of the log run-medians within one build of
+  one round, pooled over this round and the history, and shrunk towards the program's typical
+  sigma (4 pseudo-observations).
+* Paired control: a row is also compared after subtracting, per run, the mean log median of the
+  control rows (stock / htslib, per controls.json) of the same section. The control is used only
+  for rows where it lowers the noise (normalised sigma below raw sigma).
+* Outcome (validated on three past rounds and two A/A runs, see BENCHMARKS.md). A row is
+    noise  if the raw change is within the 2-sigma band, even if the control moved;
+    rerun  otherwise. Every such row gets a 4-round rerun of only those rows
+           (`bench_cycle.sh rerun`); rows already past the moved test below are marked so. At 3
+           sigma about one row in 370 passes by chance, so even these are confirmed by the rerun
+           (as LNT's --rerun or Mozilla's retriggers do).
+  `compare <round> --with <rerun dir>` pools the rerun with the round. A rerun row is then
+    moved       if the pooled raw change is beyond the 3-sigma band and, where a control is used,
+                the pooled normalised change is beyond its 3-sigma band with the same sign, and
+                the rerun on its own shows a raw change beyond its 2-sigma band, with the same
+                sign (in the ABBA order the two `new` runs of a program are adjacent, so one
+                disturbance can hit both; pooled with a clean rerun it would only be diluted);
+    noise       if the pooled raw change is within the 2-sigma band;
+    unresolved  otherwise.
+  A row the first pass flags but the rerun lacks stays `not rerun`.
+"""
+
+import argparse
+import csv
+import glob
+import json
+import math
+import os
+import random
+import re
+import shlex
+import statistics
+import sys
+from collections import defaultdict
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_HISTORY = os.path.join(HERE, "history.csv")
+DEFAULT_CONTROLS = os.path.join(HERE, "controls.json")
+HISTORY_COLS = ["round", "commit", "build", "program", "section", "label", "run", "median_ms", "instructions"]
+MIN_BAND = 0.02  # 2%
+K_SIGMA = 3.0  # moved
+K_SCREEN = 2.0  # below this: noise
+PRIOR_DF = 4.0
+FILE_RE = re.compile(r"^(?P<name>.+)_(?P<side>old|new)_(?P<r>\d+)\.(?P<ext>tsv|txt)$")
+
+
+class HardError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------------------------------------
+# loading
+# ---------------------------------------------------------------------------------------------
+
+class Run:
+    """One process run: rows {(section, label): (median, check, n)}."""
+
+    def __init__(self, name, side, rnd, path):
+        self.name, self.side, self.round, self.path = name, side, rnd, path
+        self.rows = {}
+        self.order = []
+        self.instructions = None
+        self.text = None
+
+
+def load_controls(path):
+    if path and os.path.exists(path):
+        with open(path) as f:
+            return json.load(f)
+    return {}
+
+
+def read_tsv(run, errors):
+    with open(run.path, newline="") as f:
+        lines = f.read().split("\n")
+    exit_line = [l for l in lines if l.startswith("#exit")]
+    if not exit_line:
+        errors.append(f"{run.path}: partial output (no '#exit' line; the run did not finish)")
+    elif exit_line[-1].split()[-1] != "0":
+        errors.append(f"{run.path}: the run failed ({exit_line[-1]})")
+    body = [l for l in lines if l and not l.startswith("#")]
+    if not body or not body[0].startswith("program\t"):
+        errors.append(f"{run.path}: no TSV header")
+        return
+    for l in body[1:]:
+        c = l.split("\t")
+        if len(c) != 7:
+            errors.append(f"{run.path}: bad row {l!r}")
+            continue
+        _, section, label, n, med, check, times = c
+        key = (section, label)
+        if key in run.rows:
+            errors.append(f"{run.path}: row twice: {section} / {label}")
+        n = int(n)
+        m = float(med) if med else None
+        if n > 0 and (m is None or math.isnan(m) or any(math.isnan(float(t)) for t in times.split(","))):
+            errors.append(f"{run.path}: NaN in {section} / {label}")
+        run.rows[key] = (m, check, n)
+        run.order.append(key)
+
+
+def read_perf(path):
+    """Total instructions:u from `perf stat -x,` output, or None."""
+    if not os.path.exists(path):
+        return None
+    with open(path) as f:
+        for l in f:
+            c = l.strip().split(",")
+            if len(c) > 2 and c[2].startswith("instructions"):
+                try:
+                    return int(float(c[0]))
+                except ValueError:
+                    return None
+    return None
+
+
+# ---- legacy text outputs ----------------------------------------------------------------------
+
+RANGE_RE = re.compile(r"\[\s*\d+(?:\.\d+)?\s*-\s*\d+(?:\.\d+)?\s*\]")
+RATIO_RE = re.compile(r"\d+\.\d+x\b")
+BEFORE_RANGE_RE = re.compile(r"(\d+\.\d+)(?=\s*\[\s*\d+(?:\.\d+)?\s*-)")
+MS_RE = re.compile(r"(\d+\.\d+)(?=\s*ms\b)")
+NUM_RE = re.compile(r"\d+(?:\.\d+)?")
+
+
+def legacy_rows(text):
+    """Timing rows of an old text output: {(section, label): median}.
+
+    A timing is a decimal before ` ms` or before a `[min-max]` range; ranges and `1.23x` ratios
+    are not timings. The section is the nearest line above without a timing (its index and text,
+    numbers masked); the label is the line with numbers masked, `@<column>` for a line with more
+    than one timing, and `#<k>` when the same label repeats in a section."""
+    rows = {}
+    section = "0:"
+    for i, line in enumerate(text.split("\n")):
+        pos = sorted({m.start(1): m.group(1) for m in BEFORE_RANGE_RE.finditer(line)}.items())
+        no_range = RANGE_RE.sub(lambda m: " " * len(m.group(0)), line)
+        no_range = RATIO_RE.sub(lambda m: " " * len(m.group(0)), no_range)
+        seen = {p for p, _ in pos}
+        for m in MS_RE.finditer(no_range):
+            if m.start(1) not in seen:
+                pos.append((m.start(1), m.group(1)))
+        pos.sort()
+        masked = " ".join(NUM_RE.sub("#", RANGE_RE.sub("", line)).split())
+        if not pos:
+            if masked:
+                section = f"{i}:{masked}"
+            continue
+        for j, (_, v) in enumerate(pos):
+            label, k = f"{masked} @{j}", 1
+            while (section, label + (f" #{k}" if k > 1 else "")) in rows:
+                k += 1
+            rows[(section, label + (f" #{k}" if k > 1 else ""))] = float(v)
+    return rows
+
+
+def load_dir(d, legacy=False, errors=None):
+    """All runs of a round dir: {name: {side: [Run]}}."""
+    errors = [] if errors is None else errors
+    out = defaultdict(lambda: defaultdict(list))
+    ext = "txt" if legacy else "tsv"
+    for p in sorted(glob.glob(os.path.join(d, f"*.{ext}"))):
+        m = FILE_RE.match(os.path.basename(p))
+        if not m or m.group("ext") != ext:
+            continue
+        run = Run(m.group("name"), m.group("side"), int(m.group("r")), p)
+        if legacy:
+            with open(p, errors="replace") as f:
+                text = f.read()
+            run.text = text
+            for key, v in legacy_rows(text).items():
+                run.rows[key] = (v, "", 1)
+                run.order.append(key)
+            if not run.rows:
+                errors.append(f"{p}: no timing rows (failed run?)")
+        else:
+            read_tsv(run, errors)
+            txt = p[:-4] + ".txt"
+            if os.path.exists(txt):
+                with open(txt, errors="replace") as f:
+                    run.text = f.read()
+        run.instructions = read_perf(p[: -len(ext)] + "perf")
+        out[run.name][run.side].append(run)
+    fail = os.path.join(d, "fail.txt")
+    if os.path.exists(fail) and os.path.getsize(fail) > 0:
+        with open(fail) as f:
+            errors.append(f"{fail}: " + f.read().strip().replace("\n", "; "))
+    return out
+
+
+def read_meta(d):
+    p = os.path.join(d, "meta.json")
+    if os.path.exists(p):
+        with open(p) as f:
+            return json.load(f)
+    return {}
+
+
+# ---------------------------------------------------------------------------------------------
+# checks: row sets, check values, human output
+# ---------------------------------------------------------------------------------------------
+
+def check_rows(name, sides, errors, allow):
+    runs = sides["old"] + sides["new"]
+    if not sides["old"] or not sides["new"]:
+        errors.append(f"{name}: runs of only one side ({', '.join(s for s in sides if sides[s])})")
+        return
+    keys = set().union(*(r.rows.keys() for r in runs))
+    for k in sorted(keys):
+        if allow and allow.search(f"{k[0]}/{k[1]}"):
+            continue
+        missing = [os.path.basename(r.path) for r in runs if k not in r.rows]
+        if missing:
+            errors.append(f"{name}: row {k[0]} / {k[1]} missing from {', '.join(missing)}")
+            continue
+        checks = {r.rows[k][1] for r in runs}
+        if len(checks) > 1:
+            by = "; ".join(f"{os.path.basename(r.path)}={r.rows[k][1]}" for r in runs)
+            errors.append(f"{name}: check differs in {k[0]} / {k[1]}: {by}")
+
+
+DECIMAL_RE = re.compile(r"\d+\.\d+")
+
+
+def masked_text(text, masks):
+    out = []
+    for line in text.split("\n"):
+        for m in masks:
+            line = re.sub(m, "<masked>", line)
+        out.append(" ".join(DECIMAL_RE.sub("#", line).split()))
+    return out
+
+
+def check_text(name, sides, errors, masks):
+    """Every token that isn't a decimal (timings, ratios, sizes in MiB) must be the same in every
+    run of both builds."""
+    runs = [r for r in sides["old"] + sides["new"] if r.text is not None]
+    if len(runs) < 2:
+        return
+    def txt(r):
+        return os.path.basename(r.path)[:-4] + ".txt"
+
+    ref = masked_text(runs[0].text, masks)
+    for r in runs[1:]:
+        cur = masked_text(r.text, masks)
+        if len(cur) != len(ref):
+            errors.append(f"{name}: {txt(r)} has {len(cur)} lines, {txt(runs[0])} {len(ref)}")
+            continue
+        for i, (a, b) in enumerate(zip(ref, cur)):
+            if a != b:
+                errors.append(f"{name}: line {i + 1} differs: {txt(runs[0])}: {a!r} vs {txt(r)}: {b!r}")
+                break
+
+
+# ---------------------------------------------------------------------------------------------
+# statistics
+# ---------------------------------------------------------------------------------------------
+
+def robust_sigma(residuals):
+    if not residuals:
+        return None
+    return 1.4826 * statistics.median(abs(x) for x in residuals)
+
+
+def group_residuals(groups):
+    """Residuals of the log values within each group, scaled by sqrt(n/(n-1)) so one residual has
+    the variance of one value. Returns (residuals, degrees of freedom)."""
+    res, df = [], 0
+    for xs in groups:
+        if len(xs) < 2:
+            continue
+        m = sum(xs) / len(xs)
+        s = math.sqrt(len(xs) / (len(xs) - 1))
+        res += [(x - m) * s for x in xs]
+        df += len(xs) - 1
+    return res, df
+
+
+def control_patterns(controls, name):
+    c = controls.get(name, {})
+    return [re.compile(p) for p in c.get("controls", [])]
+
+
+def is_control(pats, label):
+    return any(p.search(label) for p in pats)
+
+
+def norm_values(run, key, pats):
+    """log(row) minus the mean log of the section's control rows in the same run, or None."""
+    sec, label = key
+    if is_control(pats, label):
+        return None
+    ctl = [math.log(v[0]) for (s, l), v in run.rows.items()
+           if s == sec and l != label and is_control(pats, l) and v[0] and v[0] > 0]
+    v = run.rows.get(key)
+    if not ctl or not v or not v[0] or v[0] <= 0:
+        return None
+    return math.log(v[0]) - sum(ctl) / len(ctl)
+
+
+class Sigma:
+    """Per-row sigma of the log run-medians (raw and control-normalised), from history groups and
+    this round's own groups, shrunk towards the program's median row sigma."""
+
+    def __init__(self):
+        self.groups = defaultdict(list)  # (name, sec, label, kind) -> [ [log values of one build] ]
+
+    def add(self, name, key, kind, xs):
+        if len(xs) >= 2:
+            self.groups[(name, key[0], key[1], kind)].append(xs)
+
+    def finish(self):
+        self.raw = {}
+        by_prog = defaultdict(list)
+        for k, gs in self.groups.items():
+            res, df = group_residuals(gs)
+            if df > 0:
+                s = robust_sigma(res)
+                self.raw[k] = (s, df)
+                by_prog[(k[0], k[3])].append(s)
+        self.prior = {k: statistics.median(v) for k, v in by_prog.items() if v}
+
+    def get(self, name, key, kind):
+        s, df = self.raw.get((name, key[0], key[1], kind), (None, 0))
+        p = self.prior.get((name, kind))
+        if p is None and s is None:
+            return None
+        if p is None:
+            return s
+        if s is None:
+            return p
+        return math.sqrt((PRIOR_DF * p * p + df * s * s) / (PRIOR_DF + df))
+
+
+def band(sigma, n_old, n_new, k=None):
+    k = K_SIGMA if k is None else k
+    if sigma is None:
+        return math.log(1 + MIN_BAND)
+    return max(math.log(1 + MIN_BAND), k * sigma * math.sqrt(1 / n_old + 1 / n_new))
+
+
+def load_history(path):
+    if not path or not os.path.exists(path):
+        return []
+    with open(path, newline="") as f:
+        return list(csv.DictReader(f))
+
+
+def history_sigma(sig, hist, controls):
+    """Adds the history's within-build groups (one group per round and build)."""
+    runs = defaultdict(lambda: defaultdict(dict))  # (round, build, program) -> run -> {(sec,label): med}
+    for h in hist:
+        if not h["median_ms"] or h["section"].startswith("#"):
+            continue
+        runs[(h["round"], h["build"], h["program"])][h["run"]][(h["section"], h["label"])] = float(h["median_ms"])
+    for (rnd, build, prog), by_run in runs.items():
+        pats = control_patterns(controls, prog)
+        keys = set().union(*(r.keys() for r in by_run.values()))
+        for key in keys:
+            xs = [math.log(r[key]) for r in by_run.values() if key in r and r[key] > 0]
+            sig.add(prog, key, "raw", xs)
+            ns = []
+            for r in by_run.values():
+                fake = Run(prog, "", 0, "")
+                fake.rows = {k: (v, "", 1) for k, v in r.items()}
+                nv = norm_values(fake, key, pats)
+                if nv is not None:
+                    ns.append(nv)
+            sig.add(prog, key, "norm", ns)
+
+
+# ---------------------------------------------------------------------------------------------
+# compare
+# ---------------------------------------------------------------------------------------------
+
+def side_values(runs_by_side, key, pats):
+    raw = {s: [math.log(r.rows[key][0]) for r in rs if key in r.rows and r.rows[key][0] and r.rows[key][0] > 0]
+           for s, rs in runs_by_side.items()}
+    norm = {s: [v for v in (norm_values(r, key, pats) for r in rs if key in r.rows) if v is not None]
+            for s, rs in runs_by_side.items()}
+    return raw, norm
+
+
+def row_regex(keys):
+    """A BENCH_FILTER regex (Rust regex syntax) matching exactly these (section, label) rows."""
+    def esc(t):
+        return re.sub(r"([\\.+*?()|\[\]{}^$])", r"\\\1", t)
+    return "^(" + "|".join(esc(f"{s}/{l}") for s, l in keys) + ")$"
+
+
+def judge(raw, norm, sig, name, key, has_ctl, rerun=False):
+    """The outcome of one row (see the module docs) and its numbers: (outcome, raw change, raw
+    3-sigma band, normalised change or None, normalised band or None, whether the control was
+    used)."""
+    o, n = raw["old"], raw["new"]
+    d_raw = sum(n) / len(n) - sum(o) / len(o)
+    s_raw = sig.get(name, key, "raw")
+    b_raw = band(s_raw, len(o), len(n))
+    b_screen = band(s_raw, len(o), len(n), K_SCREEN)
+    d_norm = b_norm = None
+    use_ctl = False
+    if has_ctl and norm["old"] and norm["new"]:
+        no, nn = norm["old"], norm["new"]
+        d_norm = sum(nn) / len(nn) - sum(no) / len(no)
+        s_norm = sig.get(name, key, "norm")
+        b_norm = band(s_norm, len(no), len(nn))
+        use_ctl = s_norm is not None and s_raw is not None and s_norm < s_raw
+    if abs(d_raw) <= b_screen:
+        out = "noise"
+    elif abs(d_raw) > b_raw and (not use_ctl or (abs(d_norm) > b_norm and (d_raw > 0) == (d_norm > 0))):
+        out = "moved"
+    else:
+        out = "unresolved" if rerun else "rerun"
+    return out, d_raw, b_raw, d_norm, b_norm, use_ctl
+
+
+def pct(x):
+    return f"{(math.exp(x) - 1) * 100:+.1f}%" if x is not None else "-"
+
+
+def bandpct(x, d=None):
+    """A log band as a percentage, on the side of the change d (the test is |log change| > band,
+    so a -10.3% change is past a band shown as +11.1%; on its own side that band is -10.0%)."""
+    if x is None:
+        return "-"
+    v = math.exp(-x) - 1 if d is not None and d < 0 else math.exp(x) - 1
+    return f"{v * 100:+.1f}%" if d is not None else f"{v * 100:.1f}%"
+
+
+def compare(args):
+    controls = load_controls(args.controls)
+    errors = []
+    dirs = [args.dir] + (args.with_ or [])
+    data = [load_dir(d, args.legacy, errors) for d in dirs]
+    allow = re.compile(args.allow_rows) if args.allow_rows else None
+    for d, dd in zip(dirs, data):
+        meta = read_meta(d)
+        for name, sides in sorted(dd.items()):
+            check_rows(name, sides, errors, allow)
+            if not meta.get("filter") and not args.legacy:
+                check_text(name, sides, errors, controls.get(name, {}).get("masks", []))
+    if errors:
+        print("HARD ERRORS (the round can't be compared until these are explained):")
+        for e in errors:
+            print("  " + e)
+        if not args.ignore_errors:
+            return 2
+
+    sig = Sigma()
+    if not args.legacy:
+        history_sigma(sig, load_history(args.history), controls)
+    pool = [load_dir(d, True, []) for d in (args.legacy_pool or [])] if args.legacy else []
+    for dd in data + pool:
+        for name, sides in dd.items():
+            pats = control_patterns(controls, name)
+            for side, rs in sides.items():
+                keys = set().union(*(r.rows.keys() for r in rs)) if rs else set()
+                for key in keys:
+                    raw, norm = side_values({side: rs}, key, pats)
+                    sig.add(name, key, "raw", raw[side])
+                    sig.add(name, key, "norm", norm[side])
+    sig.finish()
+
+    names = sorted(set().union(*(dd.keys() for dd in data)))
+    summary, details = [], []
+    to_rerun = {}
+    rerun = bool(args.with_)
+    # The rows each program's rerun runs contain: only these can end as moved.
+    rerun_keys = defaultdict(set)
+    for dd in data[1:]:
+        for name, sides in dd.items():
+            for rs in sides.values():
+                for r in rs:
+                    rerun_keys[name].update(k for k, v in r.rows.items() if v[2] > 0)
+    for name in names:
+        runs = {"old": [], "new": []}
+        for dd in data:
+            for s in runs:
+                runs[s] += dd.get(name, {}).get(s, [])
+        if not runs["old"] or not runs["new"]:
+            continue
+        rr_runs = {s: [r for dd in data[1:] for r in dd.get(name, {}).get(s, [])] for s in ("old", "new")}
+        pats = control_patterns(controls, name)
+        keys = []
+        for r in runs["old"]:
+            for k in r.order:
+                if k not in keys and r.rows[k][2] > 0:
+                    keys.append(k)
+        counts = defaultdict(int)
+        flagged = []
+        for key in keys:
+            raw, norm = side_values(runs, key, pats)
+            if not raw["old"] or not raw["new"]:
+                continue
+            has_ctl = bool(norm["old"]) and bool(norm["new"])
+            confirmed = rerun and key in rerun_keys[name]
+            out, d_raw, b_raw, d_norm, b_norm, used = judge(raw, norm, sig, name, key, has_ctl, confirmed)
+            note = ""
+            if confirmed and out == "moved":
+                rr_raw = side_values(rr_runs, key, pats)[0]
+                if rr_raw["old"] and rr_raw["new"]:
+                    d_rr = statistics.mean(rr_raw["new"]) - statistics.mean(rr_raw["old"])
+                    b_rr = band(sig.get(name, key, "raw"), len(rr_raw["old"]), len(rr_raw["new"]), K_SCREEN)
+                    ok = abs(d_rr) > b_rr and (d_rr > 0) == (d_raw > 0)
+                else:
+                    d_rr, b_rr, ok = None, None, False
+                note = f"  (the rerun alone: {pct(d_rr)}, 2-sigma band {bandpct(b_rr, d_rr)})"
+                if not ok:
+                    out = "unresolved"
+            if not confirmed and out != "noise":
+                if rerun:
+                    out = "not rerun"
+                elif out == "moved":
+                    out, note = "rerun", "  (past the moved test; confirm by the rerun)"
+                    counts["past"] += 1
+            counts[out] += 1
+            if out != "noise":
+                flagged.append(key)
+            if out != "noise" or args.all:
+                o = [math.exp(x) for x in raw["old"]]
+                n = [math.exp(x) for x in raw["new"]]
+                ctl = ("is a control" if is_control(pats, key[1]) else
+                       "control used" if used else "control not used (noisier)" if has_ctl else "no control")
+                details.append(
+                    f"  {out:<10} {name:<10} {key[0]} / {key[1]}{note}\n"
+                    f"             raw {pct(d_raw)} (band {bandpct(b_raw, d_raw)})"
+                    f"  normalised {pct(d_norm)} (band {bandpct(b_norm, d_norm)}) {ctl}\n"
+                    f"             old {' '.join(f'{x:.1f}' for x in o)}  new {' '.join(f'{x:.1f}' for x in n)} ms")
+        # A program's instruction total is comparable only if every run took the same number of
+        # samples; the time budget lets short rows take more samples in a slower run.
+        ins = {s: [r.instructions for r in runs[s] if r.instructions] for s in runs}
+        samples = {sum(v[2] for v in r.rows.values()) for s in runs for r in runs[s]}
+        ins_txt = ""
+        if ins["old"] and ins["new"]:
+            a, b = statistics.mean(ins["old"]), statistics.mean(ins["new"])
+            if len(samples) == 1:
+                ins_txt = f"  instructions:u {a:.4g} -> {b:.4g} ({(b / a - 1) * 100:+.2f}%)"
+            else:
+                ins_txt = (f"  instructions:u not comparable (samples per run {min(samples)}-{max(samples)};"
+                           f" bench_cycle.sh instr for one row)")
+        if flagged:
+            # The rerun takes the control rows of the flagged rows' sections too, so the
+            # normalised change is pooled over all rounds as well.
+            secs = {k[0] for k in flagged}
+            to_rerun[name] = flagged + [k for k in keys if k[0] in secs and k not in flagged
+                                        and is_control(pats, k[1])]
+        total = sum(v for k, v in counts.items() if k != "past")
+        if rerun:
+            flags = (f"moved {counts['moved']:>3}  unresolved {counts['unresolved']:>3}  "
+                     f"not rerun {counts['not rerun']:>3}")
+        else:
+            flags = f"rerun {counts['rerun']:>3} (past the moved test {counts['past']:>2})"
+        summary.append(f"  {name:<10} rows {total:>4}  {flags}  noise {counts['noise']:>4}{ins_txt}")
+    print(f"== {' + '.join(dirs)}")
+    print("\n".join(summary))
+    if details:
+        print("\n".join(details))
+    if to_rerun and not args.legacy:
+        meta = read_meta(args.dir)
+        ids = [meta.get(s, {}).get("build", f"<{s} id>") for s in ("old", "new")]
+        rnd = os.path.basename(os.path.normpath(args.dir))
+        print(f"\n{'rows still to rerun' if rerun else 'rerun'} (with their sections' control rows):")
+        print(f"  bench_cycle.sh rerun {ids[0]} {ids[1]} {rnd}-rerun"
+              + "".join(f" \\\n    --rows {shlex.quote(n + ':' + row_regex(k))}" for n, k in sorted(to_rerun.items())))
+    return 2 if errors else 0
+
+
+# ---------------------------------------------------------------------------------------------
+# history
+# ---------------------------------------------------------------------------------------------
+
+def record(args):
+    errors = []
+    data = load_dir(args.dir, False, errors)
+    if errors:
+        print("refusing to record a round with hard errors:\n  " + "\n  ".join(errors))
+        return 2
+    meta = read_meta(args.dir)
+    if meta.get("filter"):
+        print("refusing to record a filtered (rerun) round")
+        return 2
+    hist = load_history(args.history)
+    if any(h["round"] == args.round for h in hist):
+        print(f"round {args.round} is already in {args.history}")
+        return 2
+    new = not os.path.exists(args.history)
+    with open(args.history, "a", newline="") as f:
+        w = csv.writer(f, lineterminator="\n")
+        if new:
+            w.writerow(HISTORY_COLS)
+        n = 0
+        for name, sides in sorted(data.items()):
+            for side, rs in sorted(sides.items()):
+                b = meta.get(side, {})
+                for r in sorted(rs, key=lambda r: r.round):
+                    run_id = f"{side}{r.round}"
+                    for key in r.order:
+                        m, _, cnt = r.rows[key]
+                        if cnt > 0:
+                            w.writerow([args.round, b.get("sha", ""), b.get("build", side), name, key[0], key[1],
+                                        run_id, f"{m:.4g}", ""])
+                            n += 1
+                    if r.instructions:
+                        w.writerow([args.round, b.get("sha", ""), b.get("build", side), name, "#perf",
+                                    "instructions:u", run_id, "", r.instructions])
+    print(f"appended {n} rows of round {args.round} to {args.history}")
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------
+# planted changes (power on real noise)
+# ---------------------------------------------------------------------------------------------
+
+def planted(args):
+    controls = load_controls(args.controls)
+    errors = []
+    data = load_dir(args.dir, args.legacy, errors)
+    sig = Sigma()
+    if not args.legacy:
+        history_sigma(sig, load_history(args.history), controls)
+    for name, sides in data.items():
+        pats = control_patterns(controls, name)
+        for side, rs in sides.items():
+            for key in set().union(*(r.rows.keys() for r in rs)):
+                raw, norm = side_values({side: rs}, key, pats)
+                sig.add(name, key, "raw", raw[side])
+                sig.add(name, key, "norm", norm[side])
+    sig.finish()
+    factors = [float(x) for x in args.factors.split(",")]
+    print("rows flagged (rerun) / rows, then those past the moved test, per program, row duration and planted")
+    print("change (only the row itself is scaled); band = median 3-sigma band of the class")
+    print(f"  {'program':<10} {'class':<8} " + " ".join(f"{f:>11}" for f in factors) + "   band   A/A flagged")
+    for name, sides in sorted(data.items()):
+        pats = control_patterns(controls, name)
+        keys = [k for k in sides["old"][0].order if sides["old"][0].rows[k][2] > 0] if sides.get("old") else []
+        cls = defaultdict(lambda: [defaultdict(int), 0, 0, defaultdict(int), []])
+        for key in keys:
+            raw, norm = side_values(sides, key, pats)
+            if not raw.get("old") or not raw.get("new"):
+                continue
+            med = math.exp(statistics.median(raw["old"]))
+            c = "<30ms" if med < 30 else ("<300ms" if med < 300 else ">=300ms")
+            has_ctl = bool(norm.get("old")) and bool(norm.get("new"))
+            aa = judge(raw, norm, sig, name, key, has_ctl)
+            cls[c][1] += 1
+            cls[c][2] += aa[0] != "noise"
+            cls[c][4].append(aa[2])
+            for f in factors:
+                lf = math.log(f)
+                r2 = {"old": raw["old"], "new": [x + lf for x in raw["new"]]}
+                n2 = {"old": norm["old"], "new": [x + lf for x in norm["new"]]}
+                out = judge(r2, n2, sig, name, key, has_ctl)[0]
+                cls[c][0][f] += out != "noise"
+                cls[c][3][f] += out == "moved"
+        for c in ("<30ms", "<300ms", ">=300ms"):
+            if c in cls:
+                det, tot, aa, mv, bands = cls[c]
+                print(f"  {name:<10} {c:<8} " + " ".join(f"{det[f]:>3}/{tot:<3}{mv[f]:>4}" for f in factors)
+                      + f"  {bandpct(statistics.median(bands)):>6}   {aa}/{tot}")
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------
+# self-test
+# ---------------------------------------------------------------------------------------------
+
+def self_test(_args):
+    import io
+    import shutil
+    import tempfile
+    from contextlib import redirect_stdout
+
+    base = tempfile.mkdtemp(prefix="bench_compare_selftest_", dir=os.environ.get("TMPDIR") or None)
+    rng = random.Random(7)
+    true = {("sec A", f"ours row {i}"): 20 + 15 * i for i in range(40)}
+    true.update({("sec A", "stock control"): 100.0, ("sec B", "rust-htslib control"): 50.0})
+    true.update({("sec B", f"ours b {i}"): 300 + 10 * i for i in range(40)})
+    controls = {"prog": {"controls": ["^(stock|rust-htslib) "], "masks": []}}
+    cpath = os.path.join(base, "controls.json")
+    with open(cpath, "w") as f:
+        json.dump(controls, f)
+
+    def write_round(d, scale=None, nan=None, drop=None, check=None, partial=False, fail=None, sigma=0.005,
+                    drift_sigma=0.02, rounds=2, only=None):
+        os.makedirs(d, exist_ok=True)
+        # Each scenario its own fixed seed, so adding one doesn't change the others' noise.
+        rng.seed(os.path.basename(d))
+        for side in ("old", "new"):
+            for r in range(1, rounds + 1):
+                rows = ["program\tsection\tlabel\tn\tmedian_ms\tcheck\ttimes_ms"]
+                drift = rng.gauss(0, drift_sigma)  # per-process shift shared by all rows (clocks)
+                for (s, l), m in true.items():
+                    if only is not None and (s, l) not in only:
+                        continue
+                    if side == "new" and drop and (s, l) == drop and r == 2:
+                        continue
+                    v = m * math.exp(drift + rng.gauss(0, sigma))
+                    if side == "new" and scale and (s, l) in scale:
+                        v *= scale[(s, l)]
+                    if side == "new" and nan and (s, l) == nan:
+                        v = float("nan")
+                    c = "17" if not (check and side == "new" and (s, l) == check) else "18"
+                    rows.append(f"prog\t{s}\t{l}\t5\t{v:.4f}\t{c}\t{v:.4f}")
+                if not (partial and side == "new" and r == 2):
+                    rows.append("#exit 0")
+                with open(os.path.join(d, f"prog_{side}_{r}.tsv"), "w") as f:
+                    f.write("\n".join(rows) + "\n")
+                with open(os.path.join(d, f"prog_{side}_{r}.txt"), "w") as f:
+                    f.write("total 1234 records\n  ours 12.3 ms\n")
+        if fail:
+            with open(os.path.join(d, "fail.txt"), "w") as f:
+                f.write(fail)
+
+    def run(cmd):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = main(cmd)
+        return rc, buf.getvalue()
+
+    hist = os.path.join(base, "history.csv")
+    ok = True
+
+    def expect(what, cond, out=""):
+        nonlocal ok
+        print(f"  {'ok  ' if cond else 'FAIL'} {what}")
+        if not cond:
+            ok = False
+            print(out)
+
+    # history: five A/A rounds of the same build
+    for i in range(5):
+        d = os.path.join(base, f"hist{i}")
+        write_round(d)
+        rc, out = run(["record", d, "--round", f"h{i}", "--history", hist])
+        expect(f"record history round {i}", rc == 0, out)
+    rc, out = run(["record", os.path.join(base, "hist0"), "--round", "h0", "--history", hist])
+    expect("a round can't be recorded twice", rc == 2, out)
+
+    d = os.path.join(base, "aa")
+    write_round(d)
+    rc, out = run(["compare", d, "--history", hist, "--controls", cpath])
+    expect("A/A: no row moved or past the moved test",
+           rc == 0 and not re.search(r"^\s+moved |past the moved test\)", out, re.M), out)
+
+    row_re = re.compile(r"^\s+(\w+(?: rerun)?)\s+prog\s+(\S+ \S+) / (.+?)(  \(.*\))?$", re.M)
+
+    def outcomes(out):
+        return {(m.group(2), m.group(3)): (m.group(1), "past the moved test" in (m.group(4) or ""))
+                for m in row_re.finditer(out)}
+
+    # The planted and one-off scenarios run with little per-process drift: a drift shared by all
+    # rows sends every row to the rerun (the drift scenario below), whatever was planted.
+    calm = 0.004
+    planted10 = {k: 1.10 for k in list(true)[:10]}
+    d = os.path.join(base, "planted")
+    write_round(d, scale=planted10, drift_sigma=calm)
+    rc, out = run(["compare", d, "--history", hist, "--controls", cpath])
+    oc = outcomes(out)
+    past = {k for k, (_, p) in oc.items() if p}
+    expect("planted +10%: no row is moved before the rerun; each planted row is a rerun, at least 8 "
+           "past the moved test and no other row",
+           rc == 0 and not re.search(r"^\s+moved ", out, re.M)
+           and all(oc.get(k, ("",))[0] == "rerun" for k in planted10) and len(past) >= 8 and past <= set(planted10),
+           out)
+    expect("the printed rerun command takes the flagged rows and their sections' control rows",
+           "bench_cycle.sh rerun <old id> <new id> planted-rerun" in out
+           and re.search(r"--rows 'prog:\^\((sec A/ours row \d\|)+sec A/stock control\)\$'", out), out)
+
+    rerun_rows = set(planted10) | {("sec A", "stock control")}
+    rr = os.path.join(base, "planted_rerun")
+    write_round(rr, scale=planted10, rounds=4, only=rerun_rows, drift_sigma=calm)
+    rc, out = run(["compare", d, "--with", rr, "--history", hist, "--controls", cpath])
+    oc = outcomes(out)
+    moved = {k for k, (o, _) in oc.items() if o == "moved"}
+    expect("planted +10% confirmed by the rerun: at least 8 planted rows moved, no other row",
+           rc == 0 and len(moved) >= 8 and moved <= set(planted10)
+           and all(oc.get(k, ("",))[0] in ("moved", "unresolved") for k in planted10), out)
+
+    rr = os.path.join(base, "planted_rerun_one")
+    write_round(rr, scale=planted10, rounds=4, only={("sec A", "ours row 0"), ("sec A", "stock control")},
+                drift_sigma=calm)
+    rc, out = run(["compare", d, "--with", rr, "--history", hist, "--controls", cpath])
+    oc = outcomes(out)
+    expect("a flagged row the rerun lacks is 'not rerun', never moved",
+           rc == 0 and sum(o == "not rerun" for o, _ in oc.values()) >= 7
+           and not any(o == "moved" for k, (o, _) in oc.items() if k != ("sec A", "ours row 0")), out)
+
+    once = {k: 1.06 for k in list(true)[:10]}
+    d1 = os.path.join(base, "once")
+    write_round(d1, scale=once, drift_sigma=calm)
+    rr = os.path.join(base, "once_rerun")
+    write_round(rr, rounds=4, only=set(once) | {("sec A", "stock control")}, drift_sigma=calm)
+    rc, out = run(["compare", d1, "--with", rr, "--history", hist, "--controls", cpath])
+    expect("+6% in the first two rounds only, none in the rerun: no row moved",
+           rc == 0 and not re.search(r"^\s+moved ", out, re.M), out)
+
+    drift = {k: 1.15 for k in true}
+    d = os.path.join(base, "drift")
+    write_round(d, scale=drift)
+    rc, out = run(["compare", d, "--history", hist, "--controls", cpath])
+    reruns = len(re.findall(r"^\s+rerun ", out, re.M))
+    expect("a whole-machine +15% shift: controlled rows go to rerun, not past the moved test",
+           rc == 0 and reruns >= 70 and not re.search(r"^\s+rerun\s+prog\s+sec \S / ours.*past the moved", out, re.M),
+           out)
+
+    ctl_only = {k: 1.10 for k in true if "control" in k[1]}
+    d = os.path.join(base, "ctl_moved")
+    write_round(d, scale=ctl_only)
+    rc, out = run(["compare", d, "--history", hist, "--controls", cpath])
+    expect("only the controls moved: the controls are past the moved test, the other rows noise",
+           rc == 0 and len(re.findall(r"control  \(past the moved test", out)) == 2
+           and not re.search(r"^\s+(moved|rerun)\s+prog\s+sec \S / ours", out, re.M), out)
+
+    class FixedSigma:
+        def __init__(self, raw, norm):
+            self.s = {"raw": raw, "norm": norm}
+
+        def get(self, _name, _key, kind):
+            return self.s[kind]
+
+    def rule(d_raw, d_norm, s_raw=0.01, s_norm=0.005):
+        raw = {"old": [0.0, 0.0], "new": [d_raw, d_raw]}
+        norm = {"old": [0.0, 0.0], "new": [d_norm, d_norm]} if d_norm is not None else {"old": [], "new": []}
+        return judge(raw, norm, FixedSigma(s_raw, s_norm), "p", ("s", "l"), d_norm is not None)[0]
+
+    # sigma 1%, two runs a side: screen band 2.0% (the 2% floor), moved band 3.0%
+    for what, got, want in [
+        ("rule: within the 2-sigma band is noise", rule(0.015, 0.015), "noise"),
+        ("rule: within 2 sigma is noise even when the control moved", rule(0.0, -0.08), "noise"),
+        ("rule: between 2 and 3 sigma is a rerun", rule(0.025, 0.025), "rerun"),
+        ("rule: beyond 3 sigma with the control agreeing is moved", rule(0.04, 0.04), "moved"),
+        ("rule: beyond 3 sigma, control says no change: rerun", rule(0.04, 0.0), "rerun"),
+        ("rule: beyond 3 sigma, control the other way: rerun", rule(0.04, -0.04), "rerun"),
+        ("rule: a control noisier than the row is not used", rule(0.04, 0.0, s_norm=0.02), "moved"),
+        ("rule: beyond 3 sigma without a control is moved", rule(0.04, None), "moved"),
+    ]:
+        expect(what, got == want, f"got {got}")
+
+    for what, kw, pat in [
+        ("NaN is an error", {"nan": ("sec A", "ours row 3")}, "NaN"),
+        ("a missing row is an error", {"drop": ("sec A", "ours row 4")}, "missing"),
+        ("a different check value is an error", {"check": ("sec B", "ours b 2")}, "check differs"),
+        ("a partial output is an error", {"partial": True}, "partial output"),
+        ("a failed run is an error", {"fail": "FAIL prog new 2 exit 101\n"}, "FAIL prog"),
+    ]:
+        d = os.path.join(base, "err_" + pat.replace(" ", "_"))
+        write_round(d, **kw)
+        rc, out = run(["compare", d, "--history", hist, "--controls", cpath])
+        expect(what, rc == 2 and pat in out, out)
+
+    d = os.path.join(base, "text")
+    write_round(d)
+    with open(os.path.join(d, "prog_new_2.txt"), "w") as f:
+        f.write("total 1235 records\n  ours 12.9 ms\n")
+    rc, out = run(["compare", d, "--history", hist, "--controls", cpath])
+    expect("a different integer in the human output is an error", rc == 2 and "line 1 differs" in out, out)
+
+    rows = legacy_rows("  ours fast.records()   305.7 ms [302.6-317.6] \n"
+                       "    -> x: 0.91x noodles\n        bai | 300 x 1 |   102.3 [101.9-106.1] | 3293\n"
+                       "  [A-par] par (2000 tasks) :     11.8 ms | 1.61x vs best hts\n")
+    vals = sorted(rows.values())
+    expect("legacy rows: timings only (no ranges, ratios or counts)", vals == [11.8, 102.3, 305.7], str(rows))
+
+    shutil.rmtree(base)
+    print("self-test " + ("passed" if ok else "FAILED"))
+    return 0 if ok else 1
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    c = sub.add_parser("compare")
+    c.add_argument("dir")
+    c.add_argument("--with", dest="with_", action="append", help="a rerun dir to pool with this round")
+    c.add_argument("--history", default=DEFAULT_HISTORY)
+    c.add_argument("--controls", default=DEFAULT_CONTROLS)
+    c.add_argument("--legacy", action="store_true", help="read old text outputs")
+    c.add_argument("--legacy-pool", action="append", help="more legacy dirs for the noise estimate")
+    c.add_argument("--allow-rows", help="regex on section/label: rows allowed to be missing")
+    c.add_argument("--all", action="store_true", help="also list noise rows")
+    c.add_argument("--ignore-errors", action="store_true", help="report the statistics despite hard errors")
+    r = sub.add_parser("record")
+    r.add_argument("dir")
+    r.add_argument("--round", required=True)
+    r.add_argument("--history", default=DEFAULT_HISTORY)
+    p = sub.add_parser("planted")
+    p.add_argument("dir")
+    p.add_argument("--factors", default="1.03,1.05,1.10")
+    p.add_argument("--history", default=DEFAULT_HISTORY)
+    p.add_argument("--controls", default=DEFAULT_CONTROLS)
+    p.add_argument("--legacy", action="store_true")
+    sub.add_parser("self-test")
+    a = ap.parse_args(argv)
+    return {"compare": compare, "record": record, "planted": planted, "self-test": self_test}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

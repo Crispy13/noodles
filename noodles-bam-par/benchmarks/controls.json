@@ -1,0 +1,21 @@
+{
+  "_doc": "Per run name of bench_cycle.sh: `controls` are regexes on row labels marking stock noodles / htslib rows, which a change to this crate doesn't touch; each other row of the same section is also compared relative to them. `masks` are regexes removed from the human output before the token check, for values chosen by timing.",
+  "fast": {"controls": ["^noodles "]},
+  "io": {"controls": ["^noodles "]},
+  "trait": {"controls": ["^noodles Reader( \\+ noodles MultithreadedReader|, 1 thread, query)"]},
+  "ergo": {"controls": ["^(noodles |rust-htslib )"]},
+  "pull": {"controls": ["^stock "]},
+  "long": {"controls": ["^stock "]},
+  "stream": {"controls": ["^stock "]},
+  "bamio": {"controls": ["^(noodles MT|rust-htslib |noodles bgzf::|stock )"]},
+  "batched": {"controls": ["^rust-htslib "], "masks": ["best N= *\\d+"]},
+  "depthcap": {"controls": ["^(hts-batch-|hts-persite$|TILED-hts$|WHOLE-hts$)"], "masks": ["best batch size \\d+"]},
+  "deep": {"controls": ["^(hts-batch-|hts-persite$)"], "masks": ["best batch size \\d+"]},
+  "write": {"controls": ["^(stock |rust-htslib )"]},
+  "panel": {"controls": ["^batched htslib$"], "masks": ["blocks=\\d+", "cache_hits=\\d+"]},
+  "region": {},
+  "chunk": {},
+  "onembp4": {},
+  "mid": {},
+  "csi": {}
+}

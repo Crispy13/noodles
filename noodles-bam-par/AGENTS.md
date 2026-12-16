@@ -3,7 +3,11 @@
 ## Crate rules
 
 - Work only inside this crate. Don't edit the upstream `noodles-*` crates or the
-  root `Cargo.toml`. Add dependencies only to this crate's `Cargo.toml`.
+  root `Cargo.toml`. Add dependencies only to this crate's `Cargo.toml` and to
+  its own nested packages (`fuzz/`, `benchmarks/`, each with its own
+  `[workspace]`). Never add a git or C-library dependency (such as rust-htslib)
+  to this crate's dev-dependencies: it would enter the lock file of every
+  noodles crate.
 - Keep CRC32 verification on by default.
 - Commit or push only when asked.
 
@@ -26,17 +30,36 @@ Read `TESTING.md` before adding or changing tests.
 ## Checks
 
 - While working, run only the related tests, `cargo fmt` and `cargo clippy`.
-- Run the full checks once per change, when it is finished:
-  `scripts/verify_strict.sh`, plus `--sanitizers` for unsafe or threading code.
-  If the code changes afterwards, run them again.
-- For code changes, also run every benchmark before and after. Don't pick only
-  the ones you expect to change.
-- When a change moves a benchmark beyond noise (confirmed by a 4-round rerun),
-  the same commit records it in `BENCHMARKS.md`: update the current-state table
-  and add a per-change entry with the before and after rows, copied from the
-  output files, with the program, input, threads, rounds and source path. Say
-  in one line that the other benchmarks were run and did not move. The
-  CHANGELOG keeps a short summary and points to `BENCHMARKS.md`.
+- When a change is finished, run the full checks first, then the benchmarks:
+  1. `scripts/verify_strict.sh`; add `--sanitizers` for unsafe or threading
+     code, `--miri` for changes to the record decoder's unsafe code, and
+     `--benches` when `benchmarks/` changed. If the code changes afterwards,
+     run them again.
+  2. For code changes, every benchmark, old against new (`BENCHMARKS.md`, How
+     benchmarks are run and compared): `benchmarks/bench_cycle.sh build` for
+     both, `run` (each program old, new, new, old), then
+     `benchmarks/bench_compare.py compare`. Don't pick only the benchmarks you
+     expect to change. A hard error (a failed run, NaN, a missing row, a
+     different check value or output) stops the round until it is explained.
+  3. No row is `moved` before a rerun. Rows marked `rerun` get a 4-round
+     rerun of only those rows and their sections' control rows (`compare`
+     prints the `bench_cycle.sh rerun` command), compared with
+     `compare <round> --with <rerun>`. Each row ends as moved, noise or
+     unresolved. `bench_cycle.sh instr` gives a row's instruction count when
+     wall time can't decide.
+  4. `bench_compare.py record <round dir> --round <id>` appends the round to
+     `benchmarks/history.csv`, which the same commit includes.
+  5. Every 5 rounds, also run the current build against the oldest build in
+     `history.csv`, so that small changes can't add up unseen.
+- For a change to a small internal piece, a Criterion microbenchmark in
+  `benchmarks/` may be added next to the full suite; it doesn't replace it.
+- When a change moves a benchmark (outcome `moved`), the same commit records it
+  in `BENCHMARKS.md`: update the current-state table and add a per-change entry
+  with the before and after rows, copied from the output files, with the
+  program, input, threads, rounds, the round directory, the `history.csv`
+  round and the two build records. Say in one line that the other benchmarks
+  were run and did not move, and list the unresolved rows. The CHANGELOG keeps
+  a short summary and points to `BENCHMARKS.md`.
 - With subagents, the main agent runs the full checks and benchmarks. A subagent
   runs the related tests and reports what it left unchecked.
 - Say what you ran, skipped and left untested.

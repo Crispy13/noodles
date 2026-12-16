@@ -21,13 +21,16 @@
 
 ## Verification
 
-- **TSan has not been run**: needs `rustup component add rust-src --toolchain nightly`, then `scripts/verify_strict.sh --sanitizers`.
-
 - **Dense no-cap `par_pileup_windows` (pre-opened chr20) read 2-9% slower in some runs after `d23c7c19a`**: instruction counts are flat (-0.2% for the whole `batched_pileup_bench`, -1.2% for the whole-region probe), so it looks like noise or code layout; if it shows up again, compare instruction counts first.
+
+## Benchmarks
+
+- **Change-point detection over `benchmarks/history.csv`**: each round compares one build with the one before, so a series of changes each inside its noise band can add up unseen. `AGENTS.md` asks for a run against the oldest build every 5 rounds; a change-point test over the history (as in LNT or the MongoDB / Hunter E-divisive approach) would find the round where a row shifted without that extra run.
+- **Per-row instruction counts inside the multi-threaded rows**: `perf stat` gives one total per program run, and with the time budget a row takes a few more or fewer samples from run to run, so the totals of two runs are comparable only when their sample counts match (`bench_compare.py` says when they don't; in the first A/A run they matched only for `one_mbp_bench`, `stream_bench` and the panel). `bench_cycle.sh instr` gets one row's count with a fixed sample count, by subtracting a run without the row, which costs two more process runs per build. Counting in-process (per-thread `perf_event_open` counters summed over the Rayon workers around each sample) would put an instruction count next to every row's time.
+- **The 11 one-off probes** (`sites_probe`, `zerolen_probe`, `owned_vs_ref`, `par_iter_proto`, `usage_sketch`, `loop_proto`, `next_probe`, `state_probe`, `query_split_probe`, `query_tasks_probe`, `region_beyond_probe`, plus `deep_sites_check`) are still only in the gitignored `tmp/fair_12t_bench`. Move the ones still worth keeping into `benchmarks/` or drop them.
 
 ## Before release
 
 - **`#[non_exhaustive]` on the public config structs and enums**, so that adding a field or a variant is not a breaking change: `PlanConfig`, `PileupConfig`, `RecordFilter`, `PlanStats`, `ProgressSnapshot`, `IoMode`, `Indel`, `AuxValueRef` (check each one against the builder or `Default` it is made with; `ByteChunk`, `TargetRegion`, `RegionTask` and `WindowTask` carry plan data that callers read, so decide for each).
 - **Pin the dependency versions.** `rayon = "1.12.0"` and `libc = "0.2"` accept every later minor version, and `rayon` is re-exported (`noodles_bam_par::rayon`), so its version is part of this crate's API. The `noodles-*` path dependencies need a `version` to publish.
 - **Remove the deprecated names in the next breaking release**: `ParallelReader::bam_records`, `ParallelBamRecords::next_into`, `ParallelRawRecords::next_into`, `StreamReader::next_bam_record` and `StreamReader::next_raw_record_into` (use `records`, `read_record` and `read_raw_record`).
-- **Run TSan** (see Verification above) and fix what it reports before the first release.

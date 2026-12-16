@@ -9,6 +9,8 @@ commit `5fe581b32` has them.
 
 ## Contents
 
+- [How benchmarks are run and compared](#how-benchmarks-are-run-and-compared)
+  - [Validation of the method](#validation-of-the-method)
 - [Current state](#current-state)
   - [Where this crate is not faster](#where-this-crate-is-not-faster)
   - [Site pileup, summary](#site-pileup-summary)
@@ -35,6 +37,146 @@ commit `5fe581b32` has them.
   - [Fetch admission skips the end heap before a region's first base](#fetch-admission-skips-the-end-heap-before-a-regions-first-base)
   - [Upstream merge (`2a8298d79`): stock noodles-bgzf readers and writers](#upstream-merge-2a8298d79-stock-noodles-bgzf-readers-and-writers)
   - [The record decoder reads the payload in place](#the-record-decoder-reads-the-payload-in-place)
+
+## How benchmarks are run and compared
+
+From this section's commit on, every change is measured with the programs in `benchmarks/` and
+two scripts there. `benchmarks/` is a Cargo package with its own workspace, like `fuzz/`, so
+rust-htslib (a git dependency that needs libclang) stays out of the root lock file and out of
+this crate's tests. Run the commands from the repository root, with the build environment of
+`tmp/env.sh` (conda's libclang):
+
+```sh
+benchmarks=noodles-bam-par/benchmarks
+$benchmarks/bench_cycle.sh build <old commit>        # prints the build id
+$benchmarks/bench_cycle.sh build .                   # the working tree
+$benchmarks/bench_cycle.sh run <old id> <new id> <round>
+$benchmarks/bench_compare.py compare target/bench_runs/<round>
+# rows marked `rerun` (compare prints this command with the rows filled in):
+$benchmarks/bench_cycle.sh rerun <old id> <new id> <round>-rerun --rows <name>:<regex> ...
+$benchmarks/bench_compare.py compare target/bench_runs/<round> --with target/bench_runs/<round>-rerun
+$benchmarks/bench_compare.py record target/bench_runs/<round> --round <id>
+```
+
+- **Builds.** Each side is built from its commit in a git worktree, or from the working tree
+  with a hash of the uncommitted changes, in release with
+  `RUSTFLAGS="-C llvm-args=-align-all-functions=6"`, into `target/bench_bins/<id>/`.
+  `build.txt` there records the commit, the diff hash, the toolchain, the flags and the hash of
+  `benchmarks/Cargo.lock` (committed, so rust-htslib and hts-sys are pinned).
+- **Runs.** The 18 program runs of the earlier full runs (17 programs; `depth_cap_bench` runs on
+  chr20 and on the deep sites), with the same inputs and arguments, 12 threads on both sides,
+  CRC32 on. Each program runs once as a discarded warm-up (as hyperfine's `--warmup`), then
+  old, new, new, old (ABBA, two rounds) before the next program starts. The runs compared sit
+  within minutes of each other, so a steady drift of the machine cancels out, and the warm-up
+  takes the slow first run after another program (see the validation below). Each program run
+  is one process under `perf stat -e instructions:u`.
+- **Samples.** After its warm-up, a row takes at least its program's own iteration count and
+  keeps sampling until 1.5 s have passed, up to 50 samples (Google Benchmark's `min_time`,
+  Criterion's `measurement_time`). A row whose own count already takes longer keeps that count.
+  The unit of the statistics is the median of one process run: samples of different runs are
+  never pooled, because runs differ from each other more than samples within a run do (code
+  layout, page placement, clocks).
+- **Hard errors.** A failed or partial run, NaN, a row missing from some runs, a different
+  check value (each row's record count, depth sum or output size) or a different non-timing
+  word or integer in the human output stops the round until it is explained. Only values chosen
+  by timing are masked: rust-htslib's best batch size and the panel's `blocks=` and
+  `cache_hits=` (`benchmarks/controls.json`).
+- **Noise band.** Each row gets its own band, from the spread of its run medians within one
+  build (1.4826 times the median absolute deviation of the log medians), pooled over the round
+  and the earlier rounds in `benchmarks/history.csv`, and shrunk towards the typical spread of
+  the program's rows. This is the approach of rustc-perf, whose significance threshold comes from
+  each benchmark's own history, rather than one threshold for all rows.
+- **Paired control.** The stock noodles and rust-htslib rows of the same section and run are the
+  control: the row is also compared after dividing by them. A control is used only for rows
+  where it lowers the noise.
+- **Outcome.** Bands are `max(2%, k sigma sqrt(1/n_old + 1/n_new))`. A row within its 2-sigma
+  band is noise, also when only the control moved. Every other row gets a rerun: 4 more rounds
+  of only the flagged rows and their sections' control rows. No row is called moved from the
+  first two rounds alone: at 3 sigma about one row in 370 passes by chance, and the second A/A run
+  (below) had one (LNT's `--rerun` and Mozilla's retriggers confirm the same way). With the rerun
+  pooled in:
+
+  | Outcome | When |
+  |---|---|
+  | moved | the pooled change is beyond the 3-sigma band, the change relative to the control agrees where a control is used, and the rerun alone shows the change beyond its 2-sigma band, in the same direction |
+  | noise | the pooled change is within the 2-sigma band |
+  | unresolved | otherwise; listed in the round's entry |
+
+  The last condition of moved is there because the two `new` runs of a program are adjacent: a
+  disturbance of a few minutes can hit both, and pooling would only dilute it.
+
+- **Instructions.** The report puts each program's instruction total (old against new) next to
+  its rows when every run took the same number of samples; with the time budget most programs
+  take a few more or fewer samples from run to run, and the report says so. For one row,
+  `bench_cycle.sh instr <old> <new> <name>:<regex>` gives its count with a fixed sample count
+  (a run with the row minus a run without it).
+- **History.** `benchmarks/history.csv` keeps the run medians of every recorded round; the raw
+  outputs stay in `target/bench_runs/`.
+
+Numbers in the sections below this one were measured before: same programs, but from the
+gitignored `tmp/fair_12t_bench`, with fixed iteration counts, and compared by one 5% threshold on
+the best median, then a 4-round rerun. They stay as they were.
+
+### Validation of the method
+
+All on build `cf25e02b3958-df10f49b1` against itself (A/A), so every flagged row is a false one.
+Runs in `target/bench_runs/{aa1,aa2,aa2-rerun,aa2-carry}/`; the second A/A run is the first
+round of `history.csv` (`aa-2026-12-16`). The first is not recorded: its spread includes the
+drift below and would widen later bands.
+
+| Run | Order | First pass: rerun (past the moved test) / 382 rows | After the rerun |
+|---|---|---|---|
+| First A/A | ABBA over whole sets of programs | 6 (0) | not rerun |
+| Second A/A | ABBA per program, no warm-up | 15 (1: `stream_bench` stock `MultithreadedReader`, File, +3.8% against a 2.4% band) | 0 moved, 13 noise, 2 unresolved: an `ergo_bench` row whose runs fall at about 300 or 400 ms in either build, and `write_bench` rust-htslib `Writer` at -2.4% |
+
+- **Drift.** In the first A/A run (1 h 45 min) the machine got faster through the run: per
+  program, the median row of the first set was 2-6% slower than that of the last. With whole sets
+  in ABBA order this widened the 3-sigma bands of `io_api_bench` to 15%, `stream_bench` to 26%
+  and `batched_pileup_bench` to 13%. ABBA per program brought them to 3%, 2.5% and 3.5%.
+- **Carry-over.** `bam_io_bench` runs right after `write_bench`, and its first run there was
+  6% slower in both A/A runs (all rows; a direct test gave 5-12%, and one run in between
+  removed it). Its band stayed at 18%. With the warm-up run (`aa2-carry`, `write_bench` and
+  `bam_io_bench` only, 2 rounds) its first run was +0.4% and its band 5.4-6.0%.
+
+**Planted changes.** Each row of the second A/A run, with its `new` runs scaled by 3%, 5% or 10%
+(`bench_compare.py planted`): the rows that go to the rerun. `bam_io_bench` with the warm-up
+(`aa2-carry`): 2, 5 and 7 of 7.
+
+| Program | Rows | 3-sigma band (median; rows under 30 ms / under 300 ms / longer, where present) | +3% | +5% | +10% |
+|---|---:|---|---:|---:|---:|
+| `bam_io_bench` (no warm-up) | 7 | 18.0% / 18.5% | 0 | 0 | 0 |
+| `batched_pileup_bench` | 47 | 3.7% / 3.1% | 21 | 37 | 46 |
+| `chunk_sweep` | 45 | 6.5% / 7.4% | 17 | 24 | 41 |
+| `csi_bench` | 15 | 2.0% | 15 | 15 | 15 |
+| `depth_cap_bench` | 23 | 7.7% / 8.2% / 8.7% | 5 | 9 | 19 |
+| `depth_cap_bench`, deep sites | 12 | 11.8% / 10.3% | 1 | 4 | 12 |
+| `ergo_bench` | 36 | 9.2% / 8.5% | 4 | 10 | 28 |
+| `fast_api_bench` | 62 | 5.1% / 5.4% | 19 | 47 | 62 |
+| `io_api_bench` | 29 | 3.0% / 2.9% | 26 | 27 | 29 |
+| `longread_bench` | 4 | 6.2% | 1 | 3 | 4 |
+| `multi_bam_panel_bench` | 4 | 4.7% | 1 | 3 | 4 |
+| `multi_mid_bench` | 12 | 7.5% / 6.7% | 3 | 5 | 12 |
+| `one_mbp_bench` | 8 | 2.0% / 2.2% | 8 | 8 | 8 |
+| `pull_bench` | 5 | 2.4% | 4 | 5 | 5 |
+| `region_bench` | 3 | 2.0% | 3 | 3 | 3 |
+| `stream_bench` | 4 | 2.3% / 2.8% | 4 | 4 | 4 |
+| `trait_route` | 28 | 7.0% / 7.9% | 3 | 12 | 24 |
+| `write_bench` | 38 | 5.5% / 5.0% | 6 | 23 | 36 |
+| All | 382 | | 141 (37%) | 239 (63%) | 352 (92%) |
+
+**Past rounds.** The outputs of three earlier rounds, read by `--legacy` (old run style: whole
+sets alternating, no warm-up, bands from the round alone). The legacy reruns took every row of
+their programs, not only the flagged ones.
+
+| Round | Known change | First pass: rerun (past the moved test) | After the rerun |
+|---|---|---|---|
+| The record decoder reads the payload in place (`tmp/sq/full`, rerun `tmp/sq/rr`) | the crate's record rows 5-13% faster | 18 (9) | 16 moved. Faster: `fast_api_bench` whole-file `records()` -13% and `bam_records()` -11%, the `query()` rows -5 to -12%, `ergo_bench`'s `for` loop, `next_into()` and both `par_bridge()` rows -6 to -10%, a `depth_cap_bench` site row -8%. Slower: 2 control rows (+4.6%, +4.9%), the 2 `io_api_bench` `query().records()` rows (+6.9%, +6.1%) and a `batched_pileup_bench` window row (+4.7%). 33 unresolved |
+| Fetch admission, deep sites (`tmp/ea/deep`, 4 rounds) | dense, cap 8000, `par_pileup_sites` -8.9% | 3 (1: that row) | no separate rerun |
+| Fetch admission, the other programs (`tmp/ea/full`, rerun `tmp/ea/rerun`) | none | 18 (3) | 5 moved: 2 control rows, which run unchanged code, and 3 `ergo_bench` rows that the change does not reach (-6.5%, -4.3%, +5.1%); 11 unresolved |
+| Upstream merge (`tmp/mg/full`, rerun `tmp/mg/rr`) | the stock readers and writers | 30 (22) | 24 moved, most of them stock rows (-15 to -60%) |
+
+So the method finds the known changes. On the old run style it still calls a few rows moved that
+the change cannot reach; the A/A runs of the new driver had none.
 
 ## Current state
 

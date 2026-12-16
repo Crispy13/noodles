@@ -17,6 +17,8 @@ RUN_FAST=1
 RUN_COV=0
 RUN_SAN=0
 RUN_FUZZ=0
+RUN_MIRI=0
+RUN_BENCHES=0
 
 for arg in "$@"; do
     case "$arg" in
@@ -32,15 +34,24 @@ for arg in "$@"; do
             RUN_FAST=0
             RUN_FUZZ=1
             ;;
+        --miri)
+            RUN_FAST=0
+            RUN_MIRI=1
+            ;;
+        --benches)
+            RUN_FAST=0
+            RUN_BENCHES=1
+            ;;
         --full)
             RUN_FAST=1
             RUN_COV=1
             RUN_SAN=1
             RUN_FUZZ=1
+            RUN_MIRI=1
             ;;
         *)
             echo "Unknown option: $arg" >&2
-            echo "Usage: $0 [--coverage] [--sanitizers] [--fuzz] [--full]" >&2
+            echo "Usage: $0 [--coverage] [--sanitizers] [--fuzz] [--miri] [--benches] [--full]" >&2
             exit 2
             ;;
     esac
@@ -133,15 +144,49 @@ run_sanitizers() {
         cargo +nightly test --manifest-path "$MANIFEST" -p noodles-bam-par --all-features --target "$host_triple" --lib --tests
 
     echo "=== Nightly ThreadSanitizer (TSan) ==="
+    # scripts/tsan_suppressions.txt covers only crossbeam-deque's speculative Buffer read/write
+    # (see the file); any other race fails the run. TSan prints how many reports it suppressed.
     local nightly_sysroot
     nightly_sysroot="$(rustup run nightly rustc --print sysroot 2>/dev/null || true)"
     if [[ -n "$nightly_sysroot" && -f "$nightly_sysroot/lib/rustlib/src/rust/library/Cargo.lock" ]]; then
+        TSAN_OPTIONS="suppressions=$SCRIPT_DIR/tsan_suppressions.txt:print_suppressions=1" \
         RUSTFLAGS="-Zsanitizer=thread" \
         CARGO_TARGET_DIR="$san_target/tsan" \
             cargo +nightly test --manifest-path "$MANIFEST" -p noodles-bam-par --all-features -Z build-std --target "$host_triple" --lib --tests
     else
         echo "[SKIP] TSan skipped: nightly rust-src not installed (install with: rustup component add rust-src --toolchain nightly)"
     fi
+}
+
+run_miri() {
+    # Miri checks the unsafe code of the record decoder (raw_record.rs `Feeder`) for undefined
+    # behaviour. It can't run C (libdeflate), so only the tests that avoid it are run; they
+    # build their inputs in memory under cfg(miri). Takes about 10 minutes.
+    echo "=== cargo +nightly miri test --lib tests::record_decoder ==="
+    MIRIFLAGS="-Zmiri-disable-isolation" \
+    CARGO_TARGET_DIR="$WORK_DIR/miri" \
+        cargo +nightly miri test --manifest-path "$MANIFEST" -p noodles-bam-par --lib tests::record_decoder
+}
+
+run_benches() {
+    # The bench package (benchmarks/) is its own workspace and needs libclang for rust-htslib's
+    # bindgen: BENCH_ENV (default tmp/env.sh) is sourced in a subshell for this step only.
+    local bench_dir="$CRATE_DIR/benchmarks"
+    local env_file="${BENCH_ENV:-$ROOT_DIR/tmp/env.sh}"
+    echo "=== benchmarks: clippy -D warnings, bench_compare.py self-test, bench_cycle.sh syntax ==="
+    (
+        if [[ -f "$env_file" ]]; then
+            set +u
+            # shellcheck disable=SC1090
+            source "$env_file"
+            set -u
+        fi
+        cargo clippy --release --manifest-path "$bench_dir/Cargo.toml" --all-targets --locked -- -D warnings
+    )
+    mkdir -p "$WORK_DIR/bench_selftest"
+    TMPDIR="$WORK_DIR/bench_selftest" python3 "$bench_dir/bench_compare.py" self-test
+    rm -rf "$WORK_DIR/bench_selftest"
+    bash -n "$bench_dir/bench_cycle.sh"
 }
 
 run_fuzz() {
@@ -202,4 +247,10 @@ if [[ "$RUN_SAN" -eq 1 ]]; then
 fi
 if [[ "$RUN_FUZZ" -eq 1 ]]; then
     run_fuzz
+fi
+if [[ "$RUN_MIRI" -eq 1 ]]; then
+    run_miri
+fi
+if [[ "$RUN_BENCHES" -eq 1 ]]; then
+    run_benches
 fi

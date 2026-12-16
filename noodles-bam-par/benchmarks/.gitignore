@@ -1,0 +1,4 @@
+# The root .gitignore ignores every Cargo.lock; this package commits its own, which pins
+# rust-htslib, hts-sys and the other benchmark dependencies.
+!Cargo.lock
+__pycache__/

@@ -29,6 +29,19 @@
     `noodles_api` (`io::IndexedReader` whole file and region, `io::Writer`) and `fast_query`
     (`ParallelReader::query`, `read_record`, `par_records`).
 
+  * bam-par/bench: the benchmark programs moved from the gitignored `tmp/fair_12t_bench` into
+    `benchmarks/`, a package with its own workspace like `fuzz/` (rust-htslib, a git dependency
+    that needs libclang, stays out of the root lock file and the crate's tests).
+    `bench_cycle.sh` builds the two commits and runs every program after a warm-up run, old
+    and new in ABBA order, under `perf stat`; `bench_compare.py` compares one median per
+    process run against a per-row noise band from `benchmarks/history.csv`, with the stock and
+    htslib rows as paired controls, calls a row moved only after a rerun confirms it, and stops
+    on a failed run, NaN, a missing row or a changed result. Each row now samples for at least
+    1.5 s. `write_bench` measures `recompress(true)` again (its rows were NaN).
+    `scripts/verify_strict.sh` gains `--miri` and `--benches`, and TSan runs with only
+    crossbeam-deque's `Buffer` read and write suppressed. See `BENCHMARKS.md`, How benchmarks
+    are run and compared.
+
   * bam-par: `read_record(&mut bam::Record) -> io::Result<usize>` and
     `read_raw_record(&mut RawRecord) -> io::Result<usize>` on `StreamReader`,
     `ParallelBamRecords` (`read_record`), `ParallelRawRecords` (`read_raw_record`) and `Query`

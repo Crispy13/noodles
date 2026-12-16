@@ -1,0 +1,14 @@
+# ThreadSanitizer suppressions for scripts/verify_strict.sh --sanitizers.
+#
+# crossbeam-deque (used by rayon) lets Worker::push write a task slot while Stealer::steal reads
+# the same slot; the stolen value is used only if a later compare-and-swap succeeds. Its own docs
+# on Buffer::write and Buffer::read (crossbeam-deque 0.8.8, src/deque.rs) call this "technically
+# speaking a data race" and use volatile accesses as a deliberate trade-off, which TSan reports.
+# The 4 reports seen on 2026-12-15 were all these two frames. Only they are suppressed; any other
+# race still fails the run.
+race:crossbeam_deque::deque::Buffer<*>::write
+race:crossbeam_deque::deque::Buffer<*>::read
+# The same two functions where they are inlined into Worker::push / Stealer::steal: TSan names
+# the frame by its short name (deque.rs:97 and :107); rayon's JobRef is the only task type.
+race:^write<rayon_core::job::JobRef>$
+race:^read<rayon_core::job::JobRef>$
