@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Builds and runs the benchmark suite for an old and a new build of noodles-bam-par.
 #
-#   bench_cycle.sh build <rev|.>                     build the bench package of a commit (in a git
-#                                                    worktree) or of the working tree (`.`)
+#   bench_cycle.sh build <rev|.>                     build the bench package of a commit, or of HEAD
+#                                                    with the working tree's changes to
+#                                                    noodles-bam-par (`.`)
 #   bench_cycle.sh run <old id> <new id> <round> [--rounds N]
 #                                                    every program: a warm-up run, then ABBA order
 #                                                    (old new new old ...; default 2 rounds)
@@ -12,6 +13,8 @@
 #                                                    instructions:u of one row, old against new
 #   bench_cycle.sh list                              the programs and their arguments
 #
+# Every build is made in the same git worktree, target/bench_src, so that code that is the same
+# in two builds is compiled to the same machine code at the same place (see cmd_build).
 # Builds go to target/bench_bins/<id>/ with build.txt (commit, diff hash, toolchain, flags, lock
 # hash); <id> is the short commit, plus `-d<hash>` for uncommitted changes. Runs go to
 # target/bench_runs/<round>/: <name>_<old|new>_<r>.{txt,tsv,perf}, warmup/<name>.{txt,tsv},
@@ -30,6 +33,8 @@ REL="noodles-bam-par/benchmarks"
 BINS="$ROOT/target/bench_bins"
 RUNS="$ROOT/target/bench_runs"
 BUILD_TARGET="$ROOT/target/bench_build"
+SRC="$ROOT/target/bench_src"
+SRC_TAG="source dir: target/bench_src"
 RUSTFLAGS_BENCH="-C llvm-args=-align-all-functions=6"
 DATA="${BENCH_DATA:-$ROOT/tmp/bench_data}"
 WORK="${BENCH_WORK:-/dev/shm/bench_cycle}"
@@ -85,48 +90,80 @@ tree_hash() {
   } | sha256sum | cut -c1-8)
 }
 
+# Checks out commit $1 in the build worktree $SRC, with nothing else in it.
+prepare_src() {
+  local sha="$1"
+  # $SRC sits inside this repository: without a worktree of its own there, git -C "$SRC" would
+  # act on the main working tree, so check where it points before anything is checked out.
+  if [ "$(git -C "$SRC" rev-parse --show-toplevel 2>/dev/null)" != "$SRC" ]; then
+    [ ! -e "$SRC" ] || die "$SRC exists but is not a git worktree; remove it"
+    # --force: also if a deleted $SRC is still registered (without pruning other worktrees).
+    git worktree add --force --detach "$SRC" "$sha" >/dev/null
+    [ "$(git -C "$SRC" rev-parse --show-toplevel 2>/dev/null)" = "$SRC" ] ||
+      die "could not create the git worktree $SRC"
+  fi
+  git -C "$SRC" checkout --quiet --detach --force "$sha"
+  git -C "$SRC" clean -fdq
+}
+
+# Every build is made in the one worktree $SRC, also for `.`, whose changes are copied there.
+# `benchmarks/` is its own Cargo workspace and its path dependencies lie outside it, so cargo
+# hashes their absolute paths into the metadata of every crate: two builds from different
+# directories differ in every symbol, codegen unit and function order, also where their code is
+# the same, and stock rows read differently (up to 5%, BENCHMARKS.md, "Builds"). The worktree is
+# kept, so cargo recompiles only what changed.
 cmd_build() {
-  local rev="${1:?usage: bench_cycle.sh build <rev|.>}" sha id src wt=""
+  local rev="${1:?usage: bench_cycle.sh build <rev|.>}" sha id
   load_env
   if [ "$rev" = "." ]; then
+    [ -z "$(git status --porcelain --untracked-files=no -- . ':(exclude)noodles-bam-par')" ] ||
+      die "uncommitted changes outside noodles-bam-par would not be built; commit or stash them"
     sha=$(git rev-parse HEAD)
     id=${sha:0:12}
     if [ -n "$(git status --porcelain -- noodles-bam-par ':(exclude)noodles-bam-par/benchmarks/history.csv')" ]; then
       id="$id-d$(tree_hash)"
     fi
-    src="$ROOT"
   else
     sha=$(git rev-parse --verify "$rev^{commit}") || die "no such commit: $rev"
     id=${sha:0:12}
     git cat-file -e "$sha:$REL/Cargo.toml" 2>/dev/null ||
       die "$rev has no $REL (commits before it use tmp/fair_12t_bench and tmp/c8_bench_all.sh)"
-    wt="$ROOT/target/bench_worktrees/$id"
-    [ -d "$wt" ] || git worktree add --detach "$wt" "$sha" >/dev/null
-    src="$wt"
   fi
   local out="$BINS/$id"
   if [ -f "$out/build.txt" ]; then
-    echo "$id (already built: $out)"
-    [ -z "$wt" ] || git worktree remove --force "$wt"
-    return
+    if grep -qxF "$SRC_TAG" "$out/build.txt"; then
+      echo "$id (already built: $out)"
+      return
+    fi
+    echo "bench_cycle: rebuilding $id in $SRC (its build was made in another directory)" >&2
+  fi
+  prepare_src "$sha"
+  if [ "$rev" = "." ]; then
+    # The same changes that tree_hash hashes: the diff to HEAD and the untracked files.
+    if ! git diff --quiet HEAD -- noodles-bam-par ':(exclude)noodles-bam-par/benchmarks/history.csv'; then
+      git diff HEAD --binary -- noodles-bam-par ':(exclude)noodles-bam-par/benchmarks/history.csv' |
+        git -C "$SRC" apply
+    fi
+    git ls-files -z --others --exclude-standard -- noodles-bam-par |
+      tar -C "$ROOT" --null -T - -cf - | tar -C "$SRC" -xf -
   fi
   mkdir -p "$out"
   CARGO_TARGET_DIR="$BUILD_TARGET" RUSTFLAGS="$RUSTFLAGS_BENCH" \
-    cargo build --release --locked --manifest-path "$src/$REL/Cargo.toml" >&2
+    cargo build --release --locked --manifest-path "$SRC/$REL/Cargo.toml" >&2
   for b in $ALL_BINS; do cp "$BUILD_TARGET/release/$b" "$out/"; done
   {
     echo "id: $id"
     echo "commit: $sha"
-    echo "source: $([ "$rev" = "." ] && echo "working tree" || echo "worktree of $rev")"
+    echo "source: $([ "$rev" = "." ] && echo "working tree" || echo "commit $rev")"
+    echo "$SRC_TAG"
     echo "uncommitted diff hash: $([ "$rev" = "." ] && tree_hash || echo none)"
     echo "rustc: $(rustc -V)"
     echo "cargo: $(cargo -V)"
     echo "RUSTFLAGS: $RUSTFLAGS_BENCH"
     echo "features: default"
-    echo "Cargo.lock sha256: $(sha256sum "$src/$REL/Cargo.lock" | cut -c1-16)"
+    echo "Cargo.lock sha256: $(sha256sum "$SRC/$REL/Cargo.lock" | cut -c1-16)"
     echo "built: $(date -Is)"
   } > "$out/build.txt"
-  [ -z "$wt" ] || git worktree remove --force "$wt"
   echo "$id"
 }
 

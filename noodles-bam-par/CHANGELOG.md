@@ -39,8 +39,10 @@
     on a failed run, NaN, a missing row or a changed result. Each row now samples for at least
     1.5 s. `write_bench` measures `recompress(true)` again (its rows were NaN).
     `scripts/verify_strict.sh` gains `--miri` and `--benches`, and TSan runs with only
-    crossbeam-deque's `Buffer` read and write suppressed. See `BENCHMARKS.md`, How benchmarks
-    are run and compared.
+    crossbeam-deque's `Buffer` read and write suppressed. Both sides are built in one
+    directory, `target/bench_src`, so that code that is the same compiles to the same binary
+    (built in two directories, every crate's code was placed differently). See
+    `BENCHMARKS.md`, How benchmarks are run and compared.
 
   * bam-par: `read_record(&mut bam::Record) -> io::Result<usize>` and
     `read_raw_record(&mut RawRecord) -> io::Result<usize>` on `StreamReader`,

@@ -59,11 +59,27 @@ $benchmarks/bench_compare.py compare target/bench_runs/<round> --with target/ben
 $benchmarks/bench_compare.py record target/bench_runs/<round> --round <id>
 ```
 
-- **Builds.** Each side is built from its commit in a git worktree, or from the working tree
-  with a hash of the uncommitted changes, in release with
-  `RUSTFLAGS="-C llvm-args=-align-all-functions=6"`, into `target/bench_bins/<id>/`.
-  `build.txt` there records the commit, the diff hash, the toolchain, the flags and the hash of
-  `benchmarks/Cargo.lock` (committed, so rust-htslib and hts-sys are pinned).
+- **Builds.** Both sides are built in one git worktree, `target/bench_src`, checked out at the
+  side's commit; for `.`, HEAD plus the working tree's uncommitted changes to `noodles-bam-par`
+  (with a hash of them in the id; the build stops if files outside `noodles-bam-par` have
+  uncommitted changes). Release, `RUSTFLAGS="-C llvm-args=-align-all-functions=6"`, into
+  `target/bench_bins/<id>/`. `build.txt` there records the commit, the source directory, the diff
+  hash, the toolchain, the flags and the hash of `benchmarks/Cargo.lock` (committed, so
+  rust-htslib and hts-sys are pinned). One directory for every build matters: `benchmarks/` is
+  its own workspace and its path dependencies lie outside it, so cargo hashes their absolute
+  paths into every crate's metadata, and two builds from different directories differ in every
+  symbol, codegen unit and function order, also where their code is the same. Until round 9 the
+  old side was built in `target/bench_worktrees/<id>` and the new side in the repository root:
+  the same code (`590622c92`) built both ways gave different binaries, and `io_api_bench` rows
+  run alone (7 passes, 4 runs each) read up to 5% apart (`io::IndexedReader` 10 x 5 Mbp query
+  268.4-273.1 against 278.9-292.3 ms; `io::Reader` 10 x 5 Mbp 267.0-272.3 against 272.7-287.8,
+  1 x 64 Mbp 479.4-486.5 against 489.1-524.2). Since then the same code builds to the same
+  binaries: `build 590622c92`, `build 7b54ed770` (other code, so the crate is compiled again),
+  then `build .` at `cc1f0bfb9` (the same crate code as `590622c92`) gave 21 byte-identical
+  binaries for the first and the last build, all three with one `noodles_bam` symbol hash. A
+  build directory made the old way is rebuilt when its id is built again. This removes only the
+  difference that the directory made; a change still moves the code placed after it
+  (`TODO.md`, Benchmarks).
 - **Runs.** The 18 program runs of the earlier full runs (17 programs; `depth_cap_bench` runs on
   chr20 and on the deep sites), with the same inputs and arguments, 12 threads on both sides,
   CRC32 on. Each program runs once as a discarded warm-up (as hyperfine's `--warmup`), then
@@ -952,7 +968,9 @@ higher (10 x 5 Mbp 338.7-346.4 to 360.1-361.1 ms, 1 x 64 Mbp 461.7-466.3 to 487.
 code is the same in both builds, the instruction count of the 1 x 64 Mbp row is the same
 (1.368e+11 against 1.367e+11, `bench_cycle.sh instr`, `target/bench_runs/instr_20261217_102009`),
 and they read higher in the new binary also when they run alone in the process (466.4-471.1 against
-499.4-502.6 ms): a difference of the binary's layout, not of the code. `multi_mid_bench`, 28 BAMs
+499.4-502.6 ms): a difference of the binary's layout, not of the code. (The old side was built in a
+git worktree and the new side in the repository root, which alone places every crate's code
+differently; round 9 found this and builds both sides in one directory since, see Builds.) `multi_mid_bench`, 28 BAMs
 (6008.4-6105.3 to 5873.8-5934.3 ms), and `write_bench`'s stock reader + writer pipe at level 1
 (1502.0-1557.7 to 1479.0-1624.2 ms) do not read through `bgzf::Reader` either.
 
