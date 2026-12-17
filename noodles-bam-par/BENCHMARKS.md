@@ -78,12 +78,39 @@ $benchmarks/bench_compare.py record target/bench_runs/<round> --round <id>
   then `build .` at `cc1f0bfb9` (the same crate code as `590622c92`) gave 21 byte-identical
   binaries for the first and the last build, all three with one `noodles_bam` symbol hash. A
   build directory made the old way is rebuilt when its id is built again. This removes only the
-  difference that the directory made; a change still moves the code placed after it
-  (`TODO.md`, Benchmarks).
+  difference that the directory made; a change still moves the code placed after it, which the
+  layouts below average out.
+- **Layouts.** A code change also moves every function placed after it, so one build is one
+  random draw of the code layout, and the layout alone moves a row by up to 11%. The same code
+  (`cc1f0bfb9`), `io_api_bench`'s 17 rows of the whole-file, 10 x 5 Mbp and 1 x 64 Mbp light
+  sections, 5 link orders (the plain link and 4 seeds), 2 runs each in the order
+  U s1 s2 s3 s4 s4 s3 s2 s1 U (`tmp/r6/r10_spread.txt`):
+
+  | Row | Means of the 5 layouts (ms) | Across layouts | Within one |
+  |---|---|---:|---:|
+  | `io::IndexedReader` 1 x 64 Mbp `query().records()` | 466.1 493.0 488.0 482.6 522.0 | 11.4% | 2.7% |
+  | stock 12 threads 10 x 5 Mbp `query().records()` | 354.0 343.9 371.1 348.0 347.0 | 7.7% | 2.1% |
+  | `io::IndexedReader` 10 x 5 Mbp `query().records()` | 264.4 280.5 271.8 272.3 284.1 | 7.2% | 2.7% |
+  | `io::IndexedReader` whole file `records()` | 298.2 303.0 308.1 316.0 310.8 | 5.8% | 1.0% |
+
+  Over all 17 rows: 0.7-11.4% across layouts, 0.9-4.0% within one (range of the layout means,
+  and the mean difference of a layout's two runs). A band made from runs of one layout leaves this
+  spread out, so the same code in two layouts can pass as moved. So every build also links its
+  17 timed programs in 12 other function orders (`layout<k>/`, lld
+  `--shuffle-sections=.text*=<k>`, the same objects relinked by `cargo rustc` with only that
+  link argument; about 4 min and 1.1 GB per build), and every timed run uses its own (setup
+  randomization: Mytkowicz et al., "Producing wrong data without doing anything obviously
+  wrong", ASPLOS 2009; Stabilizer, Curtsinger and Berger, ASPLOS 2013). The plain link in
+  `<id>/` stays for the warm-up runs, `bench_cycle.sh instr` (instruction counts do not depend on
+  the layout) and profiling. Heap, stack and data-section placement are not randomized (ASLR
+  already moves heap and stack from run to run).
 - **Runs.** The 18 program runs of the earlier full runs (17 programs; `depth_cap_bench` runs on
   chr20 and on the deep sites), with the same inputs and arguments, 12 threads on both sides,
   CRC32 on. Each program runs once as a discarded warm-up (as hyperfine's `--warmup`), then
-  old, new, new, old (ABBA, two rounds) before the next program starts. The runs compared sit
+  old, new, new, old (ABBA, two rounds) before the next program starts. Round r runs the old
+  build's layout 2r-1 and the new build's layout 2r; a rerun continues with the next seeds
+  (`--layout-offset 2`, which `compare` prints), so the two sides never share a link order, also
+  in an A/A run of one build. The runs compared sit
   within minutes of each other, so a steady drift of the machine cancels out, and the warm-up
   takes the slow first run after another program (see the validation below). Each program run
   is one process under `perf stat -e instructions:u`.
@@ -101,7 +128,9 @@ $benchmarks/bench_compare.py record target/bench_runs/<round> --round <id>
 - **Noise band.** Each row gets its own band, from the spread of its run medians within one
   build (1.4826 times the median absolute deviation of the log medians), pooled over the round
   and the earlier rounds in `benchmarks/history.csv`, and shrunk towards the typical spread of
-  the program's rows. This is the approach of rustc-perf, whose significance threshold comes from
+  the program's rows. The runs of one build are of different layouts, so the band includes the
+  layout spread; only history rounds with layouts (`history.csv` column `layout`, the run's seed)
+  are pooled into it, as runs of one layout spread less. This is the approach of rustc-perf, whose significance threshold comes from
   each benchmark's own history, rather than one threshold for all rows.
 - **Paired control.** The stock noodles and rust-htslib rows of the same section and run are the
   control: the row is also compared after dividing by them. A control is used only for rows
@@ -194,6 +223,29 @@ their programs, not only the flagged ones.
 
 So the method finds the known changes. On the old run style it still calls a few rows moved that
 the change cannot reach; the A/A runs of the new driver had none.
+
+**A/A with layouts (round 10).** Build `4ebe7d9986ac` against itself, every run in its own link
+order: old seeds 1 and 3, new 2 and 4, the rerun 5-12 (`--layout-offset 2`). Runs in
+`target/bench_runs/{aa-layouts,aa-layouts-rerun}/`; recorded as `aa-layouts-2026-12-17`, the
+first round of `history.csv` with layouts (it had none to pool, so its bands come from the
+round itself).
+
+| | One layout per side (second A/A run) | With layouts |
+|---|---|---|
+| First pass: rerun (past the moved test) / 382 rows | 15 (1) | 11 (3) |
+| After the rerun | 0 moved, 13 noise, 2 unresolved | 1 moved, 8 noise, 2 unresolved |
+| Planted +3% / +5% / +10%: rows flagged | 141 (37%) / 239 (63%) / 352 (92%) | 108 (28%) / 216 (56%) / 338 (88%) |
+
+- Moved, falsely: `fast_api_bench` 10 x 5 Mbp light, stock 12-thread `query().records()` (a
+  control row), -2.4% against a 3-sigma band of 2.3% (the rerun alone -2.2% against 2.0%): old
+  357.6 360.6 357.4 358.4 343.2 360.4, new 348.5 348.5 345.4 347.2 353.1 342.5 ms. The band's
+  sigma is a median absolute deviation, which leaves out the run at 343.2 ms, while the change
+  is a mean, which counts it. With layouts such a run is one of the layouts, not a disturbance,
+  so for a mean the band can be too narrow (`TODO.md`, Benchmarks).
+- Unresolved: `chunk_sweep` 30 x 1 Mbp, 1024 KiB `par_depth` (+2.2%, band 2.6%) and
+  `stream_bench` stock `MultithreadedReader`, File (-2.0%, band 2.6%).
+- The bands widened most for `trait_route` (median 3-sigma band 19%, from 7-8%), whose rows
+  spread most across layouts.
 
 ## Current state
 

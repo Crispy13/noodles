@@ -22,7 +22,9 @@ Method:
 * Noise bands per row: max(2%, k sigma sqrt(1/n_old + 1/n_new)) with k = 2 (screen) and k = 3
   (moved), sigma being the robust spread (1.4826 MAD) of the log run-medians within one build of
   one round, pooled over this round and the history, and shrunk towards the program's typical
-  sigma (4 pseudo-observations).
+  sigma (4 pseudo-observations). In a round with layouts (meta.json `layouts`: each run linked in
+  its own function order) the runs of one build spread over layouts too, and only history
+  rounds with layouts are pooled (`record` writes each run's layout seed).
 * Paired control: a row is also compared after subtracting, per run, the mean log median of the
   control rows (stock / htslib, per controls.json) of the same section. The control is used only
   for rows where it lowers the noise (normalised sigma below raw sigma).
@@ -59,7 +61,8 @@ from collections import defaultdict
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_HISTORY = os.path.join(HERE, "history.csv")
 DEFAULT_CONTROLS = os.path.join(HERE, "controls.json")
-HISTORY_COLS = ["round", "commit", "build", "program", "section", "label", "run", "median_ms", "instructions"]
+HISTORY_COLS = ["round", "commit", "build", "program", "section", "label", "run", "median_ms", "instructions",
+                "layout"]
 MIN_BAND = 0.02  # 2%
 K_SIGMA = 3.0  # moved
 K_SCREEN = 2.0  # below this: noise
@@ -369,11 +372,20 @@ def load_history(path):
         return list(csv.DictReader(f))
 
 
-def history_sigma(sig, hist, controls):
-    """Adds the history's within-build groups (one group per round and build)."""
+def has_layouts(meta):
+    """Whether the round ran each run with its own link order (bench_cycle.sh layouts)."""
+    return bool(meta.get("layouts"))
+
+
+def history_sigma(sig, hist, controls, layouts=False):
+    """Adds the history's within-build groups (one group per round and build). For a round with
+    layouts only history rounds with layouts count: within one layout the runs spread much less
+    than across layouts, and pooling them would narrow the band below the layout spread."""
     runs = defaultdict(lambda: defaultdict(dict))  # (round, build, program) -> run -> {(sec,label): med}
     for h in hist:
         if not h["median_ms"] or h["section"].startswith("#"):
+            continue
+        if layouts and not h.get("layout"):
             continue
         runs[(h["round"], h["build"], h["program"])][h["run"]][(h["section"], h["label"])] = float(h["median_ms"])
     for (rnd, build, prog), by_run in runs.items():
@@ -471,7 +483,7 @@ def compare(args):
 
     sig = Sigma()
     if not args.legacy:
-        history_sigma(sig, load_history(args.history), controls)
+        history_sigma(sig, load_history(args.history), controls, has_layouts(read_meta(args.dir)))
     pool = [load_dir(d, True, []) for d in (args.legacy_pool or [])] if args.legacy else []
     for dd in data + pool:
         for name, sides in dd.items():
@@ -583,7 +595,13 @@ def compare(args):
         ids = [meta.get(s, {}).get("build", f"<{s} id>") for s in ("old", "new")]
         rnd = os.path.basename(os.path.normpath(args.dir))
         print(f"\n{'rows still to rerun' if rerun else 'rerun'} (with their sections' control rows):")
-        print(f"  bench_cycle.sh rerun {ids[0]} {ids[1]} {rnd}-rerun"
+        # The rerun continues the layout seeds after those of the rounds compared so far.
+        offset = ""
+        if has_layouts(meta):
+            done = sum(read_meta(d).get("rounds", 0) + read_meta(d).get("layout_offset", 0) * (i == 0)
+                       for i, d in enumerate(dirs))
+            offset = f" --layout-offset {done}"
+        print(f"  bench_cycle.sh rerun {ids[0]} {ids[1]} {rnd}-rerun{offset}"
               + "".join(f" \\\n    --rows {shlex.quote(n + ':' + row_regex(k))}" for n, k in sorted(to_rerun.items())))
     return 2 if errors else 0
 
@@ -591,6 +609,24 @@ def compare(args):
 # ---------------------------------------------------------------------------------------------
 # history
 # ---------------------------------------------------------------------------------------------
+
+def migrate_history(path):
+    """Rewrites a history written before a column was added, with the new columns empty."""
+    if not path or not os.path.exists(path):
+        return
+    with open(path, newline="") as f:
+        rows = list(csv.reader(f))
+    if not rows or rows[0] == HISTORY_COLS:
+        return
+    head = rows[0]
+    if head != HISTORY_COLS[: len(head)]:
+        raise SystemExit(f"{path}: unexpected columns {head}")
+    pad = [""] * (len(HISTORY_COLS) - len(head))
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f, lineterminator="\n")
+        w.writerow(HISTORY_COLS)
+        w.writerows(r + pad for r in rows[1:])
+
 
 def record(args):
     errors = []
@@ -606,6 +642,8 @@ def record(args):
     if any(h["round"] == args.round for h in hist):
         print(f"round {args.round} is already in {args.history}")
         return 2
+    migrate_history(args.history)
+    lay = meta.get("layouts") or {}
     new = not os.path.exists(args.history)
     with open(args.history, "a", newline="") as f:
         w = csv.writer(f, lineterminator="\n")
@@ -617,15 +655,17 @@ def record(args):
                 b = meta.get(side, {})
                 for r in sorted(rs, key=lambda r: r.round):
                     run_id = f"{side}{r.round}"
+                    seeds = lay.get(side) or []
+                    seed = str(seeds[r.round - 1]) if r.round <= len(seeds) else ""
                     for key in r.order:
                         m, _, cnt = r.rows[key]
                         if cnt > 0:
                             w.writerow([args.round, b.get("sha", ""), b.get("build", side), name, key[0], key[1],
-                                        run_id, f"{m:.4g}", ""])
+                                        run_id, f"{m:.4g}", "", seed])
                             n += 1
                     if r.instructions:
                         w.writerow([args.round, b.get("sha", ""), b.get("build", side), name, "#perf",
-                                    "instructions:u", run_id, "", r.instructions])
+                                    "instructions:u", run_id, "", r.instructions, seed])
     print(f"appended {n} rows of round {args.round} to {args.history}")
     return 0
 
@@ -640,7 +680,7 @@ def planted(args):
     data = load_dir(args.dir, args.legacy, errors)
     sig = Sigma()
     if not args.legacy:
-        history_sigma(sig, load_history(args.history), controls)
+        history_sigma(sig, load_history(args.history), controls, has_layouts(read_meta(args.dir)))
     for name, sides in data.items():
         pats = control_patterns(controls, name)
         for side, rs in sides.items():
@@ -704,10 +744,16 @@ def self_test(_args):
         json.dump(controls, f)
 
     def write_round(d, scale=None, nan=None, drop=None, check=None, partial=False, fail=None, sigma=0.005,
-                    drift_sigma=0.02, rounds=2, only=None):
+                    drift_sigma=0.02, rounds=2, only=None, layout_sigma=0.0, layouts=False, layout_offset=0):
         os.makedirs(d, exist_ok=True)
         # Each scenario its own fixed seed, so adding one doesn't change the others' noise.
         rng.seed(os.path.basename(d))
+        if layouts:
+            # As bench_cycle.sh writes it: each run its own link order, old odd seeds, new even.
+            g = range(layout_offset + 1, layout_offset + rounds + 1)
+            with open(os.path.join(d, "meta.json"), "w") as f:
+                json.dump({"rounds": rounds, "layout_offset": layout_offset,
+                           "layouts": {"old": [2 * x - 1 for x in g], "new": [2 * x for x in g]}}, f)
         for side in ("old", "new"):
             for r in range(1, rounds + 1):
                 rows = ["program\tsection\tlabel\tn\tmedian_ms\tcheck\ttimes_ms"]
@@ -718,6 +764,9 @@ def self_test(_args):
                     if side == "new" and drop and (s, l) == drop and r == 2:
                         continue
                     v = m * math.exp(drift + rng.gauss(0, sigma))
+                    if layout_sigma:
+                        # The link order of this run: a fixed shift per row and run, not shared.
+                        v *= math.exp(rng.gauss(0, layout_sigma))
                     if side == "new" and scale and (s, l) in scale:
                         v *= scale[(s, l)]
                     if side == "new" and nan and (s, l) == nan:
@@ -883,6 +932,57 @@ def self_test(_args):
                        "  [A-par] par (2000 tasks) :     11.8 ms | 1.61x vs best hts\n")
     vals = sorted(rows.values())
     expect("legacy rows: timings only (no ranges, ratios or counts)", vals == [11.8, 102.3, 305.7], str(rows))
+
+    # Code layouts. Each run of a round with layouts has its own link order, which moves each row
+    # by its own amount (here 4 times the spread within one layout). The history holds five
+    # rounds of one layout per build and five with layouts.
+    calm_hist = os.path.join(base, "history_layouts.csv")
+    for i in range(5):
+        d = os.path.join(base, f"hist_one_layout{i}")
+        write_round(d, drift_sigma=calm)
+        run(["record", d, "--round", f"one{i}", "--history", calm_hist])
+        d = os.path.join(base, f"hist_layouts{i}")
+        write_round(d, drift_sigma=calm, layout_sigma=0.02, layouts=True)
+        run(["record", d, "--round", f"lay{i}", "--history", calm_hist])
+    with open(calm_hist, newline="") as f:
+        rows_l = list(csv.DictReader(f))
+    expect("record writes each run's layout; rounds of one layout get none",
+           rows_l and "layout" in rows_l[0]
+           and all(h["layout"] for h in rows_l if h["round"].startswith("lay"))
+           and not any(h["layout"] for h in rows_l if h["round"].startswith("one"))
+           and {h["layout"] for h in rows_l if h["round"] == "lay0" and h["run"] == "new2"} == {"4"},
+           str(rows_l[:1]))
+    d = os.path.join(base, "aa_layouts")
+    write_round(d, drift_sigma=calm, layout_sigma=0.02, layouts=True)
+    rc, out = run(["compare", d, "--history", calm_hist, "--controls", cpath])
+    oc = outcomes(out)
+    past = [k for k, (_, p) in oc.items() if p]
+    flagged = [k for k, (o, _) in oc.items() if o != "noise"]
+    # By chance, 82 rows give about 4 rows past 2 sigma and 0.2 past 3 sigma. Pooling the history
+    # of one layout (the band without the layout spread) flagged 23 and put 12 past the moved test.
+    expect("A/A with layouts: the band includes the layout spread (history of one layout not pooled), "
+           "at most 8 rows flagged and 1 past the moved test",
+           rc == 0 and len(flagged) <= 8 and len(past) <= 1, out)
+
+    d = os.path.join(base, "planted_layouts")
+    write_round(d, scale=planted10, drift_sigma=calm, layouts=True)
+    rc, out = run(["compare", d, "--history", calm_hist, "--controls", cpath])
+    expect("the rerun command of a round with layouts continues its seeds (--layout-offset 2)",
+           "bench_cycle.sh rerun <old id> <new id> planted_layouts-rerun --layout-offset 2" in out, out)
+
+    old_hist = os.path.join(base, "history_old_format.csv")
+    with open(old_hist, "w", newline="") as f:
+        f.write("round,commit,build,program,section,label,run,median_ms,instructions\n"
+                "old,abc,abc,prog,sec A,ours row 0,old1,20.1,\n"
+                "old,abc,abc,prog,#perf,instructions:u,old1,,12345\n")
+    rc, out = run(["record", os.path.join(base, "hist_layouts0"), "--round", "next", "--history", old_hist])
+    with open(old_hist, newline="") as f:
+        rows_o = list(csv.DictReader(f))
+    expect("record adds the layout column to an older history and keeps its rows",
+           rc == 0 and rows_o and list(rows_o[0]) == HISTORY_COLS
+           and [(h["round"], h["label"], h["median_ms"], h["instructions"], h.get("layout")) for h in rows_o[:2]]
+           == [("old", "ours row 0", "20.1", "", ""), ("old", "instructions:u", "", "12345", "")]
+           and all(h.get("layout") for h in rows_o[2:]) and len(rows_o) > 2, out + str(rows_o[:3]))
 
     shutil.rmtree(base)
     print("self-test " + ("passed" if ok else "FAILED"))

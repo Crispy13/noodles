@@ -8,13 +8,16 @@
 #                                                    every program: a warm-up run, then ABBA order
 #                                                    (old new new old ...; default 2 rounds)
 #   bench_cycle.sh rerun <old id> <new id> <round> --rows <name>:<regex> [--rows ...] [--rounds N]
-#                                                    only these rows (BENCH_FILTER), default 4 rounds
+#                        [--layout-offset K]         only these rows (BENCH_FILTER), default 4 rounds
 #   bench_cycle.sh instr <old id> <new id> <name>:<regex> [--times N]
 #                                                    instructions:u of one row, old against new
 #   bench_cycle.sh list                              the programs and their arguments
 #
 # Every build is made in the same git worktree, target/bench_src, so that code that is the same
-# in two builds is compiled to the same machine code at the same place (see cmd_build).
+# in two builds is compiled to the same machine code at the same place (see cmd_build). Each build
+# also links its timed programs in BENCH_LAYOUTS other function orders (layout<k>/), and every
+# timed run uses its own: round r runs the old build's layout 2g-1 and the new build's layout 2g,
+# g = r + the layout offset (0 for run, 2 for rerun), so each side is averaged over layouts.
 # Builds go to target/bench_bins/<id>/ with build.txt (commit, diff hash, toolchain, flags, lock
 # hash); <id> is the short commit, plus `-d<hash>` for uncommitted changes. Runs go to
 # target/bench_runs/<round>/: <name>_<old|new>_<r>.{txt,tsv,perf}, warmup/<name>.{txt,tsv},
@@ -25,7 +28,8 @@
 # Environment: BENCH_DATA (inputs, default tmp/bench_data), BENCH_WORK (scratch for written BAMs,
 # default /dev/shm/bench_cycle, a RAM disk as in earlier rounds), BENCH_ENV (sourced before
 # building and running, default tmp/env.sh: conda's libclang for rust-htslib's bindgen),
-# BENCH_TIMEOUT (seconds per program run, default 1800).
+# BENCH_TIMEOUT (seconds per program run, default 1800), BENCH_LAYOUTS (link orders per build,
+# default 12: the 2 rounds of a run and the 4 of its rerun, two sides each).
 set -euo pipefail
 
 ROOT="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
@@ -35,6 +39,8 @@ RUNS="$ROOT/target/bench_runs"
 BUILD_TARGET="$ROOT/target/bench_build"
 SRC="$ROOT/target/bench_src"
 SRC_TAG="source dir: target/bench_src"
+LAYOUTS="${BENCH_LAYOUTS:-12}"
+LAYOUT_ARG="-Wl,--shuffle-sections=.text*="
 RUSTFLAGS_BENCH="-C llvm-args=-align-all-functions=6"
 DATA="${BENCH_DATA:-$ROOT/tmp/bench_data}"
 WORK="${BENCH_WORK:-/dev/shm/bench_cycle}"
@@ -78,6 +84,9 @@ write|write_bench|$B $W 12 5
 bamio|bam_io_bench|$B $W 12 3
 EOF
 }
+
+# The binaries that runs time (each once).
+program_bins() { programs | cut -d'|' -f2 | sort -u; }
 
 ALL_BINS="fast_api_bench io_api_bench trait_route region_bench ergo_bench chunk_sweep one_mbp_bench pull_bench stream_bench batched_pileup_bench depth_cap_bench multi_bam_panel_bench multi_mid_bench csi_bench longread_bench write_bench bam_io_bench gen_longread gen_deep_sites htslib_admission_diff htslib_oracle_diff"
 
@@ -131,11 +140,13 @@ cmd_build() {
   fi
   local out="$BINS/$id"
   if [ -f "$out/build.txt" ]; then
-    if grep -qxF "$SRC_TAG" "$out/build.txt"; then
+    local have
+    have=$(sed -n 's/^layouts: \([0-9]*\).*/\1/p' "$out/build.txt")
+    if grep -qxF "$SRC_TAG" "$out/build.txt" && [ "${have:-0}" -ge "$LAYOUTS" ]; then
       echo "$id (already built: $out)"
       return
     fi
-    echo "bench_cycle: rebuilding $id in $SRC (its build was made in another directory)" >&2
+    echo "bench_cycle: rebuilding $id (made in another directory or with fewer than $LAYOUTS layouts)" >&2
   fi
   prepare_src "$sha"
   if [ "$rev" = "." ]; then
@@ -151,6 +162,21 @@ cmd_build() {
   CARGO_TARGET_DIR="$BUILD_TARGET" RUSTFLAGS="$RUSTFLAGS_BENCH" \
     cargo build --release --locked --manifest-path "$SRC/$REL/Cargo.toml" >&2
   for b in $ALL_BINS; do cp "$BUILD_TARGET/release/$b" "$out/"; done
+  # Layouts: the same objects linked again with lld's seeded shuffle of the function sections
+  # (setup randomization: a change moves the functions placed after it, by up to 11% on a row, so
+  # one link order per side is one random draw). `cargo rustc` relinks one program without
+  # compiling the libraries again.
+  rm -rf "${out:?}"/layout*
+  local k b
+  for k in $(seq "$LAYOUTS"); do
+    mkdir -p "$out/layout$k"
+    for b in $(program_bins); do
+      CARGO_TARGET_DIR="$BUILD_TARGET" RUSTFLAGS="$RUSTFLAGS_BENCH" \
+        cargo rustc --quiet --release --locked --manifest-path "$SRC/$REL/Cargo.toml" --bin "$b" \
+        -- -C "link-arg=$LAYOUT_ARG$k" >&2
+      cp "$BUILD_TARGET/release/$b" "$out/layout$k/"
+    done
+  done
   {
     echo "id: $id"
     echo "commit: $sha"
@@ -160,6 +186,7 @@ cmd_build() {
     echo "rustc: $(rustc -V)"
     echo "cargo: $(cargo -V)"
     echo "RUSTFLAGS: $RUSTFLAGS_BENCH"
+    echo "layouts: $LAYOUTS (layout<k>/: the timed programs linked with $LAYOUT_ARG<k>)"
     echo "features: default"
     echo "Cargo.lock sha256: $(sha256sum "$SRC/$REL/Cargo.lock" | cut -c1-16)"
     echo "built: $(date -Is)"
@@ -218,38 +245,49 @@ warm_up() {
 }
 
 write_meta() {
-  local o="$1" old="$2" new="$3" rounds="$4" filter="$5"
-  python3 - "$o/meta.json" "$BINS/$old/build.txt" "$BINS/$new/build.txt" "$rounds" "$filter" <<'EOF'
+  local o="$1" old="$2" new="$3" rounds="$4" filter="$5" offset="$6"
+  python3 - "$o/meta.json" "$BINS/$old/build.txt" "$BINS/$new/build.txt" "$rounds" "$filter" "$offset" <<'EOF'
 import json, os, platform, sys
 def rec(p):
     d = dict(l.split(": ", 1) for l in open(p).read().strip().split("\n"))
     return {"build": d["id"], "sha": d["commit"], "record": d}
-out, old, new, rounds, flt = sys.argv[1:]
+out, old, new, rounds, flt, offset = sys.argv[1:]
+g = range(int(offset) + 1, int(offset) + int(rounds) + 1)
 json.dump({"old": rec(old), "new": rec(new), "rounds": int(rounds), "order": "warm-up, then ABBA per program",
-           "filter": flt or None, "cpus": os.cpu_count(), "kernel": platform.release()},
+           "filter": flt or None, "layout_offset": int(offset),
+           "layouts": {"old": [2 * x - 1 for x in g], "new": [2 * x for x in g]},
+           "cpus": os.cpu_count(), "kernel": platform.release()},
           open(out, "w"), indent=1)
 EOF
 }
 
 cmd_run() {
   local old="${1:?old build id}" new="${2:?new build id}" round="${3:?round name}"; shift 3
-  local rounds=2 rows=() rerun=0
+  local rounds=2 rows=() rerun=0 offset=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --rounds) rounds="$2"; shift 2 ;;
       --rows) rows+=("$2"); shift 2 ;;
       --rerun) rerun=1; shift ;;
+      --layout-offset) offset="$2"; shift 2 ;;
       *) die "unknown argument $1" ;;
     esac
   done
   [ -f "$BINS/$old/build.txt" ] || die "no build $old (bench_cycle.sh build <rev>)"
   [ -f "$BINS/$new/build.txt" ] || die "no build $new (bench_cycle.sh build <rev>)"
   [ "$rerun" = 0 ] || [ ${#rows[@]} -gt 0 ] || die "rerun needs --rows <name>:<regex>"
+  # A rerun continues the seeds after those of the first two rounds, so its runs are new layouts.
+  [ -n "$offset" ] || offset=$((2 * rerun))
+  local top=$((2 * (rounds + offset))) b
+  for b in "$old" "$new"; do
+    [ -d "$BINS/$b/layout$top" ] ||
+      die "build $b has fewer than $top layouts (BENCH_LAYOUTS=$top bench_cycle.sh build <rev>)"
+  done
   load_env
   local o="$RUNS/$round"
   mkdir -p "$o"
   prepare_inputs "$BINS/$new"
-  write_meta "$o" "$old" "$new" "$rounds" "$([ "$rerun" = 1 ] && printf '%s ' "${rows[@]}")"
+  write_meta "$o" "$old" "$new" "$rounds" "$([ "$rerun" = 1 ] && printf '%s ' "${rows[@]}")" "$offset"
   # ABBA per program (old new new old for 2 rounds): the runs of one program sit next to each
   # other, so a drift of the machine over the whole round (seen in the first A/A run: the last
   # set 2-6% faster than the first) neither adds to a row's noise nor, being linear over the
@@ -272,7 +310,8 @@ cmd_run() {
     for r in $(seq "$rounds"); do
       local order="old new"; [ $((r % 2)) = 0 ] && order="new old"
       for side in $order; do
-        local dir="$BINS/$old"; [ "$side" = new ] && dir="$BINS/$new"
+        local g=$((r + offset)) dir
+        if [ "$side" = old ]; then dir="$BINS/$old/layout$((2 * g - 1))"; else dir="$BINS/$new/layout$((2 * g))"; fi
         run_one "$o" "$n" "$side" "$r" "$dir" "$bin" "$args" "$filter"
       done
     done
