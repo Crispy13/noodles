@@ -21495,3 +21495,4 @@ mod depth_per_region;
 mod multi_sites_plan;
 mod record_decoder;
 mod sites_plan;
+mod stream_defaults;

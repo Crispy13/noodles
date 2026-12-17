@@ -38,6 +38,7 @@ commit `5fe581b32` has them.
   - [Upstream merge (`2a8298d79`): stock noodles-bgzf readers and writers](#upstream-merge-2a8298d79-stock-noodles-bgzf-readers-and-writers)
   - [The record decoder reads the payload in place](#the-record-decoder-reads-the-payload-in-place)
   - [Each BGZF batch is inflated on one pool thread](#each-bgzf-batch-is-inflated-on-one-pool-thread)
+  - [`StreamReader` keeps a batch per pool thread in flight](#streamreader-keeps-a-batch-per-pool-thread-in-flight)
 
 ## How benchmarks are run and compared
 
@@ -266,6 +267,9 @@ this crate's rows beyond noise, except one `ergo_bench` row
 The `io::Reader` / `io::IndexedReader` rows of the fast API tables and the `io` API table are from
 the code that inflates each BGZF batch on one pool thread: 4 rounds in `target/bench_runs/r7-rerun/`
 ([Each BGZF batch is inflated on one pool thread](#each-bgzf-batch-is-inflated-on-one-pool-thread)).
+The stream table and the streaming row of `bam_io_bench` are from the code that keeps a
+`StreamReader` batch per pool thread in flight: 4 rounds in `target/bench_runs/r11-rerun/`
+([`StreamReader` keeps a batch per pool thread in flight](#streamreader-keeps-a-batch-per-pool-thread-in-flight)).
 
 ### Where this crate is not faster
 
@@ -278,8 +282,6 @@ the code that inflates each BGZF batch on one pool thread: 4 rounds in `target/b
   2573.0-2677.3 ms, `records()` 2583.2-2658.1 ms). The same work on the workers
   (`par_records()`, `par_fold_records`) takes 107.6-155.4 ms light and 387.0-462.9 ms heavy.
   Noted in `TODO.md`.
-- **`StreamReader`** on a file takes 264.6-278.2 ms against stock 206.5-207.6 ms, and on a pipe
-  323.1-331.5 against 316.1-322.1 ms.
 - **`bam_records().par_bridge()`** takes 2563.79-2705.99 ms on the whole file: rayon's bridge pulls
   one record at a time through a lock. Use `par_records()` or a `par_fold_*` call.
 - **Unindexed long reads**: `par_fold_records` takes 113.7-115.5 ms against stock 96.8-102.2 ms,
@@ -444,13 +446,14 @@ with `par_map_chunks`.
 | owned `bam::Record` on the workers | 142.82 / 149.15 / 148.18 / 143.79 | 284.39 / 292.40 / 296.38 / 291.99 |
 | reused `bam::Record` on the workers | 123.26 / 125.82 / 130.53 / 124.48 | 269.28 / 271.58 / 276.69 / 273.12 |
 
-Streaming from a `Read` with `StreamReader` (`stream_bench`, `tmp/mg/rr/stream_new_{1..4}.txt`,
-4 rounds, median ms of 5, same filter as `pull_bench`):
+Streaming from a `Read` with `StreamReader` (`stream_bench`,
+`target/bench_runs/r11-rerun/stream_new_{1..4}.tsv`, 4 rounds, median ms of 5, same filter as
+`pull_bench`):
 
 | Input | stock `MultithreadedReader` | `StreamReader` |
 |---|---:|---:|
-| File | 207.3 / 206.5 / 207.5 / 207.6 | 266.1 / 264.6 / 278.2 / 272.9 |
-| Pipe | 316.1 / 321.4 / 320.9 / 322.1 | 323.1 / 325.6 / 331.5 / 330.9 |
+| File | 210.4 / 205.6 / 213.1 / 207.3 | 148.1 / 154.8 / 156.4 / 153.3 |
+| Pipe | 380.2 / 375.4 / 383.5 / 375.7 | 263.0 / 268.7 / 266.6 / 263.6 |
 
 Long reads without an index (`longread_bench`, `tmp/bench_data/longread.bam`, 300.9 MiB, 1,128
 records made by `gen_longread`; `tmp/mg/rr/long_new_{1..4}.txt`, 4 rounds, median ms of 5):
@@ -507,7 +510,7 @@ MAPQ >= 20 filter:
 | Run | stock noodles | rust-htslib | `noodles-bam-par` |
 |---|---:|---:|---:|
 | BAM -> BAM, filter + write | 1401.8 / 1436.0 / 1498.8 / 1468.4 | 1522.9 / 1485.3 / 1423.7 / 1474.4 | 950.1 / 949.7 / 958.4 / 990.5 |
-| Streaming read (`StreamReader`) | 240.5 / 237.8 / 212.4 / 226.9 | - | 278.5 / 283.9 / 273.3 / 287.4 |
+| Streaming read (`StreamReader`), from `target/bench_runs/r11-rerun/bamio_new_{1..4}.tsv` | 226.7 / 232.2 / 234.9 / 220.0 | - | 142.0 / 143.3 / 143.9 / 143.4 |
 | Sequence + quality to ASCII (FASTQ-style), `RecordRefExt` `decode_*_into` | 231.7 / 231.5 / 226.5 / 233.4 | - | 119.7 / 125.8 / 118.8 / 118.8 |
 
 `write_bench` (`tmp/mg/rr/write_new_{1..4}.txt`, 4 rounds, median ms of 5), output to `/dev/shm`.
@@ -1037,3 +1040,76 @@ KiB `par_depth` +2.8% and `par_query_fold` +3.0%; `depth_cap_bench` on the deep 
 rerun data was pooled): `batched_pileup_bench` A `par_fetch_regions` (1 bp, gap 256K) -4.6% and (10
 kb, gap 256K) +4.0%, C (10 kb, gap 256K) -3.4%; `depth_cap_bench` on the deep sites, V `hts-persite`
 +7.7%; `depth_cap_bench` A `par-windows-500` +6.7%; `multi_mid_bench` 8 BAMs -3.7%.
+
+### `StreamReader` keeps a batch per pool thread in flight
+
+`StreamReader` reads the compressed blocks on the calling thread and hands them to the pool in
+batches. It kept 3 batches of `max(4 x threads, 16)` blocks in flight (48 blocks at 12 threads),
+and each batch job split its blocks again across the pool (`inflate_batch`), so every batch woke
+most of the workers, which then went back to sleep: the pool threads slept 85,000-114,000 times
+in 7 passes of the file, and the process spent 5-6 s in the kernel. It now keeps
+`2 x threads` batches of 4 blocks in flight (at most 256 batches) and inflates each batch on one
+pool thread, as `bgzf::Reader` does since round 7; with fewer batches in flight than pool threads
+(an explicit `read_ahead_batches` below the pool size) a batch is still split. Records, order and
+errors are unchanged.
+
+Three variants were swept first, each against build `4ebe7d9986ac` (`stream_bench` File and Pipe,
+`bam_io_bench` streaming, 2 rounds; `target/bench_runs/sweep11-{S2,S4,N2}`, builds
+`4ace47c21a28-{dc914adc7,dae6450e6,d1b95f820}`; CPU and RSS from `perf stat` and
+`/usr/bin/time` on the File row, 7 passes, `tmp/r6/r11_cpu.txt`). All three made every
+`StreamReader` row faster beyond its band and no row slower; S4 was taken because it is within
+1.2% of the fastest on the File row with less CPU time, and the fastest on a pipe:
+
+| Variant | File, new runs | Pipe | `bam_io_bench` | user + system, 7 passes | peak RSS |
+|---|---:|---:|---:|---:|---:|
+| before (3 x 48 blocks, split) | 277.1-287.2 ms | 388.3-397.5 ms | 273.3-282.4 ms | 14.7-14.9 s | 36.8-45.9 MiB |
+| S2: 4 x threads batches of 2 blocks, one thread each | 152.8-156.0 | 275.8-279.8 | 140.6-145.6 | 12.5-12.6 s | 15.5-15.6 MiB |
+| S4: 2 x threads batches of 4 blocks, one thread each | 150.8-151.5 | 272.6-276.1 | 137.9-143.9 | 12.1-12.2 s | 15.8-16.7 MiB |
+| N2: 4 x threads batches of 2 blocks, split kept | 148.2-150.4 | 284.2-293.4 | 143.3-144.1 | 12.6-12.9 s | 16.9-17.0 MiB |
+
+Profile of `stream_bench`, File, `StreamReader`, 12 threads, 7 passes, two runs per build (`perf
+stat`, `/usr/bin/time` and `/proc/<pid>/task/*`, `tmp/r6/r11_profile.txt`; plain link of each
+build):
+
+| | before | after |
+|---|---:|---:|
+| median ms | 317.4-319.5 | 162.8-164.9 |
+| user / system time of the process | 9.52-9.63 / 5.40-5.57 s | 8.79-8.86 / 2.65-2.72 s |
+| pool threads: voluntary / involuntary context switches | 85,138-87,027 / 8,243-8,421 | 25,163-25,208 / 11,181-11,922 |
+| calling thread: voluntary context switches (waits for a batch) | 937-951 | 453-468 |
+| peak RSS | 36.8-36.9 MiB | 16.5-17.2 MiB |
+
+Before is build `4ebe7d9986ac` (the code of `4ebe7d998`), after is `4ace47c21a28-d1415b7ff` (this
+change on `4ace47c21`), both built by `benchmarks/bench_cycle.sh build` in `target/bench_src` with
+12 layouts, `RUSTFLAGS="-C llvm-args=-align-all-functions=6"` and rustc 1.100.1 (records in
+`target/bench_bins/<id>/build.txt`), 12 threads, input `tmp/bench_data/chr20_slice.bam`. Full run:
+`target/bench_runs/r11` (every program, a warm-up, then 2 rounds in ABBA order, each run in its own
+layout; `history.csv` round `r11-2026-12-17`). Rerun of the flagged rows:
+`target/bench_runs/r11-rerun` (4 rounds; a system restart fell between `io_api_bench` and
+`ergo_bench`); outcomes in `tmp/r6/r11_confirm.txt`. Median ms, rounds 1 to 4 of the rerun. Every
+row below moved:
+
+| Row | before | after |
+|---|---:|---:|
+| `stream_bench`, File: `StreamReader` | 280.6 / 287.5 / 292.7 / 288.1 | 148.1 / 154.8 / 156.4 / 153.3 |
+| `stream_bench`, Pipe: `StreamReader` | 382.2 / 380.9 / 389.2 / 382.2 | 263.0 / 268.7 / 266.6 / 263.6 |
+| `bam_io_bench`, streaming read: `StreamReader` | 290.5 / 279.7 / 288.4 / 278.9 | 142.0 / 143.3 / 143.9 / 143.4 |
+
+Moved, but not by this change (none of them runs `StreamReader`, and the change touches no
+function they call): `batched_pileup_bench` WORKLOAD C `par_pileup_windows` (10 kbp) 24.2-25.2 to
+24.4-27.6 ms (+6.1%) and `par_fetch_regions` (1 bp, gap 64K) 18.3-18.8 to 18.8-20.4 ms (+4.7%),
+with the same instruction counts in both builds (2.078e+10 and 1.562e+10, `bench_cycle.sh
+instr`, `target/bench_runs/instr_20261218_0721{09,14}`, `tmp/r6/r11_instr_batched.txt`), so the
+same work runs at another speed; `io_api_bench` whole file light `io::Reader` `read_record()`
+-6.9%; `depth_cap_bench` deep sites V `hts-batch-10000` (rust-htslib) -5.7%; `multi_mid_bench` 28
+BAMs, 1 Mbp regions -3.2%.
+
+The other benchmarks were run and did not move. Unresolved: `batched_pileup_bench` C rust-htslib
+fetch+pileup (500 bp) +2.4%; `depth_cap_bench` B `par-sites` +3.0%; `ergo_bench` 100 x 100 kbp
+prototype `read_record()` +3.5%, whole file light stock `records()` +4.2%; `fast_api_bench` whole
+file heavy `records()` -2.4%; `io_api_bench` whole file stock 1-thread `read_record()` -2.8%, 300 x
+1 kbp `io::IndexedReader` `query().read_record()` -3.3%, 100 x 100 kbp stock 1-thread
+`query().records()` -2.7%; `one_mbp_bench` 30 x 1 Mbp `par_query_to_writer` -3.2%; `pull_bench`
+`raw_records()` +2.5%, `raw_records().next_into` +3.3%. Not rerun (inside the band in the first
+pass, past it only after the rerun data was pooled): `batched_pileup_bench` A rust-htslib
+fetch+pileup (500 bp) +5.6%; `ergo_bench` whole file heavy `par_bridge()` -4.7%.

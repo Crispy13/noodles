@@ -213,12 +213,13 @@ impl<R: Read> Read for HeaderBlockAdapter<'_, R> {
     }
 }
 
-/// Default minimum for the automatically chosen `batch_blocks`.
-const MIN_DEFAULT_BATCH_BLOCKS: usize = 16;
-/// Default `batch_blocks` is `max(pool_threads * DEFAULT_BATCH_BLOCKS_PER_THREAD, MIN_DEFAULT_BATCH_BLOCKS)`.
-const DEFAULT_BATCH_BLOCKS_PER_THREAD: usize = 4;
-/// Default number of batches kept in flight ahead of the consumer.
-const DEFAULT_READ_AHEAD: usize = 3;
+/// Default `batch_blocks`: BGZF blocks per batch.
+const DEFAULT_BATCH_BLOCKS: usize = 4;
+/// Default `read_ahead` is `pool_threads * DEFAULT_READ_AHEAD_PER_THREAD`, at most
+/// [`MAX_DEFAULT_READ_AHEAD`].
+const DEFAULT_READ_AHEAD_PER_THREAD: usize = 2;
+/// Upper bound of the default `read_ahead`, so a large pool cannot ask for unbounded memory.
+const MAX_DEFAULT_READ_AHEAD: usize = 256;
 
 thread_local! {
     static DECOMPRESSOR: RefCell<Decompressor> = RefCell::new(Decompressor::new());
@@ -377,8 +378,9 @@ pub(crate) fn inflate_batch(bufs: &mut Bufs, verify_crc: bool) -> Result<(), Bat
 }
 
 /// [`inflate_batch`] without its split: the frames one after another on this thread, in a pool
-/// job that inflates one batch while other jobs inflate the next ones (`bgzf::Reader`). A split
-/// per frame would wake most of the pool for every batch.
+/// job that inflates one batch while other jobs inflate the next ones (`bgzf::Reader`, and
+/// `StreamReader` with a batch per pool thread in flight). A split per frame would wake most of
+/// the pool for every batch.
 pub(crate) fn inflate_batch_serial(bufs: &mut Bufs, verify_crc: bool) -> Result<(), BatchFailure> {
     #[cfg(test)]
     test_hooks::maybe_panic_in_inflate();
@@ -652,8 +654,7 @@ impl StreamReaderBuilder {
         self
     }
 
-    /// Sets how many raw BGZF blocks are packaged into each parallel decompression batch
-    /// (defaults to `max(pool_threads * 4, 16)`).
+    /// Sets how many raw BGZF blocks are packaged into each decompression batch (defaults to 4).
     ///
     /// # Examples
     ///
@@ -670,10 +671,12 @@ impl StreamReaderBuilder {
     }
 
     /// Sets how many batches may be in flight (read, queued or being inflated) ahead of the
-    /// consumer (defaults to 3; clamped to at least 1).
+    /// consumer (defaults to `2 * pool_threads`, at most 256; clamped to at least 1).
     ///
     /// Larger values overlap more stream I/O, inflation and consumer work at the cost of
-    /// `read_ahead + 1` batches of buffer memory.
+    /// `read_ahead + 1` batches of buffer memory. With at least as many batches in flight as
+    /// pool threads, each batch is inflated on one pool thread; with fewer, each batch is split
+    /// across the pool so that it stays busy.
     ///
     /// # Examples
     ///
@@ -816,10 +819,13 @@ impl StreamReaderBuilder {
                 rayon::ThreadPool::current_num_threads,
             )
             .max(1);
-        let batch_blocks = self.batch_blocks.unwrap_or_else(|| {
-            (n_threads * DEFAULT_BATCH_BLOCKS_PER_THREAD).max(MIN_DEFAULT_BATCH_BLOCKS)
+        let batch_blocks = self.batch_blocks.unwrap_or(DEFAULT_BATCH_BLOCKS);
+        let read_ahead = self.read_ahead.unwrap_or_else(|| {
+            (n_threads * DEFAULT_READ_AHEAD_PER_THREAD).min(MAX_DEFAULT_READ_AHEAD)
         });
-        let read_ahead = self.read_ahead.unwrap_or(DEFAULT_READ_AHEAD);
+        // With a batch per pool thread in flight, each batch inflates on one thread; fewer
+        // batches than threads still need the split to keep the pool busy.
+        let serial_inflate = read_ahead >= n_threads;
 
         // Any complete records already inflated together with the header seed a pseudo-batch.
         let head_tail = (!tail_buf.is_empty()).then_some(tail_buf);
@@ -831,6 +837,7 @@ impl StreamReaderBuilder {
             filter: self.filter,
             batch_blocks,
             read_ahead,
+            serial_inflate,
             pool,
             cancel: self.cancel_token,
             progress: self.progress,
@@ -857,14 +864,16 @@ impl StreamReaderBuilder {
 ///
 /// The caller's thread reads raw BGZF frames sequentially (so `R` need not be `Send`) and packages
 /// `batch_blocks` frames at a time into owned jobs that are spawned on the reader's Rayon pool
-/// (or the global pool). Each job inflates and CRC32-verifies its blocks in parallel directly into
-/// one contiguous buffer. Up to `read_ahead` batches stay in flight, so stream I/O, inflation and
+/// (or the global pool). Each job inflates and CRC32-verifies its blocks directly into one
+/// contiguous buffer: on one pool thread when at least as many batches as pool threads are in
+/// flight (as with the defaults), so that a batch does not wake the whole pool, and split across
+/// the pool otherwise. Up to `read_ahead` batches stay in flight, so stream I/O, inflation and
 /// the consumer's own work overlap; results are consumed in strict stream order. Records are
 /// scanned in place, cross-batch records are stitched through a small side buffer, the
 /// [`RecordFilter`] is applied, and records are yielded via either zero-copy callbacks or pull
 /// iterators.
 ///
-/// Defaults: `batch_blocks = max(pool_threads * 4, 16)` and `read_ahead = 3`
+/// Defaults: `batch_blocks = 4` and `read_ahead = min(pool_threads * 2, 256)`
 /// (see [`StreamReaderBuilder::batch_blocks`] and [`StreamReaderBuilder::read_ahead_batches`]).
 ///
 /// It is safe to drive a `StreamReader` from inside a worker thread of its own pool (for example
@@ -915,6 +924,10 @@ pub struct StreamReader<R: Read> {
     filter: RecordFilter,
     batch_blocks: usize,
     read_ahead: usize,
+    /// Each batch is inflated on one pool thread ([`inflate_batch_serial`]) when at least as
+    /// many batches as pool threads are in flight, else split across the pool
+    /// ([`inflate_batch`]).
+    serial_inflate: bool,
     pool: Option<Arc<rayon::ThreadPool>>,
     cancel: Option<CancelToken>,
     progress: Option<Arc<Progress>>,
@@ -941,6 +954,14 @@ pub struct StreamReader<R: Read> {
     finished: bool,
     /// Allocation-free decoder behind [`Self::read_record`] and [`Self::records`].
     decoder: BamRecordDecoder,
+}
+
+#[cfg(test)]
+impl<R: Read> StreamReader<R> {
+    /// `(batch_blocks, read_ahead, serial_inflate)` as chosen by the builder.
+    pub(crate) fn batch_shape(&self) -> (usize, usize, bool) {
+        (self.batch_blocks, self.read_ahead, self.serial_inflate)
+    }
 }
 
 impl<R: Read> fmt::Debug for StreamReader<R> {
@@ -1093,11 +1114,16 @@ impl<R: Read> StreamReader<R> {
             let n_frames = bufs.frames.len() as u64;
             let (tx, rx) = mpsc::channel();
             let verify_crc = self.verify_crc;
+            let serial = self.serial_inflate;
             // A panic in the job is carried back through the channel and re-raised by
             // `advance` (a bare `spawn` would abort the process through Rayon's panic handler).
             spawn_catching(self.pool.as_deref(), tx, move || {
                 let mut bufs = bufs;
-                let result = inflate_batch(&mut bufs, verify_crc);
+                let result = if serial {
+                    inflate_batch_serial(&mut bufs, verify_crc)
+                } else {
+                    inflate_batch(&mut bufs, verify_crc)
+                };
                 Done { bufs, result }
             });
             self.inflight.push_back(InFlight {

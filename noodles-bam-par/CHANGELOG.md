@@ -213,10 +213,19 @@
     1 x 64 Mbp 480.6-494.3 ms instead of 605.6-627.2 ms (`fast_api_bench`). The process's system
     time over 7 passes fell from 5.44 to 1.53 s. Numbers in `BENCHMARKS.md`.
 
+  * bam-par/perf: `StreamReader` keeps `2 x pool threads` batches of 4 blocks in flight by default
+    (at most 256 batches; before, 3 batches of `max(4 x threads, 16)` blocks) and inflates each
+    batch on one pool thread when at least as many batches as pool threads are in flight, as
+    `bgzf::Reader` does; with fewer it still splits a batch across the pool. Before, every batch
+    woke most of the pool. Records, order and errors are unchanged. On 12 threads a file takes
+    148.1-156.4 ms instead of 280.6-292.7 ms and a pipe 263.0-268.7 instead of 380.9-389.2 ms
+    (`stream_bench`), now faster than stock's `MultithreadedReader` on both; peak RSS fell from
+    37 to 17 MiB. Numbers in `BENCHMARKS.md`.
+
   * bam-par/docs: the comparisons with stock `noodles` in the README ("How fast") and
     `BENCHMARKS.md` use upstream after the merge `2a8298d79`, whose rewritten `MultithreadedReader`
     is about twice as fast on a whole file. Stock is now faster for one loop over the whole file
-    on the caller's thread, against `StreamReader` and for writing alone; this crate stays
+    on the caller's thread and for writing alone; this crate stays
     faster with work on the workers, on region queries and in pileup. The README's writing row,
     which was already out of date before the merge, is replaced; numbers in `BENCHMARKS.md`.
 
@@ -657,7 +666,7 @@
 
   * bam-par/stream_reader: Add pipelined `StreamReader` / `StreamReaderBuilder` for
     unseekable `std::io::Read` sources (`stdin`, pipes, sockets): the caller's
-    thread reads BGZF frames while up to `read_ahead_batches` (default `3`) batches
+    thread reads BGZF frames while up to `read_ahead_batches` (default `2 x pool threads`) batches
     of `batch_blocks` frames are inflated and CRC32-verified on a Rayon pool, with
     in-place record scanning, zero-copy cross-batch stitching, `RecordFilter`
     pushdown, `for_each_record` / `for_each_raw_record` callbacks, `raw_records()` /
