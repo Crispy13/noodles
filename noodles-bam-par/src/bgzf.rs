@@ -46,7 +46,7 @@ use noodles_bgzf::{self as bgzf, VirtualPosition, gzi};
 use noodles_csi::binning_index::index::reference_sequence::bin::Chunk;
 
 use crate::stream_reader::{
-    Bufs, Done, FrameMeta, InFlight, JobResult, inflate_batch, inflate_batch_inline,
+    Bufs, Done, FrameMeta, InFlight, JobResult, inflate_batch_inline, inflate_batch_serial,
     read_bgzf_frame_into, spawn_catching, wait_pool_job,
 };
 
@@ -288,9 +288,10 @@ impl Builder {
 /// the same [virtual positions](Reader::virtual_position).
 ///
 /// The calling thread reads the compressed blocks in order. The blocks are inflated and
-/// checked in groups on a Rayon pool (the current one, or the one set with [`Builder`]), while
-/// the caller uses the data before. The read-ahead is small after opening and after a seek, and
-/// grows as the data is used. It never grows beyond a few MiB per pool thread.
+/// checked in groups on a Rayon pool (the current one, or the one set with [`Builder`]), each
+/// group on one pool thread, while the caller uses the data before. The read-ahead is small
+/// after opening and after a seek, and grows as the data is used. It never grows beyond a few MiB
+/// per pool thread.
 ///
 /// [`BufRead::fill_buf`] returns at most the rest of one block, so virtual positions stay exact.
 ///
@@ -1035,7 +1036,7 @@ impl Pipeline {
                         result: Ok(()),
                     };
                 }
-                let result = inflate_batch(&mut bufs, verify_crc);
+                let result = inflate_batch_serial(&mut bufs, verify_crc);
                 Done { bufs, result }
             });
             self.queue().push_back(InFlight {

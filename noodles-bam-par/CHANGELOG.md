@@ -200,6 +200,14 @@
     (`fast_api_bench`, 12T); numbers in `BENCHMARKS.md`. The decoder now holds a raw pointer to
     the caller's slice during one decode (two `unsafe` items, checked with ASan and Miri).
 
+  * bam-par/perf: `bgzf::Reader`, behind `io::Reader` and `io::IndexedReader`, inflates each
+    batch of blocks on one pool thread, as stock's `MultithreadedReader` does. Before, every batch
+    was split again across the pool, which woke most of it for each batch. Results are unchanged.
+    With light work on 12 threads, the whole-file `io::Reader` `read_record()` takes 222.5-224.9 ms
+    instead of 271.4-274.0 ms (`io_api_bench`), and `io::IndexedReader` `query().records()` on
+    1 x 64 Mbp 480.6-494.3 ms instead of 605.6-627.2 ms (`fast_api_bench`). The process's system
+    time over 7 passes fell from 5.44 to 1.53 s. Numbers in `BENCHMARKS.md`.
+
   * bam-par/docs: the comparisons with stock `noodles` in the README ("How fast") and
     `BENCHMARKS.md` use upstream after the merge `2a8298d79`, whose rewritten `MultithreadedReader`
     is about twice as fast on a whole file. Stock is now faster for one loop over the whole file

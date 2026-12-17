@@ -376,6 +376,15 @@ pub(crate) fn inflate_batch(bufs: &mut Bufs, verify_crc: bool) -> Result<(), Bat
     }
 }
 
+/// [`inflate_batch`] without its split: the frames one after another on this thread, in a pool
+/// job that inflates one batch while other jobs inflate the next ones (`bgzf::Reader`). A split
+/// per frame would wake most of the pool for every batch.
+pub(crate) fn inflate_batch_serial(bufs: &mut Bufs, verify_crc: bool) -> Result<(), BatchFailure> {
+    #[cfg(test)]
+    test_hooks::maybe_panic_in_inflate();
+    inflate_batch_inline(bufs, verify_crc)
+}
+
 /// [`inflate_batch`] on the calling thread, without the pool (for a batch of a frame or two).
 pub(crate) fn inflate_batch_inline(bufs: &mut Bufs, verify_crc: bool) -> Result<(), BatchFailure> {
     let total = bufs.frames.last().map_or(0, |f| f.out_start + f.out_len);
