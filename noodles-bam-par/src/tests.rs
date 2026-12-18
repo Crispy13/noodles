@@ -21494,6 +21494,7 @@ mod cycle8_stream_cancel;
 mod depth_per_region;
 mod multi_sites_plan;
 mod record_decoder;
+mod record_sync;
 mod sites_plan;
 mod stream_defaults;
 mod whole_file_plan;

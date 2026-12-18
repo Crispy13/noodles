@@ -10,7 +10,10 @@ use rayon::prelude::*;
 
 use crate::{
     aux::{AuxValueRef, find_aux_raw},
-    block_stream::{BlockSource, MAX_BGZF_BLOCK_SIZE, inflate_bgzf_slice, parse_bgzf_header},
+    block_stream::{
+        BlockSource, MAX_BGZF_BLOCK_SIZE, inflate_bgzf_slice, parse_bgzf_header,
+        peek_bgzf_block_total,
+    },
     planner::{ByteChunk, PlanConfig},
     progress::CancelToken,
 };
@@ -407,6 +410,12 @@ impl PieceSplitter {
     }
 }
 
+/// Finds the first BGZF block that starts in `[search_start, search_end)` and inflates it into
+/// `uncomp_scratch`, skipping empty blocks: `(compressed offset, total size, inflated size)`.
+/// A candidate is accepted when its header parses, the header of the block after it parses (or
+/// the candidate ends the file) and the candidate inflates with a matching CRC32. The block after
+/// it only needs its header inside the window read from `search_start`, which covers the search
+/// range, one block of the largest size and that header.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn find_next_bgzf_block(
     source: &BlockSource,
@@ -422,7 +431,13 @@ pub(crate) fn find_next_bgzf_block(
         return Ok(None);
     }
 
-    let win_len = (file_len - search_start).min((2 * MAX_BGZF_BLOCK_SIZE) as u64) as usize;
+    // The window holds every candidate start of the search range, the candidate's whole block and
+    // the header of the block after it (`peek_bgzf_block_total` reads 8 bytes past a header with
+    // the `BC` subfield).
+    const NEXT_HEADER_BYTES: u64 = 18 + 8;
+    let win_len = (file_len - search_start)
+        .min((search_end - search_start) + MAX_BGZF_BLOCK_SIZE as u64 + NEXT_HEADER_BYTES)
+        as usize;
     let slice: &[u8] = match source {
         #[cfg(unix)]
         BlockSource::Mmap { mapped, .. } => {
@@ -466,7 +481,8 @@ pub(crate) fn find_next_bgzf_block(
                 off += 1;
                 continue;
             }
-            if parse_bgzf_header(&slice[next_off..], next_c).is_err() {
+            // Only the next block's header: the block itself may end past the window.
+            if peek_bgzf_block_total(&slice[next_off..]).is_none() {
                 off += 1;
                 continue;
             }
@@ -581,7 +597,9 @@ impl SyncCursor<'_> {
 /// [`MAX_SYNC_SCAN_COMP_BYTES`] of compressed data past `blk0`: with long reads (records of
 /// hundreds of KiB) most blocks contain no record start at all. A start is accepted when it
 /// begins a chain of [`SYNC_CHAIN_RECORDS`] plausible records, or of at least
-/// [`SYNC_LONG_CHAIN_MIN_RECORDS`] records covering [`SYNC_LONG_CHAIN_MIN_BYTES`].
+/// [`SYNC_LONG_CHAIN_MIN_RECORDS`] records covering [`SYNC_LONG_CHAIN_MIN_BYTES`]. A candidate
+/// whose chain needs more data waits while blocks are added; its chain resumes after the records
+/// already checked, so each complete record of it is checked once.
 #[allow(clippy::too_many_arguments)]
 fn sync_bam_record_at(
     source: &BlockSource,
@@ -637,7 +655,8 @@ fn sync_bam_record_at(
     };
 
     let scan_comp_limit = blk0_coffset.saturating_add(MAX_SYNC_SCAN_COMP_BYTES);
-    let mut pending: Vec<usize> = Vec::new();
+    // Candidates whose chain needs more data, each with how far its chain has been checked.
+    let mut pending: Vec<(usize, ChainProgress)> = Vec::new();
     let mut j = 0usize;
     loop {
         if cancel.is_some_and(CancelToken::is_cancelled) {
@@ -658,9 +677,10 @@ fn sync_bam_record_at(
             if cur.lookahead.len() < u + 36 && cur.reached_end {
                 break;
             }
-            match chain_status(cur.lookahead, u, contig_lens, cur.reached_end) {
+            let mut progress = ChainProgress::new(u);
+            match chain_status_from(cur.lookahead, &mut progress, contig_lens, cur.reached_end) {
                 ChainStatus::Valid => return Ok(sync_vpos(blk, u, end_vpos)),
-                ChainStatus::NeedMore => pending.push(u),
+                ChainStatus::NeedMore => pending.push((u, progress)),
                 ChainStatus::Invalid => {}
             }
         }
@@ -676,11 +696,14 @@ fn sync_bam_record_at(
             // At the end of the data (or at the lookahead cap) nothing more can arrive, so a
             // chain that still needs data is invalid.
             let more_possible = can_grow(&cur);
+            // The lookahead only grew since the last check, so each chain resumes where it
+            // stopped (`compact` runs between blocks, when nothing is pending).
             let mut still = Vec::new();
-            for &u in &pending {
-                match chain_status(cur.lookahead, u, contig_lens, cur.reached_end) {
+            for &(u, mut progress) in &pending {
+                match chain_status_from(cur.lookahead, &mut progress, contig_lens, cur.reached_end)
+                {
                     ChainStatus::Valid => return Ok(sync_vpos(blk, u, end_vpos)),
-                    ChainStatus::NeedMore if more_possible => still.push(u),
+                    ChainStatus::NeedMore if more_possible => still.push((u, progress)),
                     ChainStatus::NeedMore | ChainStatus::Invalid => {}
                 }
             }
@@ -788,6 +811,12 @@ fn read_u32_le(buf: &[u8]) -> Option<u32> {
     Some(u32::from_le_bytes(b))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Complete records checked by [`chain_status_from`] on this thread (for the tests).
+    pub(crate) static FULL_RECORD_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Outcome of validating the record chain starting at one candidate offset.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ChainStatus {
@@ -799,16 +828,61 @@ pub(crate) enum ChainStatus {
     Invalid,
 }
 
-/// Validates the chain of records starting at `buf[start..]`.
+/// How far the chain of records from one candidate offset has been checked: the next record's
+/// offset in the buffer, and the records and bytes checked so far. Every complete record is
+/// checked once: a candidate that waits for more data resumes from here (see
+/// [`chain_status_from`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ChainProgress {
+    pos: usize,
+    count: usize,
+    covered: usize,
+}
+
+impl ChainProgress {
+    /// Nothing checked yet of the chain that starts at `start`.
+    pub(crate) fn new(start: usize) -> Self {
+        Self {
+            pos: start,
+            count: 0,
+            covered: 0,
+        }
+    }
+}
+
+/// The chain of records starting at `buf[start..]`, checked from its start in one go
+/// ([`chain_status_from`] with a fresh progress; the tests' reference for resumed checks).
+#[cfg(test)]
+pub(crate) fn chain_status(
+    buf: &[u8],
+    start: usize,
+    contig_lens: &[usize],
+    reached_end: bool,
+) -> ChainStatus {
+    chain_status_from(
+        buf,
+        &mut ChainProgress::new(start),
+        contig_lens,
+        reached_end,
+    )
+}
+
+/// Validates the chain of records that `progress` started, from where it stopped, and advances
+/// `progress` past every record it accepts.
 ///
 /// The chain is accepted after [`SYNC_CHAIN_RECORDS`] plausible records, or after at least
 /// [`SYNC_LONG_CHAIN_MIN_RECORDS`] records covering [`SYNC_LONG_CHAIN_MIN_BYTES`]; running into
 /// the end of the data (`reached_end`) after two records also accepts. Cheap fixed-field checks
 /// run as soon as a record's head is available, so a random offset with a plausible `block_size`
 /// is rejected without waiting for the (possibly huge) rest of the record.
-pub(crate) fn chain_status(
+///
+/// `buf` must extend the buffer of the earlier calls with the same `progress` (the same bytes up
+/// to their length, then more): a complete record's check depends on its own bytes only, so the
+/// records already accepted are not checked again, and the result is what a check of the whole
+/// chain from its start would give on `buf`.
+pub(crate) fn chain_status_from(
     buf: &[u8],
-    start: usize,
+    progress: &mut ChainProgress,
     contig_lens: &[usize],
     reached_end: bool,
 ) -> ChainStatus {
@@ -817,11 +891,13 @@ pub(crate) fn chain_status(
     } else {
         ChainStatus::NeedMore
     };
-    let mut pos = start;
-    let mut count = 0usize;
-    let mut covered = 0usize;
 
     loop {
+        let ChainProgress {
+            pos,
+            count,
+            covered,
+        } = *progress;
         if count >= SYNC_CHAIN_RECORDS
             || (count >= SYNC_LONG_CHAIN_MIN_RECORDS && covered >= SYNC_LONG_CHAIN_MIN_BYTES)
         {
@@ -867,12 +943,16 @@ pub(crate) fn chain_status(
         let Some(rec) = buf.get(body..body + bs) else {
             return more;
         };
+        #[cfg(test)]
+        FULL_RECORD_CHECKS.with(|n| n.set(n.get() + 1));
         if !is_plausible_bam_record(rec, contig_lens) {
             return ChainStatus::Invalid;
         }
-        pos = body + bs;
-        count += 1;
-        covered += 4 + bs;
+        *progress = ChainProgress {
+            pos: body + bs,
+            count: count + 1,
+            covered: covered + 4 + bs,
+        };
     }
 }
 

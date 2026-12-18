@@ -231,6 +231,15 @@
     348-388, and `pull_bench` `raw_records().next_into` takes 152.8-158.9 ms instead of
     157.1-162.9 ms. Numbers in `BENCHMARKS.md`.
 
+  * bam-par/perf: record sync (finding record starts in unindexed BAMs and in oversized chunks)
+    keeps a candidate start that waits for more data together with how far its record chain has been
+    checked, and resumes the check there when the next BGZF block arrives. Before, the whole chain
+    was checked again after every block, so with long reads every complete record was checked once
+    per block of the next one. Cuts, plans, records and errors are unchanged. On `longread_bench`
+    (300 kbp reads, unindexed), with the block-search fix below (Fixed), planning takes 176.8-185.8
+    ms instead of 187.1-194.5 ms and `raw_records().next_into` 289.5-298.4 instead of 300.3-313.7
+    ms. Numbers in `BENCHMARKS.md`.
+
   * bam-par/docs: the comparisons with stock `noodles` in the README ("How fast") and
     `BENCHMARKS.md` use upstream after the merge `2a8298d79`, whose rewritten `MultithreadedReader`
     is about twice as fast on a whole file. Stock is now faster for one loop over the whole file
@@ -451,6 +460,15 @@
     (use `read_raw_record`). They forward to the new names, and return `bool` as before.
 
 ### Fixed
+
+  * bam-par/plan: record sync could miss the BGZF block a cut guess lands before. It accepted a
+    candidate block only if the whole block after it was inside the 128 KiB window read from the
+    guess, so a guess far enough before a block start that the two blocks did not fit, and nearly
+    every guess in a file of full 64 KiB blocks (compression level 0), found no block and the cut
+    was dropped: the planner made fewer, larger chunks (on generated long-read files 32 of 297
+    guesses at the default level and 146 of 149 at level 0). Records were not lost. Now only the
+    header of the next block has to be in the window, and the window also holds that header after a
+    block of the largest size.
 
   * bam-par/depth: `par_depth` with a token already cancelled before the call returned an empty
     `Vec` and did not check the region. Its docs promise one value per base of the region, zero
