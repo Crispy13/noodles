@@ -20,7 +20,10 @@ use noodles_sam as sam;
 use rayon::prelude::*;
 
 use crate::{
-    admission::Seg, block_stream::BlockSource, progress::CancelToken, sync::plan_unindexed_range,
+    admission::Seg,
+    block_stream::BlockSource,
+    progress::CancelToken,
+    sync::{CutSyncer, RangePlan, SyncScratch, note_sync_pass, range_plan, sort_largest_first},
 };
 
 const BAI_LINEAR_SHIFT: usize = 14; // 16,384 bp per BAI linear index bin
@@ -651,12 +654,16 @@ pub(crate) fn find_unmapped_start_vpos(
 
 /// Plans whole-file chunks from `.bai`/`.csi`, automatically subdividing any oversized gaps or
 /// trailing unmapped regions (`> 2 * target_chunk_bytes`) using speculative record sync.
+///
+/// The cut guesses of all oversized chunks are synced in one parallel pass. The plan is the same
+/// as planning each oversized chunk on its own with `plan_unindexed_range`: chunks are numbered
+/// in file order and returned largest first (ties in file order).
 pub(crate) fn plan_whole_file_with_tail_sync(
     header: &sam::Header,
     header_end: VirtualPosition,
     source: &BlockSource,
     index: &BamIndex,
-    verify_crc: bool,
+    _verify_crc: bool,
     cfg: PlanConfig,
     cancel: Option<&CancelToken>,
 ) -> io::Result<Vec<ByteChunk>> {
@@ -670,33 +677,45 @@ pub(crate) fn plan_whole_file_with_tail_sync(
     }
 
     let mut ordered = Vec::with_capacity(base.len());
+    let mut ranges = Vec::new();
     for chunk in base {
         if chunk.estimated_comp_bytes > split_threshold {
-            let sub = plan_unindexed_range(
-                header,
-                chunk.start,
-                chunk.end,
-                source,
-                verify_crc,
-                cfg,
-                cancel,
-            )?;
-            ordered.extend(sub);
+            match range_plan(chunk.start, chunk.end, source.file_len(), cfg, cancel) {
+                RangePlan::Done(sub) => ordered.extend(sub),
+                RangePlan::Guesses(range) => ranges.push(range),
+            }
         } else {
             ordered.push(chunk);
         }
+    }
+
+    // Every guess of every range, synced in one pass; `cuts[i]` belongs to `jobs[i]`.
+    let jobs: Vec<(usize, u64)> = ranges
+        .iter()
+        .enumerate()
+        .flat_map(|(r, range)| range.guesses.iter().map(move |&g| (r, g)))
+        .collect();
+    let syncer = CutSyncer::new(header, source, cancel);
+    note_sync_pass();
+    let cuts: Vec<Option<VirtualPosition>> = jobs
+        .par_iter()
+        .map_init(SyncScratch::new, |scratch, &(r, guess_c)| {
+            let range = &ranges[r];
+            syncer.sync(scratch, guess_c, range.end_c(), range.end())
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+
+    let mut cuts = cuts.into_iter();
+    for range in &ranges {
+        let own: Vec<_> = cuts.by_ref().take(range.guesses.len()).collect();
+        ordered.extend(range.chunks_from_cuts(own));
     }
 
     ordered.sort_by_key(|c| c.start);
     for (idx, chunk) in ordered.iter_mut().enumerate() {
         chunk.chunk_index = idx;
     }
-
-    ordered.sort_by(|a, b| {
-        b.estimated_comp_bytes
-            .cmp(&a.estimated_comp_bytes)
-            .then_with(|| a.chunk_index.cmp(&b.chunk_index))
-    });
+    sort_largest_first(&mut ordered);
 
     Ok(ordered)
 }

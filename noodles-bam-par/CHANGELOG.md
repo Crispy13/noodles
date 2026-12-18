@@ -222,6 +222,15 @@
     (`stream_bench`), now faster than stock's `MultithreadedReader` on both; peak RSS fell from
     37 to 17 MiB. Numbers in `BENCHMARKS.md`.
 
+  * bam-par/perf: the whole-file pull iterators (`records()`, `raw_records()`, `bam_records()`,
+    `par_records()`) plan the file with the index and split every oversized index chunk at
+    record starts; the planner now syncs the cut guesses of all those chunks in one parallel pass
+    instead of one pass per chunk. The plan, records, order and errors are unchanged. On
+    `chr20_slice.bam` this removes 32 pool round trips (about 10 ms) before each iterator's first
+    record: the calling thread of `records()` blocks 111-123 times in 7 passes instead of
+    348-388, and `pull_bench` `raw_records().next_into` takes 152.8-158.9 ms instead of
+    157.1-162.9 ms. Numbers in `BENCHMARKS.md`.
+
   * bam-par/docs: the comparisons with stock `noodles` in the README ("How fast") and
     `BENCHMARKS.md` use upstream after the merge `2a8298d79`, whose rewritten `MultithreadedReader`
     is about twice as fast on a whole file. Stock is now faster for one loop over the whole file

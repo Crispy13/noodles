@@ -89,12 +89,54 @@ pub(crate) fn plan_unindexed_range(
     cfg: PlanConfig,
     cancel: Option<&CancelToken>,
 ) -> io::Result<Vec<ByteChunk>> {
-    let file_len = source.file_len();
+    let range = match range_plan(start_vpos, end_vpos, source.file_len(), cfg, cancel) {
+        RangePlan::Done(chunks) => return Ok(chunks),
+        RangePlan::Guesses(range) => range,
+    };
+    let syncer = CutSyncer::new(header, source, cancel);
+    note_sync_pass();
+    let synced_cuts: Vec<Option<VirtualPosition>> = range
+        .guesses
+        .par_iter()
+        .map_init(SyncScratch::new, |scratch, &guess_c| {
+            syncer.sync(scratch, guess_c, range.end_c, range.end)
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    let mut chunks = range.chunks_from_cuts(synced_cuts);
+    sort_largest_first(&mut chunks);
+    Ok(chunks)
+}
+
+/// What planning one range needs: nothing more (`Done`, with zero or one chunk), or cut
+/// guesses to sync to record starts (`Guesses`).
+pub(crate) enum RangePlan {
+    Done(Vec<ByteChunk>),
+    Guesses(RangeGuesses),
+}
+
+/// The cut guesses of one range: compressed offsets every `target` bytes, each to be moved to the
+/// next record start by [`CutSyncer::sync`].
+pub(crate) struct RangeGuesses {
+    start: VirtualPosition,
+    end: VirtualPosition,
+    end_c: u64,
+    pub(crate) guesses: Vec<u64>,
+}
+
+/// The first steps of [`plan_unindexed_range`]: an empty or cancelled range gives no chunk, a
+/// range of at most one target one chunk, and a longer one its cut guesses.
+pub(crate) fn range_plan(
+    start_vpos: VirtualPosition,
+    end_vpos: VirtualPosition,
+    file_len: u64,
+    cfg: PlanConfig,
+    cancel: Option<&CancelToken>,
+) -> RangePlan {
     if start_vpos >= end_vpos {
-        return Ok(Vec::new());
+        return RangePlan::Done(Vec::new());
     }
     if cancel.is_some_and(CancelToken::is_cancelled) {
-        return Ok(Vec::new());
+        return RangePlan::Done(Vec::new());
     }
 
     let span = end_vpos
@@ -102,19 +144,13 @@ pub(crate) fn plan_unindexed_range(
         .saturating_sub(start_vpos.compressed());
     let target = effective_unindexed_target(span, cfg.target_chunk_bytes);
     if span <= target {
-        return Ok(vec![ByteChunk {
+        return RangePlan::Done(vec![ByteChunk {
             chunk_index: 0,
             start: start_vpos,
             end: end_vpos,
             estimated_comp_bytes: span.max(1),
         }]);
     }
-
-    let contig_lens: Vec<usize> = header
-        .reference_sequences()
-        .values()
-        .map(|rs| rs.length().get())
-        .collect();
 
     let num_parts = span.div_ceil(target).max(1) as usize;
     let start_c = start_vpos.compressed();
@@ -125,87 +161,164 @@ pub(crate) fn plan_unindexed_range(
             (g > start_c && g < end_c).then_some(g)
         })
         .collect();
+    RangePlan::Guesses(RangeGuesses {
+        start: start_vpos,
+        end: end_vpos,
+        end_c,
+        guesses,
+    })
+}
 
-    let synced_cuts: Vec<Option<VirtualPosition>> = guesses
-        .par_iter()
-        .map_init(
-            || {
-                (
-                    Decompressor::new(),
-                    vec![0u8; 2 * MAX_BGZF_BLOCK_SIZE],
-                    vec![0u8; MAX_BGZF_BLOCK_SIZE],
-                    Vec::with_capacity(LOOKAHEAD_BLOCKS * MAX_BGZF_BLOCK_SIZE),
-                )
-            },
-            |(decomp, comp_scratch, uncomp_scratch, lookahead),
-             &guess_c|
-             -> io::Result<Option<VirtualPosition>> {
-                if cancel.is_some_and(CancelToken::is_cancelled) {
-                    return Ok(None);
-                }
-                let search_end = (guess_c + MAX_BGZF_BLOCK_SIZE as u64 + 64).min(end_c);
-                let Some((blk_c, blk_total, blk_len)) = find_next_bgzf_block(
-                    source,
-                    file_len,
-                    guess_c,
-                    search_end,
-                    true,
-                    decomp,
-                    comp_scratch,
-                    uncomp_scratch,
-                )?
-                else {
-                    return Ok(None);
-                };
-
-                sync_bam_record_at(
-                    source,
-                    file_len,
-                    blk_c,
-                    blk_total,
-                    blk_len,
-                    end_vpos,
-                    &contig_lens,
-                    true,
-                    cancel,
-                    decomp,
-                    comp_scratch,
-                    uncomp_scratch,
-                    lookahead,
-                )
-            },
-        )
-        .collect::<io::Result<Vec<_>>>()?;
-
-    let mut boundaries = Vec::with_capacity(synced_cuts.len() + 2);
-    boundaries.push(start_vpos);
-    for v in synced_cuts.into_iter().flatten() {
-        if v > start_vpos && v < end_vpos {
-            boundaries.push(v);
+impl RangeGuesses {
+    /// The chunks between the range's start, its synced cuts (`cuts[i]` for `guesses[i]`; `None`
+    /// where no record start was found) and its end, in file order.
+    pub(crate) fn chunks_from_cuts(&self, cuts: Vec<Option<VirtualPosition>>) -> Vec<ByteChunk> {
+        let mut boundaries = Vec::with_capacity(cuts.len() + 2);
+        boundaries.push(self.start);
+        for v in cuts.into_iter().flatten() {
+            if v > self.start && v < self.end {
+                boundaries.push(v);
+            }
         }
-    }
-    boundaries.push(end_vpos);
-    boundaries.sort_unstable();
-    boundaries.dedup();
+        boundaries.push(self.end);
+        boundaries.sort_unstable();
+        boundaries.dedup();
 
-    let mut chunks = Vec::with_capacity(boundaries.len().saturating_sub(1));
-    for (idx, w) in boundaries.windows(2).enumerate() {
-        let est = w[1].compressed().saturating_sub(w[0].compressed()).max(1);
-        chunks.push(ByteChunk {
-            chunk_index: idx,
-            start: w[0],
-            end: w[1],
-            estimated_comp_bytes: est,
-        });
+        let mut chunks = Vec::with_capacity(boundaries.len().saturating_sub(1));
+        for (idx, w) in boundaries.windows(2).enumerate() {
+            let est = w[1].compressed().saturating_sub(w[0].compressed()).max(1);
+            chunks.push(ByteChunk {
+                chunk_index: idx,
+                start: w[0],
+                end: w[1],
+                estimated_comp_bytes: est,
+            });
+        }
+        chunks
     }
 
+    /// The range's end.
+    pub(crate) fn end(&self) -> VirtualPosition {
+        self.end
+    }
+
+    /// The compressed offset past which no cut is searched.
+    pub(crate) fn end_c(&self) -> u64 {
+        self.end_c
+    }
+}
+
+/// Orders chunks largest first (LPT scheduling), ties in file order.
+pub(crate) fn sort_largest_first(chunks: &mut [ByteChunk]) {
     chunks.sort_by(|a, b| {
         b.estimated_comp_bytes
             .cmp(&a.estimated_comp_bytes)
             .then_with(|| a.chunk_index.cmp(&b.chunk_index))
     });
+}
 
-    Ok(chunks)
+/// Scratch buffers of one worker that syncs cut guesses.
+pub(crate) struct SyncScratch {
+    decomp: Decompressor,
+    comp: Vec<u8>,
+    uncomp: Vec<u8>,
+    lookahead: Vec<u8>,
+}
+
+impl SyncScratch {
+    pub(crate) fn new() -> Self {
+        Self {
+            decomp: Decompressor::new(),
+            comp: vec![0u8; 2 * MAX_BGZF_BLOCK_SIZE],
+            uncomp: vec![0u8; MAX_BGZF_BLOCK_SIZE],
+            lookahead: Vec::with_capacity(LOOKAHEAD_BLOCKS * MAX_BGZF_BLOCK_SIZE),
+        }
+    }
+}
+
+/// Moves cut guesses to the next record start (shared by the workers of one planning pass).
+pub(crate) struct CutSyncer<'a> {
+    source: &'a BlockSource,
+    file_len: u64,
+    contig_lens: Vec<usize>,
+    cancel: Option<&'a CancelToken>,
+}
+
+impl<'a> CutSyncer<'a> {
+    pub(crate) fn new(
+        header: &sam::Header,
+        source: &'a BlockSource,
+        cancel: Option<&'a CancelToken>,
+    ) -> Self {
+        Self {
+            source,
+            file_len: source.file_len(),
+            contig_lens: header
+                .reference_sequences()
+                .values()
+                .map(|rs| rs.length().get())
+                .collect(),
+            cancel,
+        }
+    }
+
+    /// The first record start at or after the first BGZF block found from `guess_c` on (searched
+    /// up to one block past it, and not past `end_c`), or `None` if there is none before
+    /// `end_vpos` or the planning was cancelled.
+    pub(crate) fn sync(
+        &self,
+        scratch: &mut SyncScratch,
+        guess_c: u64,
+        end_c: u64,
+        end_vpos: VirtualPosition,
+    ) -> io::Result<Option<VirtualPosition>> {
+        if self.cancel.is_some_and(CancelToken::is_cancelled) {
+            return Ok(None);
+        }
+        let search_end = (guess_c + MAX_BGZF_BLOCK_SIZE as u64 + 64).min(end_c);
+        let Some((blk_c, blk_total, blk_len)) = find_next_bgzf_block(
+            self.source,
+            self.file_len,
+            guess_c,
+            search_end,
+            true,
+            &mut scratch.decomp,
+            &mut scratch.comp,
+            &mut scratch.uncomp,
+        )?
+        else {
+            return Ok(None);
+        };
+
+        sync_bam_record_at(
+            self.source,
+            self.file_len,
+            blk_c,
+            blk_total,
+            blk_len,
+            end_vpos,
+            &self.contig_lens,
+            true,
+            self.cancel,
+            &mut scratch.decomp,
+            &mut scratch.comp,
+            &mut scratch.uncomp,
+            &mut scratch.lookahead,
+        )
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Parallel passes that synced cut guesses, started from this thread.
+    pub(crate) static SYNC_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts one parallel pass of cut syncing (for the tests).
+#[inline]
+pub(crate) fn note_sync_pass() {
+    #[cfg(test)]
+    SYNC_PASSES.with(|n| n.set(n.get() + 1));
 }
 
 /// Finds record-aligned cut points inside one large chunk on demand (the pull iterators split

@@ -39,6 +39,7 @@ commit `5fe581b32` has them.
   - [The record decoder reads the payload in place](#the-record-decoder-reads-the-payload-in-place)
   - [Each BGZF batch is inflated on one pool thread](#each-bgzf-batch-is-inflated-on-one-pool-thread)
   - [`StreamReader` keeps a batch per pool thread in flight](#streamreader-keeps-a-batch-per-pool-thread-in-flight)
+  - [Whole-file planning syncs its oversized chunks in one pass](#whole-file-planning-syncs-its-oversized-chunks-in-one-pass)
 
 ## How benchmarks are run and compared
 
@@ -270,6 +271,9 @@ the code that inflates each BGZF batch on one pool thread: 4 rounds in `target/b
 The stream table and the streaming row of `bam_io_bench` are from the code that keeps a
 `StreamReader` batch per pool thread in flight: 4 rounds in `target/bench_runs/r11-rerun/`
 ([`StreamReader` keeps a batch per pool thread in flight](#streamreader-keeps-a-batch-per-pool-thread-in-flight)).
+The `pull_bench` table is from the code that syncs the whole-file planner's oversized chunks in one
+pass: 2 rounds in `target/bench_runs/r13/`
+([Whole-file planning syncs its oversized chunks in one pass](#whole-file-planning-syncs-its-oversized-chunks-in-one-pass)).
 
 ### Where this crate is not faster
 
@@ -420,16 +424,17 @@ for all 10 regions. No other library is measured here.
 
 ### Reading records
 
-`pull_bench` (`tmp/mg/rr/pull_new_{1..4}.txt`, 4 rounds, median ms of 5): the whole file through
-a `mapped_primary` + MAPQ >= 20 filter (3,548,664 records kept), one loop on the caller's thread.
+`pull_bench` (`target/bench_runs/r13/pull_new_{1,2}.tsv`, 2 rounds, median ms of 7-10): the whole
+file through a `mapped_primary` + MAPQ >= 20 filter (3,548,664 records kept), one loop on the
+caller's thread.
 
 | Loop | ms |
 |---|---:|
-| stock `MultithreadedReader` + `read_record` | 227.5 / 219.1 / 210.4 / 212.4 |
-| `raw_records()`, owned `RawRecord` | 164.0 / 155.6 / 162.4 / 162.1 |
-| `raw_records()`, reused buffer (`next_into`) | 153.5 / 150.2 / 155.1 / 154.9 |
-| `bam_records()`, owned `bam::Record` | 201.5 / 197.9 / 201.7 / 199.8 |
-| `bam_records()`, reused `Record` (`next_into`) | 165.8 / 163.3 / 164.7 / 165.4 |
+| stock `MultithreadedReader` + `read_record` | 224.7 / 221.5 |
+| `raw_records()`, owned `RawRecord` | 161.1 / 161.9 |
+| `raw_records()`, reused buffer (`next_into`) | 152.8 / 153.5 |
+| `bam_records()`, owned `bam::Record` | 191.7 / 190.2 |
+| `bam_records()`, reused `Record` (`next_into`) | 159.8 / 159.7 |
 
 `ergo_bench` whole file (`tmp/sq/rr/ergo_new_{1..4}.txt`, 4 rounds, median ms of 5, built on
 the code with the one-copy record decoder), no filter,
@@ -1113,3 +1118,61 @@ file heavy `records()` -2.4%; `io_api_bench` whole file stock 1-thread `read_rec
 `raw_records()` +2.5%, `raw_records().next_into` +3.3%. Not rerun (inside the band in the first
 pass, past it only after the rerun data was pooled): `batched_pileup_bench` A rust-htslib
 fetch+pileup (500 bp) +5.6%; `ergo_bench` whole file heavy `par_bridge()` -4.7%.
+
+### Whole-file planning syncs its oversized chunks in one pass
+
+The whole-file pull iterators (`records()`, `raw_records()`, `bam_records()`, `par_records()`)
+plan the file in 512 KiB chunks from the index and split every index chunk over twice that size
+at record starts found by speculative record sync. The planner synced one oversized chunk at a
+time, each in its own small parallel pass of 2-3 cut guesses, so on `chr20_slice.bam` (32 index
+chunks over 1 MiB, 70 guesses) every iterator began with 32 pool round trips one after another:
+about 10 ms in which the pool was mostly idle and the calling thread blocked 35-39 times
+(`perf record` of `fast_api_bench`, `tmp/r6/r12_ours_script.txt`). It now syncs the guesses of
+all oversized chunks in one parallel pass. The plan, records, order and errors are unchanged
+(`src/tests/whole_file_plan.rs` compares the plan with the one built one chunk at a time).
+
+Calling thread of `fast_api_bench`, whole file, light work, `records()`, 7 passes, 3 runs per
+build (`/proc/<pid>/task/<pid>/status` polled, `tmp/r6/r13_poll.txt`; stock blocked 29-65 times
+in round 12):
+
+| | before | after |
+|---|---:|---:|
+| voluntary context switches (blocks) per process | 348-388 | 111-123 |
+| burst at each pass start | 35-39 blocks within 9.1-13.0 ms | 4-9 blocks within 2.0-9.3 ms |
+
+Before is build `4ace47c21a28-d1415b7ff` (the code of `bb86aa086`), after is
+`e1ca2352c820-d75b57204` (this change on `e1ca2352c`), both built by
+`benchmarks/bench_cycle.sh build` in `target/bench_src` with 12 layouts,
+`RUSTFLAGS="-C llvm-args=-align-all-functions=6"` and rustc 1.100.1, 12 threads, input
+`tmp/bench_data/chr20_slice.bam`. Full run: `target/bench_runs/r13` (every program, a warm-up,
+then 2 rounds in ABBA order, each run in its own layout; `history.csv` round `r13-2026-12-18`).
+Rerun of the flagged rows: `target/bench_runs/r13-rerun` (4 rounds); outcomes in
+`tmp/r6/r13_confirm.txt`. Median ms, the 2 rounds of the full run, then the 4 of the rerun. This
+row moved:
+
+| Row | before | after |
+|---|---:|---:|
+| `pull_bench`: `raw_records().next_into` (reused buffer) | 159.2 / 157.1 / 162.9 / 162.0 / 162.0 / 161.3 | 152.8 / 153.5 / 154.7 / 158.9 / 154.7 / 155.8 |
+
+The other benchmarks were run and did not move. The other whole-file pull rows changed by less
+than their bands (full run, `pull_bench` -2.3% to -3.5%, `fast_api_bench` light `par_records()`
+-4.0%, `trait_route` light `bam_records()` -4.6%); `fast_api_bench` light `records()` read 306.5 /
+312.6 against 316.0 / 307.4 ms: the planning was about 10 ms of a 310 ms pass. Unresolved:
+`deep` V-uncapped `par-windows-500` -3.6%; `write_bench` level 1 stock MT writer -3.3%,
+rust-htslib Writer -3.4%, `par write_record(bam::Record)` +2.3%, whole contig
+`par_query_to_writer` -3.1%, keep-all `par_filter_to_writer` (recompress) -3.3%, level 6 keep-all
+`par_filter_to_writer` (pass-through) -3.6%. Not rerun (inside its band in the first pass): level 1
+keep-all `par_filter_to_writer` (pass-through) +2.8%. The flagged `write_bench` rows came from one
+disturbed round of the old build (level 1 stock MT writer 822.4 and 836.4 ms in the full run,
+688.5-699.1 ms in the rerun).
+
+Against the oldest build (`AGENTS.md`: every 5 rounds): this build against `f80e3f4bd973` (the
+code of round 5's commit, rebuilt with 12 layouts; the oldest build in `history.csv`,
+`cf25e02b3958-df10f49b1`, was made from a working tree and cannot be rebuilt), every program, 2
+rounds, no rerun: `target/bench_runs/r13-oldest`, `tmp/r6/r13_oldest_compare.txt`, `history.csv`
+round `r13-oldest-2026-12-18`. 44 rows were flagged. The faster ones are the changes recorded since
+(`StreamReader` -29% to -46%; `io::Reader` and `io::IndexedReader` -8% to -21%; `pull_bench`
+`raw_records()` -2.9%). One row is slower past the moved test: `depth_cap_bench` B
+`hts-batch-10000` +6.4%, a rust-htslib row that runs none of this crate's code. The other slower
+rows are inside their bands (at most `ergo_bench` light prototype `par_records()` +5.3%, band
++7.8%).
