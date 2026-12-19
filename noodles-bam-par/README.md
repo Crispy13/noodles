@@ -185,8 +185,9 @@ Stock is faster for one loop over the whole file on your thread with light work.
 faster when the work per record runs on the workers (`par_records()`, the `par_fold_*` calls), on
 region queries, and in pileup and depth, where it is compared with rust-htslib. With heavy work per
 record (bases, qualities and CIGAR) the whole-file loop takes 2583.2-2658.1 ms against
-2573.0-2677.3 ms for stock, and `par_records()` 416.8-462.9 ms. Writing alone is not faster than stock; reading and writing
-together is (BENCHMARKS.md, Writing).
+2573.0-2677.3 ms for stock, and `par_records()` 416.8-462.9 ms. Writing raw records at level 1 is
+about as fast as stock; at level 6, with `write_record`, and reading and writing together, this
+crate is faster (BENCHMARKS.md, Writing).
 
 ## Other tasks
 

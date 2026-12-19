@@ -249,6 +249,18 @@
     ms, `raw_records().next_into` 215.6-223.6 instead of 288.7-298.6 ms, and `par_fold_records`
     105.8-109.6 instead of 112.5-114.5 ms. Numbers in `BENCHMARKS.md`.
 
+  * bam-par/perf: `ParallelWriter` keeps `max(8 x pool threads, 64)` blocks in flight as batches
+    of 4 blocks by default (`batch_blocks`; before, 4 batches of `max(2 x threads, 16)` blocks,
+    the same number of blocks) and compresses each batch on one pool thread when at least as many
+    batches as pool threads can be in flight, as stock's `MultithreadedWriter` and htslib compress
+    each block on one thread; with a large explicit `batch_blocks` (fewer batches than threads) a
+    batch is still split across the pool. Before, every batch woke most of the pool. Block
+    boundaries, output bytes and errors are unchanged. On 12 threads `write_raw_record` takes
+    687.3-715.5 ms at level 1 instead of 920.3-981.0 ms (stock 692.9-757.3 ms) and
+    1437.2-1478.1 instead of 1779.7-1806.6 ms at level 6, read + write at level 1 774.2-800.1
+    instead of 1379.3-1452.4 ms (`write_bench`); the process's system time over 5 passes fell
+    from 9.35-10.17 to 3.39-3.84 s. Numbers in `BENCHMARKS.md`.
+
   * bam-par/docs: the comparisons with stock `noodles` in the README ("How fast") and
     `BENCHMARKS.md` use upstream after the merge `2a8298d79`, whose rewritten `MultithreadedReader`
     is about twice as fast on a whole file. Stock is now faster for one loop over the whole file

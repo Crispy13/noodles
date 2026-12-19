@@ -221,12 +221,14 @@ pub(crate) const TEST_PANIC_MARK: &[u8] = b"~~bam-par-test-panic-in-batch~~";
 #[cfg(test)]
 pub(crate) const TEST_ERR_MARK: &[u8] = b"~~bam-par-test-error-in-batch~~";
 
-/// Compresses every block of one batch (an owned pool job; runs on a pool worker).
+/// Compresses every block of one batch (an owned pool job; runs on a pool worker): in order on
+/// this thread with one compressor when `serial`, else split across the pool.
 fn compress_batch(
     src: Vec<Vec<u8>>,
     mut frames: Vec<Vec<u8>>,
     level: u32,
     lvl: CompressionLvl,
+    serial: bool,
 ) -> BatchDone {
     #[cfg(test)]
     let injected = {
@@ -235,13 +237,21 @@ fn compress_batch(
         has(TEST_ERR_MARK)
     };
     let mut lens = vec![0usize; src.len()];
-    let res = src
-        .par_iter()
-        .zip(frames.par_iter_mut())
-        .zip(lens.par_iter_mut())
-        .try_for_each(|((s, d), l)| {
-            with_compressor(level, lvl, |c| compress_bgzf_block(c, s, d)).map(|n| *l = n)
-        });
+    let res = if serial {
+        with_compressor(level, lvl, |c| {
+            src.iter()
+                .zip(frames.iter_mut())
+                .zip(lens.iter_mut())
+                .try_for_each(|((s, d), l)| compress_bgzf_block(c, s, d).map(|n| *l = n))
+        })
+    } else {
+        src.par_iter()
+            .zip(frames.par_iter_mut())
+            .zip(lens.par_iter_mut())
+            .try_for_each(|((s, d), l)| {
+                with_compressor(level, lvl, |c| compress_bgzf_block(c, s, d)).map(|n| *l = n)
+            })
+    };
     #[cfg(test)]
     let res = if injected {
         Err(io::Error::other("injected compression error"))
@@ -278,8 +288,26 @@ impl Failure {
     }
 }
 
-/// Maximum number of compressed batches in flight (queued or running on the pool) per writer.
-pub(crate) const MAX_INFLIGHT_BATCHES: usize = 4;
+/// Default `batch_blocks`: uncompressed blocks per compression batch.
+const DEFAULT_BATCH_BLOCKS: usize = 4;
+/// Blocks a writer keeps in flight (queued or compressing on the pool): this many per pool
+/// thread, at least [`MIN_INFLIGHT_BLOCKS`]. Before round 16 this was the default, 4 batches of
+/// `max(2 x threads, 16)` blocks, so memory in flight is unchanged.
+const INFLIGHT_BLOCKS_PER_THREAD: usize = 8;
+const MIN_INFLIGHT_BLOCKS: usize = 64;
+/// A writer always allows at least this many batches in flight (large explicit `batch_blocks`).
+const MIN_INFLIGHT_BATCHES: usize = 4;
+
+/// How many batches of `batch_blocks` blocks a writer on a pool of `n_threads` keeps in flight:
+/// enough for its block budget (see [`INFLIGHT_BLOCKS_PER_THREAD`]), at least
+/// [`MIN_INFLIGHT_BATCHES`].
+fn max_inflight_batches(n_threads: usize, batch_blocks: usize) -> usize {
+    n_threads
+        .saturating_mul(INFLIGHT_BLOCKS_PER_THREAD)
+        .max(MIN_INFLIGHT_BLOCKS)
+        .div_ceil(batch_blocks.max(1))
+        .max(MIN_INFLIGHT_BATCHES)
+}
 
 /// Builder for configuring a [`ParallelWriter`].
 ///
@@ -391,8 +419,13 @@ impl ParallelWriterBuilder {
     }
 
     /// Sets how many `65,280`-byte uncompressed blocks are staged per compression batch
-    /// (defaults to `max(pool_threads * 2, 16)`). Up to four batches are compressed in the
-    /// background while the caller keeps encoding.
+    /// (default `4`). Batches are compressed in the background while the caller keeps encoding:
+    /// up to `max(ceil(max(8 * pool_threads, 64) / batch_blocks), 4)` of them at once, which keeps
+    /// about `max(8 * pool_threads, 64)` blocks in flight. Each batch is compressed on one pool
+    /// thread when at least as many batches as pool threads can be in flight, as stock
+    /// `bgzf::io::MultithreadedWriter` and htslib compress each block on one thread; with fewer
+    /// (a large `batch_blocks`), each batch is split across the pool. The output bytes do not
+    /// depend on this setting.
     ///
     /// # Examples
     ///
@@ -478,7 +511,11 @@ impl ParallelWriterBuilder {
                 rayon::ThreadPool::current_num_threads,
             )
             .max(1);
-        let batch_blocks = self.batch_blocks.unwrap_or_else(|| (n_threads * 2).max(16));
+        let batch_blocks = self.batch_blocks.unwrap_or(DEFAULT_BATCH_BLOCKS);
+        let max_inflight = max_inflight_batches(n_threads, batch_blocks);
+        // With a batch per pool thread in flight, each batch compresses on one thread; fewer
+        // batches than threads still need the split to keep the pool busy.
+        let serial_compress = max_inflight >= n_threads;
 
         Ok(ParallelWriter {
             inner: Some(writer),
@@ -486,12 +523,14 @@ impl ParallelWriterBuilder {
             compression_lvl,
             pool,
             batch_blocks,
+            max_inflight,
+            serial_compress,
             recompress: self.recompress,
             staging: Vec::with_capacity(MAX_BGZF_UNCOMPRESSED_SIZE),
             pending: Vec::with_capacity(batch_blocks),
-            inflight: Mutex::new(VecDeque::with_capacity(MAX_INFLIGHT_BATCHES)),
-            free_uncomp: Vec::with_capacity(batch_blocks),
-            free_frames: Vec::with_capacity(batch_blocks),
+            inflight: Mutex::new(VecDeque::with_capacity(max_inflight)),
+            free_uncomp: Vec::new(),
+            free_frames: Vec::new(),
             encoder: bam::io::Writer::from(Vec::with_capacity(1024)),
             bytes_written: 0,
             copied_blocks: 0,
@@ -529,8 +568,9 @@ impl ParallelWriterBuilder {
 ///
 /// Supports both [`noodles_sam::alignment::io::Write`] / [`Self::write_record`] and zero-decode raw
 /// passthrough via [`Self::write_raw_record`], staging uncompressed BAM records into `65,280`-byte
-/// blocks. Full batches of blocks are compressed on the Rayon pool in the background (a few
-/// batches in flight, memory bounded) while the caller keeps encoding; finished batches are
+/// blocks. Full batches of blocks are compressed on the Rayon pool in the background (about
+/// `max(8 x pool threads, 64)` blocks in flight, memory bounded; see
+/// [`ParallelWriterBuilder::batch_blocks`]) while the caller keeps encoding; finished batches are
 /// written to the sink strictly in submission order, on the caller's thread only, so the sink
 /// needs no `Send` bound.
 ///
@@ -569,6 +609,10 @@ pub struct ParallelWriter<W: Write> {
     compression_lvl: CompressionLvl,
     pool: Option<Arc<rayon::ThreadPool>>,
     batch_blocks: usize,
+    /// Batches in flight at most (see [`ParallelWriterBuilder::batch_blocks`]).
+    max_inflight: usize,
+    /// Whether each batch is compressed on one pool thread (else split across the pool).
+    serial_compress: bool,
     recompress: bool,
     staging: Vec<u8>,
     /// Full uncompressed blocks not yet submitted as a batch.
@@ -576,6 +620,7 @@ pub struct ParallelWriter<W: Write> {
     /// Receivers of the batches being compressed, oldest first. A `Mutex` (only ever accessed
     /// through `get_mut`) keeps the writer `Sync` whenever `W` is.
     inflight: Mutex<VecDeque<mpsc::Receiver<JobResult<BatchDone>>>>,
+    /// Recycled block and frame buffers, at most [`Self::recycled_buffers`] of each.
     free_uncomp: Vec<Vec<u8>>,
     free_frames: Vec<Vec<u8>>,
     /// Reused for every encoded record, so its internal buffer is allocated once.
@@ -595,6 +640,7 @@ impl<W: Write> fmt::Debug for ParallelWriter<W> {
         f.debug_struct("ParallelWriter")
             .field("compression_level", &self.compression_level)
             .field("batch_blocks", &self.batch_blocks)
+            .field("max_inflight_batches", &self.max_inflight)
             .field("bytes_written", &self.bytes_written)
             .field("finished", &self.finished)
             .finish_non_exhaustive()
@@ -709,6 +755,18 @@ impl<W: Write> ParallelWriter<W> {
         self.peak_inflight
     }
 
+    /// `(batch_blocks, batches in flight at most, each batch compressed on one pool thread)`.
+    #[cfg(test)]
+    pub(crate) fn batch_shape(&self) -> (usize, usize, bool) {
+        (self.batch_blocks, self.max_inflight, self.serial_compress)
+    }
+
+    /// How many block buffers (and as many frame buffers) are kept for reuse: one per block that
+    /// can be in flight, so a writer in steady state allocates none.
+    fn recycled_buffers(&self) -> usize {
+        self.max_inflight.saturating_mul(self.batch_blocks)
+    }
+
     /// Whether the producers may copy input blocks verbatim (see
     /// [`ParallelWriterBuilder::recompress`]).
     #[inline]
@@ -811,24 +869,29 @@ impl<W: Write> ParallelWriter<W> {
         Ok(())
     }
 
-    /// Spawns the staged blocks as one owned compression job. First makes room (writing the
-    /// oldest finished batch, waiting for it if needed) when [`MAX_INFLIGHT_BATCHES`] are
-    /// already in flight, then writes whatever has already finished without blocking.
+    /// Spawns the staged blocks as one owned compression job (compressed on one pool thread, or
+    /// split across the pool; see [`ParallelWriterBuilder::batch_blocks`]). First makes room
+    /// (writing the oldest finished batch, waiting for it if needed) when the writer's maximum of
+    /// batches are already in flight, then writes whatever has already finished without blocking.
     fn submit_pending(&mut self) -> Result<(), Failure> {
         if self.pending.is_empty() {
             return Ok(());
         }
-        while self.inflight().len() >= MAX_INFLIGHT_BATCHES {
+        while self.inflight().len() >= self.max_inflight {
             self.write_oldest()?;
         }
         let src = std::mem::replace(&mut self.pending, Vec::with_capacity(self.batch_blocks));
         let frames: Vec<Vec<u8>> = (0..src.len())
             .map(|_| self.free_frames.pop().unwrap_or_default())
             .collect();
-        let (level, lvl) = (self.compression_level, self.compression_lvl);
+        let (level, lvl, serial) = (
+            self.compression_level,
+            self.compression_lvl,
+            self.serial_compress,
+        );
         let (tx, rx) = mpsc::channel();
         spawn_catching(self.pool.as_deref(), tx, move || {
-            compress_batch(src, frames, level, lvl)
+            compress_batch(src, frames, level, lvl, serial)
         });
         self.inflight().push_back(rx);
         #[cfg(test)]
@@ -906,14 +969,15 @@ impl<W: Write> ParallelWriter<W> {
             }
             self.bytes_written = self.bytes_written.saturating_add(len as u64);
         }
+        let keep = self.recycled_buffers();
         for mut buf in src {
             buf.clear();
-            if self.free_uncomp.len() < self.batch_blocks {
+            if self.free_uncomp.len() < keep {
                 self.free_uncomp.push(buf);
             }
         }
         for buf in frames {
-            if self.free_frames.len() < self.batch_blocks {
+            if self.free_frames.len() < keep {
                 self.free_frames.push(buf);
             }
         }

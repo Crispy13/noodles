@@ -42,6 +42,7 @@ commit `5fe581b32` has them.
   - [Whole-file planning syncs its oversized chunks in one pass](#whole-file-planning-syncs-its-oversized-chunks-in-one-pass)
   - [Record sync checks each record of a waiting chain once](#record-sync-checks-each-record-of-a-waiting-chain-once)
   - [Record sync skips offsets whose block size cannot be in range](#record-sync-skips-offsets-whose-block-size-cannot-be-in-range)
+  - [`ParallelWriter` compresses each batch on one pool thread](#parallelwriter-compresses-each-batch-on-one-pool-thread)
 
 ## How benchmarks are run and compared
 
@@ -279,6 +280,9 @@ pass: 2 rounds in `target/bench_runs/r13/`
 The long-read table is from the code whose record sync skips offsets whose block size cannot be in
 range: 4 rounds in `target/bench_runs/r15-rerun/`
 ([Record sync skips offsets whose block size cannot be in range](#record-sync-skips-offsets-whose-block-size-cannot-be-in-range)).
+The `write_bench` table and the writing rows of the `io` API table are from the code that
+compresses each `ParallelWriter` batch on one pool thread: 4 rounds in `target/bench_runs/r16-rerun/`
+([`ParallelWriter` compresses each batch on one pool thread](#parallelwriter-compresses-each-batch-on-one-pool-thread)).
 
 ### Where this crate is not faster
 
@@ -306,11 +310,12 @@ range: 4 rounds in `target/bench_runs/r15-rerun/`
   263.2-265.9 against 110.3-111.7 and 166.7-168.3 ms). Probably the cost of a workaround: the
   `loffset`s of that CSI are not usable, so this crate reads the ancestor bins' chunks from
   their start (`TODO.md`; the share of this cost was not measured).
-- **Writing**: `write_raw_record` takes 897.4-911.8 ms at level 1 and 1686.0-1800.1 ms at level 6,
-  against stock 677.6-688.6 and 1430.8-1479.7 ms; `write_record` and `write_alignment_record` are
-  at most as fast as stock (level 1: 68.6-73.6 against 65.3-68.8 ms). Reading and writing
-  together is still faster (pipe, level 1: 1345.2-1403.3 against 1526.3-1540.0 ms), and so are
-  filter + write (`bam_io_bench`) and subsets (below).
+- **Writing raw records at level 1** is about equal to stock: `write_raw_record` takes
+  687.3-715.5 ms against 692.9-716.7 ms (`write_bench`, `r16-rerun`). Probably because the calling
+  thread still encodes, stages and writes to the sink itself, where stock writes from a thread of
+  its own (not measured; `TODO.md`). At level 6 (1437.2-1454.8 against 1572.0-1625.6 ms), with
+  `write_record` at both levels and `write_alignment_record` at level 1 (level 6 was not rerun),
+  and for read + write, filter + write (`bam_io_bench`) and subsets (below), this crate is faster.
 - **`MultiBamReader::par_pileup`** (`multi_mid_bench`) has no other library to compare with.
 
 ### Site pileup, summary
@@ -524,20 +529,24 @@ MAPQ >= 20 filter:
 | Streaming read (`StreamReader`), from `target/bench_runs/r11-rerun/bamio_new_{1..4}.tsv` | 226.7 / 232.2 / 234.9 / 220.0 | - | 142.0 / 143.3 / 143.9 / 143.4 |
 | Sequence + quality to ASCII (FASTQ-style), `RecordRefExt` `decode_*_into` | 231.7 / 231.5 / 226.5 / 233.4 | - | 119.7 / 125.8 / 118.8 / 118.8 |
 
-`write_bench` (`tmp/mg/rr/write_new_{1..4}.txt`, 4 rounds, median ms of 5), output to `/dev/shm`.
+`write_bench` (`target/bench_runs/r16-rerun/write_new_{1..4}.tsv`, 4 rounds, median ms of 5), output
+to `/dev/shm`, from the code that compresses each `ParallelWriter` batch on one pool thread
+([`ParallelWriter` compresses each batch on one pool thread](#parallelwriter-compresses-each-batch-on-one-pool-thread)).
 "Raw" writes 6,337,700 pre-loaded records; "record" writes 300,000; "pipe" reads and writes the
-whole file.
+whole file. The `noodles-bam-par` cell of record (`RecordBuf`), level 6, was not rerun; it has
+the 2 rounds of the full run (`target/bench_runs/r16/write_new_{1,2}.tsv`), the first with its
+stock control at 158.9 ms.
 
 | Run | stock noodles | rust-htslib | `noodles-bam-par` |
 |---|---:|---:|---:|
-| raw, level 1 | 677.6 / 688.6 / 684.7 / 688.0 | 812.0 / 1096.6 / 816.7 / 1120.6 | 904.2 / 910.0 / 897.4 / 911.8 (`write_raw_record`) |
-| record (`bam::Record`), level 1 | 65.4 / 67.2 / 68.8 / 65.3 | - | 68.6 / 73.6 / 72.0 / 69.1 |
-| record (`RecordBuf`), level 1 | 105.6 / 107.2 / 104.3 / 105.6 | - | 107.8 / 112.2 / 110.6 / 112.1 |
-| pipe, level 1 | 1537.1 / 1540.0 / 1526.3 / 1536.0 | 1396.5 / 1415.3 / 1407.6 / 1385.6 | 1403.3 / 1373.9 / 1368.3 / 1345.2 (`raw_records` -> `write_raw_record`) |
-| raw, level 6 | 1479.7 / 1430.8 / 1452.0 / 1437.7 | 2103.4 / 2111.7 / 2088.5 / 2088.7 | 1800.1 / 1687.3 / 1737.3 / 1686.0 (`write_raw_record`) |
-| record (`bam::Record`), level 6 | 97.2 / 102.1 / 95.1 / 92.0 | - | 95.6 / 108.4 / 99.6 / 91.2 |
-| record (`RecordBuf`), level 6 | 122.2 / 115.6 / 115.5 / 112.2 | - | 120.8 / 132.8 / 125.2 / 125.6 |
-| pipe, level 6 | 2109.2 / 2131.9 / 2123.6 / 2115.5 | 2346.2 / 2321.8 / 2299.3 / 2323.8 | 2047.4 / 2036.5 / 1992.9 / 2104.0 (`raw_records` -> `write_raw_record`) |
+| raw, level 1 | 704.3 / 716.7 / 701.0 / 692.9 | 802.2 / 816.2 / 827.7 / 833.1 | 687.3 / 692.5 / 693.4 / 715.5 (`write_raw_record`) |
+| record (`bam::Record`), level 1 | 66.9 / 67.4 / 69.9 / 69.2 | - | 60.7 / 60.4 / 63.0 / 64.0 |
+| record (`RecordBuf`), level 1 | 104.8 / 107.5 / 106.6 / 113.8 | - | 99.5 / 101.8 / 101.9 / 103.8 |
+| pipe, level 1 | 1616.4 / 1564.7 / 1584.7 / 1586.8 | 1177.0 / 1180.0 / 1190.7 / 1210.0 | 782.8 / 774.2 / 798.7 / 795.9 (`raw_records` -> `write_raw_record`) |
+| raw, level 6 | 1573.0 / 1625.6 / 1572.0 / 1574.8 | 2246.2 / 2275.7 / 2268.5 / 2250.6 | 1454.8 / 1440.8 / 1453.5 / 1437.2 (`write_raw_record`) |
+| record (`bam::Record`), level 6 | 95.7 / 96.6 / 96.5 / 97.5 | - | 89.9 / 92.9 / 92.0 / 90.0 |
+| record (`RecordBuf`), level 6 | 117.9 / 121.5 / 119.7 / 123.0 | - | 152.1 / 113.5 (full run) |
+| pipe, level 6 | 2208.0 / 2237.7 / 2247.7 / 2263.9 | 2440.6 / 2456.0 / 2446.0 / 2548.0 | 1561.6 / 1573.4 / 1556.7 / 1575.5 (`raw_records` -> `write_raw_record`) |
 
 "Subset" copies BGZF blocks it does not need to change (pass-through) unless `recompress(true)`
 is set. No stock column; from the code of `7b9c5adfb` (`tmp/sc/rr/write_new_{1..4}.txt`, 4 rounds,
@@ -656,11 +665,14 @@ the one before it, with the same instruction count (see that entry).
 133.3 / 133.3 / 133.1 / 132.5, 212.2 / 211.4 / 211.7 / 210.9 and 375.2 / 373.3 / 374.2 / 372.9 ms on
 the four region rows (300 x 1 kbp, 100 x 100 kbp, 10 x 5 Mbp, 1 x 64 Mbp).
 
-Writing (from `tmp/mg/stock/io_new_{1..4}.txt`, before that change; `io::Writer` did not move in
-it): the first 500,000 records of the input to `/dev/shm` at level 6 (each run writes,
-finishes, then inflates and checksums the file; both outputs are 23.4 MiB), median ms, rounds 1
-to 4: stock `MultithreadedWriter` on 12 threads 158.3 / 155.6 / 161.5 / 153.5, `io::Writer`
-158.1 / 154.9 / 155.0 / 151.8. They are equal.
+Writing (from `target/bench_runs/r16-rerun/io_new_{1..4}.tsv`, the code that compresses each
+`ParallelWriter` batch on one pool thread,
+[`ParallelWriter` compresses each batch on one pool thread](#parallelwriter-compresses-each-batch-on-one-pool-thread)):
+the first 500,000 records of the input to `/dev/shm` at level 6 (each run writes, finishes, then
+inflates and checksums the file; both outputs are 23.4 MiB), median ms, rounds 1 to 4: stock
+`MultithreadedWriter` on 12 threads 159.1 / 158.9 / 166.8 / 158.9, `io::Writer`
+157.1 / 151.5 / 158.2 / 151.9. Before that change they were equal (158.3 / 155.6 / 161.5 / 153.5
+against 158.1 / 154.9 / 155.0 / 151.8, `tmp/mg/stock/io_new_{1..4}.txt`).
 
 ### Chunk target for mid-size regions (`7cc71fdcd`)
 
@@ -1287,3 +1299,109 @@ alone, band +3.1%; 5.425e11 instructions in both, `tmp/r6/r15_instr_write.txt`),
 rust-htslib Writer moved +9.1% (+17.3% in the rerun alone); `fast_api_bench` 100 x 100 kb heavy
 `par_query_fold` -4.4% (7.197e10 against 7.198e10, `tmp/r6/r15_instr_fast.txt`). The control
 `fast_api_bench` 300 x 1 kb noodles 12T `query().records()` also passed the moved test, +2.2%.
+
+### `ParallelWriter` compresses each batch on one pool thread
+
+`ParallelWriter` encodes and stages records into blocks of 65,280 bytes on the calling thread and
+hands them to the pool in batches. It kept 4 batches of `max(2 x threads, 16)` blocks in flight
+(96 blocks at 12 threads), and each batch job split its blocks again across the pool
+(`compress_batch`), so every batch woke most of the workers, which then went back to sleep. It
+now keeps the same number of blocks in flight, `max(8 x pool threads, 64)`, as batches of 4 blocks
+(24 batches at 12 threads; at least 4 batches for a large explicit `batch_blocks`), and compresses
+each batch on one pool thread with one compressor, as stock's `MultithreadedWriter` and htslib
+compress each block on one thread. With fewer batches in flight than pool threads (an explicit
+`batch_blocks` large enough) a batch is still split across the pool. The free lists keep buffers
+for the whole window instead of one batch. Block boundaries, output bytes and errors are
+unchanged: `src/tests/writer_defaults.rs` checks the documented shape, and the byte-identity and
+fault-injection tests of `src/tests/cycle7_batch_c.rs` run on both paths.
+
+On the old build, a profile of the raw level-1 row (`perf record`, `cycles:u` and
+`instructions:u`, 12 threads; the files were not kept) showed `deflate_compress_fastest` with the
+same instructions as in stock's writer (87,986 against 87,845 samples) but 14.5% more cycles
+(29,322 against 25,598), and at 6 threads the row took 1,091 against 893 ms for stock.
+
+Three defaults of `batch_blocks` were swept first, each against the old build (`write_bench` raw,
+record and pipe rows at levels 1 and 6, `bam_io_bench` filter + write, 2 rounds;
+`target/bench_runs/sweep16-{B4,B2,B1}`, builds `90e9152559bb-{d9ba83f7a,d8169e740,d6cce000b}`,
+`tmp/r6/r16_sweep_table.txt`). Range of the 2 runs of each variant, median ms, and of the old
+build's 6 runs over the three sweeps. B4 was taken: it is faster than the old build on every
+`ParallelWriter` row and faster than B2 on every `record` row; B1 is slower than the old build on
+level 6 `RecordBuf`. B4's widest range, raw level 1, comes from one run (829.5 ms) in which the
+stock row also read high:
+
+| Row | before | B4 (taken) | B2 | B1 |
+|---|---:|---:|---:|---:|
+| raw, level 1, `write_raw_record` | 909.5-1117.8 | 660.2-829.5 | 687.8-711.3 | 662.8-685.6 |
+| raw, level 6, `write_raw_record` | 1802.6-2104.1 | 1469.2-1610.7 | 1525.2-1545.4 | 1553.1-1555.5 |
+| record (`bam::Record`), level 1 | 74.1-81.8 | 60.7-62.4 | 65.4-65.7 | 75.3-75.6 |
+| record (`RecordBuf`), level 1 | 111.0-131.9 | 101.6-102.5 | 106.5-106.6 | 100.5-101.2 |
+| record (`bam::Record`), level 6 | 95.4-108.1 | 91.4-92.6 | 93.7-95.6 | 89.1-89.5 |
+| record (`RecordBuf`), level 6 | 125.6-131.4 | 115.6-115.9 | 118.8-120.5 | 136.1-139.0 |
+| pipe, level 1 | 1400.4-1557.8 | 800.7-803.8 | 800.3-815.3 | 824.7-861.8 |
+| pipe, level 6 | 2136.8-2227.0 | 1613.4-1711.8 | 1662.5-1667.0 | 1671.3-1678.3 |
+| `bam_io_bench` filter + write (does not compress through batches) | 970.7-1001.5 | 1023.6-1067.0 | 957.3-980.3 | 976.4-984.1 |
+
+The stock rows of the same runs moved by up to 10% between sweeps (raw level 1: 695.5-726.5 ms
+with the old build, 745.5-852.5, 717.6-719.6 and 686.2-694.3 in the B4, B2 and B1 runs).
+
+Profile of the raw level-1 row, 12 threads, 5 passes, two runs per build in the order old, new,
+new, old (`/usr/bin/time` and `/proc/<pid>/task/*`, plain link of each build,
+`tmp/r6/r16_cpu.sh`, `tmp/r6/r16_cpu.txt`). The per-thread split is from the first run of each
+build; in the other two the last snapshot missed threads that had already exited:
+
+| | before | after |
+|---|---:|---:|
+| median ms | 1001.1 / 1004.5 | 735.8 / 730.8 |
+| user / system time of the process | 30.03-31.64 / 9.35-10.17 s | 29.46-29.74 / 3.39-3.84 s |
+| voluntary / involuntary context switches of the process | 162,586-165,755 / 42,338-45,035 | 28,747-29,950 / 8,768-9,372 |
+| pool threads: system time, voluntary context switches | 6.36 s, 161,093 | 0.91 s, 25,453 |
+| calling thread: system time, voluntary context switches (waits for a batch) | 3.53 s, 1,459 | 2.82 s, 4,464 |
+| peak RSS (mostly the 6.3 M preloaded records) | 1,817,660-1,817,800 KiB | 1,817,400-1,817,660 KiB |
+
+The calling thread now waits more often, for a smaller batch each time. Most of the old pool
+system time was rayon's `sched_yield` rounds before each sleep (`rayon-core` 1.13,
+`sleep/mod.rs`).
+
+Before is build `856e038fb917-db9ab08b7` (the code of `90e915255`), after is
+`90e9152559bb-d9ba83f7a` (this change on `90e915255`), both built by `benchmarks/bench_cycle.sh
+build` in `target/bench_src` with 12 layouts, `RUSTFLAGS="-C llvm-args=-align-all-functions=6"`
+and rustc 1.100.1 (records in `target/bench_bins/<id>/build.txt`), 12 threads, input
+`tmp/bench_data/chr20_slice.bam`, output to `/dev/shm`. Full run: `target/bench_runs/r16` (every
+program, a warm-up, then 2 rounds in ABBA order, each run in its own layout; `history.csv` round
+`r16-2026-12-19`). Rerun of the flagged rows: `target/bench_runs/r16-rerun` (4 rounds); outcomes
+in `tmp/r6/r16_compare_with.txt`, rows in `tmp/r6/r16_moved_rows.txt`. Median ms (of 5 in
+`write_bench`, of 7 in `io_api_bench`), the 2 rounds of the full run, then the 4 of the rerun,
+with the change over the 6 rounds. These rows moved:
+
+| Row | before | after | change |
+|---|---:|---:|---:|
+| `write_bench` raw, level 1, `write_raw_record` | 981.0 / 939.4 / 920.3 / 953.1 / 939.0 / 950.4 | 710.2 / 691.7 / 687.3 / 692.5 / 693.4 / 715.5 | -26.3% |
+| `write_bench` raw, level 6, `write_raw_record` | 1797.7 / 1784.1 / 1806.6 / 1779.7 / 1794.4 / 1784.4 | 1478.1 / 1446.6 / 1454.8 / 1440.8 / 1453.5 / 1437.2 | -18.9% |
+| `write_bench` record, level 1, `write_record(bam::Record)` | 74.7 / 74.2 / 74.1 / 74.4 / 74.6 / 75.2 | 61.6 / 59.8 / 60.7 / 60.4 / 63.0 / 64.0 | -17.4% |
+| `write_bench` record, level 1, `write_alignment_record(RecordBuf)` | 116.0 / 112.7 / 112.4 / 113.8 / 112.5 / 114.5 | 101.9 / 102.1 / 99.5 / 101.8 / 101.9 / 103.8 | -10.4% |
+| `write_bench` record, level 6, `write_record(bam::Record)` | 96.7 / 96.7 / 96.9 / 99.0 / 97.4 / 97.3 | 93.3 / 90.2 / 89.9 / 92.9 / 92.0 / 90.0 | -6.1% |
+| `write_bench` pipe, level 1, `raw_records` -> `write_raw_record` | 1440.2 / 1420.4 / 1414.7 / 1452.4 / 1379.3 / 1444.1 | 800.1 / 785.2 / 782.8 / 774.2 / 798.7 / 795.9 | -44.6% |
+| `write_bench` pipe, level 6, `raw_records` -> `write_raw_record` | 2133.2 / 2142.5 / 2134.7 / 2145.4 / 2127.3 / 2156.9 | 1583.8 / 1548.1 / 1561.6 / 1573.4 / 1556.7 / 1575.5 | -26.8% |
+| `io_api_bench` writing records, level 6, `io::Writer` | 158.4 / 160.8 / 158.2 / 163.8 / 159.3 / 157.6 | 150.0 / 149.4 / 157.1 / 151.5 / 158.2 / 151.9 | -4.2% |
+
+Stock in the same runs, after: raw level 1 692.9-757.3 ms, raw level 6 1502.8-1625.6, record
+level 1 `bam::Record` 66.2-69.9, `RecordBuf` 104.8-113.8, record level 6 `bam::Record` 95.4-98.0,
+pipe level 1 1564.7-1616.4 and level 6 2197.9-2263.9, `io` writing 158.9-166.8. The record row at
+level 6 with `RecordBuf` read 131.7 / 128.6 before and 152.1 / 113.5 ms after in the full run, the
+first after run with its stock control at 158.9 ms; it was inside its band and not rerun.
+
+Moved, but not by this change: `write_bench` subset, level 1, 1000 regions,
+`par_query_to_writer` (pass-through), 181.8 / 176.9 / 174.0 / 178.2 / 178.3 / 178.6 to
+176.6 / 197.8 / 179.6 / 180.4 / 182.6 / 187.3 ms (+3.3%, the rerun alone +2.9% against a band of
+2.6%). It uses `ParallelWriter` only for the header (one small batch), a flush, its packer's
+already compressed bytes and the EOF block; the packer, which does all of its compression, is
+unchanged. `bench_cycle.sh instr` counts the same instructions in both builds (6.243e+10, 3 runs
+each, `tmp/r6/r16_instr_subset.txt`), so it is left unresolved, as the rows of rounds 14 and 15
+that never ran the changed code.
+
+The other benchmarks were run and did not move. Unresolved (change over the 6 rounds):
+`chunk_sweep` 1 x 64 Mbp 4096 KiB `par_depth` +2.1%; `io_api_bench` 10 x 5 Mbp light
+`io::IndexedReader` `query().read_record()` -2.5%; and the controls `batched_pileup_bench` C
+rust-htslib fetch+pileup (2000 bp) +2.7%, `trait_route` whole file light stock
+`MultithreadedReader` `read_record()` +4.0%, `write_bench` level 6 stock MT writer (raw) +2.0%
+and stock `write_alignment_record(RecordBuf)` +3.8%.

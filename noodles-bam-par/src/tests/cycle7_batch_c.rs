@@ -3,8 +3,8 @@
 
 use super::*;
 use crate::writer::{
-    BGZF_EOF, MAX_BGZF_UNCOMPRESSED_SIZE, MAX_INFLIGHT_BATCHES, TEST_ERR_MARK, TEST_PANIC_MARK,
-    compress_bgzf_block, parse_compression_level,
+    BGZF_EOF, MAX_BGZF_UNCOMPRESSED_SIZE, TEST_ERR_MARK, TEST_PANIC_MARK, compress_bgzf_block,
+    parse_compression_level,
 };
 use std::{
     io::{Read, Write},
@@ -157,7 +157,12 @@ fn c1_pipelined_writer_is_byte_identical_to_sequential_reference() -> io::Result
                     Op::Compressed(b) => pw.write_compressed_bytes(b)?,
                 }
             }
-            assert!(pw.peak_inflight() <= MAX_INFLIGHT_BATCHES);
+            let (_, window, _) = pw.batch_shape();
+            assert!(
+                pw.peak_inflight() <= window,
+                "threads={threads} batch={batch}: peak {} over the window of {window} batches",
+                pw.peak_inflight()
+            );
             pw.finish()?;
             let got = sink.bytes();
             assert!(
@@ -180,12 +185,21 @@ fn c1_in_flight_window_is_bounded_and_pipelined() -> io::Result<()> {
         .threads(2)
         .batch_blocks(1)
         .build(Vec::new())?;
-    for _ in 0..600 {
+    // One-block batches: the window is max(ceil(64 / 1), 4) = 64 batches on 2 threads
+    // (`ParallelWriterBuilder::batch_blocks`). Stage three windows' worth of blocks.
+    let (_, window, _) = pw.batch_shape();
+    assert_eq!(window, 64);
+    let records = 3 * window * MAX_BGZF_UNCOMPRESSED_SIZE / 8_000;
+    for _ in 0..records {
         pw.write_raw_record(&random_raw(&mut rng, 8_000))?;
     }
     // Many one-block batches were submitted, yet never more than the window at once; the window
     // does fill (the pipeline really overlaps compression with staging).
-    assert!(pw.peak_inflight() <= MAX_INFLIGHT_BATCHES);
+    assert!(
+        pw.peak_inflight() <= window,
+        "peak {} over the window of {window} batches",
+        pw.peak_inflight()
+    );
     assert!(pw.peak_inflight() >= 2, "peak {}", pw.peak_inflight());
     pw.finish()?;
     Ok(())
@@ -335,14 +349,26 @@ fn c1_compression_error_and_job_panic_latch_without_further_output() -> io::Resu
         raws[70][100..100 + mark.len()].copy_from_slice(mark);
         raws
     };
-    for (mark, is_panic) in [(TEST_ERR_MARK, false), (TEST_PANIC_MARK, true)] {
+    // Both compression paths: each batch on one pool thread (3 threads, 32 batches of 2 blocks in
+    // flight) and each batch split across the pool (8 threads, 4 batches of 16 blocks).
+    let shapes = [(3usize, 2usize, true), (8, 16, false)];
+    for ((mark, is_panic), (threads, batch, serial)) in
+        [(TEST_ERR_MARK, false), (TEST_PANIC_MARK, true)]
+            .into_iter()
+            .flat_map(|m| shapes.map(|s| (m, s)))
+    {
         let raws = with_mark(mark);
         let sink = SharedSink::default();
         let mut pw = ParallelWriter::builder()
             .compression_level(1)
-            .threads(3)
-            .batch_blocks(2)
+            .threads(threads)
+            .batch_blocks(batch)
             .build(sink.clone())?;
+        assert_eq!(
+            pw.batch_shape().2,
+            serial,
+            "threads={threads} batch={batch}"
+        );
         let outcome = catch_unwind(AssertUnwindSafe(|| -> io::Result<()> {
             for r in &raws {
                 pw.write_raw_record(r)?;
@@ -359,7 +385,9 @@ fn c1_compression_error_and_job_panic_latch_without_further_output() -> io::Resu
                 assert!(msg.contains("injected batch panic"), "{msg}");
             }
             (Ok(Err(e)), false) => assert!(e.to_string().contains("injected compression error")),
-            (other, _) => panic!("unexpected outcome (panic={is_panic}): {other:?}"),
+            (other, _) => panic!(
+                "unexpected outcome (panic={is_panic}, threads={threads} batch={batch}): {other:?}"
+            ),
         }
         let at_error = sink.bytes();
         // Frames before the failing batch are whole blocks; the writer is latched.
