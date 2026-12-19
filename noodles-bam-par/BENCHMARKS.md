@@ -41,6 +41,7 @@ commit `5fe581b32` has them.
   - [`StreamReader` keeps a batch per pool thread in flight](#streamreader-keeps-a-batch-per-pool-thread-in-flight)
   - [Whole-file planning syncs its oversized chunks in one pass](#whole-file-planning-syncs-its-oversized-chunks-in-one-pass)
   - [Record sync checks each record of a waiting chain once](#record-sync-checks-each-record-of-a-waiting-chain-once)
+  - [Record sync skips offsets whose block size cannot be in range](#record-sync-skips-offsets-whose-block-size-cannot-be-in-range)
 
 ## How benchmarks are run and compared
 
@@ -275,9 +276,9 @@ The stream table and the streaming row of `bam_io_bench` are from the code that 
 The `pull_bench` table is from the code that syncs the whole-file planner's oversized chunks in one
 pass: 2 rounds in `target/bench_runs/r13/`
 ([Whole-file planning syncs its oversized chunks in one pass](#whole-file-planning-syncs-its-oversized-chunks-in-one-pass)).
-The long-read table is from the code whose record sync checks each record of a waiting chain once:
-4 rounds in `target/bench_runs/r14-rerun/`
-([Record sync checks each record of a waiting chain once](#record-sync-checks-each-record-of-a-waiting-chain-once)).
+The long-read table is from the code whose record sync skips offsets whose block size cannot be in
+range: 4 rounds in `target/bench_runs/r15-rerun/`
+([Record sync skips offsets whose block size cannot be in range](#record-sync-skips-offsets-whose-block-size-cannot-be-in-range)).
 
 ### Where this crate is not faster
 
@@ -292,8 +293,8 @@ The long-read table is from the code whose record sync checks each record of a w
   Noted in `TODO.md`.
 - **`bam_records().par_bridge()`** takes 2563.79-2705.99 ms on the whole file: rayon's bridge pulls
   one record at a time through a lock. Use `par_records()` or a `par_fold_*` call.
-- **Unindexed long reads**: `par_fold_records` takes 113.4-114.3 ms against stock 99.1-101.5 ms,
-  and `raw_records()` 291.5-298.4 ms, of which 179.9-185.8 ms is planning before the first record
+- **Unindexed long reads**: `par_fold_records` takes 106.0-109.6 ms against stock 100.9-106.3 ms,
+  and `raw_records()` 215.6-223.6 ms, of which 100.8-107.3 ms is planning before the first record
   (`TODO.md`).
 - **`io::IndexedReader` on large regions**: 1 x 64 Mbp with light work takes 480.6-494.3 ms
   against 467.5-481.9 ms for stock in the same runs (`fast_api_bench`, `r7-rerun`), about equal;
@@ -465,15 +466,15 @@ Streaming from a `Read` with `StreamReader` (`stream_bench`,
 | Pipe | 380.2 / 375.4 / 383.5 / 375.7 | 263.0 / 268.7 / 266.6 / 263.6 |
 
 Long reads without an index (`longread_bench`, `tmp/bench_data/longread.bam`, 300.9 MiB, 1,128
-records made by `gen_longread`; `target/bench_runs/r14-rerun/long_new_{1..4}.txt`, 4 rounds, median
+records made by `gen_longread`; `target/bench_runs/r15-rerun/long_new_{1..4}.txt`, 4 rounds, median
 ms of 5):
 
 | Run | ms |
 |---|---:|
-| stock `MultithreadedReader` + `read_record` | 99.1 / 100.4 / 101.3 / 101.5 |
-| `par_fold_records` | 114.3 / 113.4 / 114.3 / 114.2 |
-| `raw_records()` creation alone (planning the unindexed file) | 179.9 / 181.5 / 182.1 / 185.8 |
-| `raw_records().next_into`, creation included | 295.9 / 291.5 / 298.4 / 296.3 |
+| stock `MultithreadedReader` + `read_record` | 101.6 / 100.9 / 106.3 / 101.0 |
+| `par_fold_records` | 106.0 / 106.4 / 109.6 / 106.2 |
+| `raw_records()` creation alone (planning the unindexed file) | 100.9 / 101.9 / 107.3 / 100.8 |
+| `raw_records().next_into`, creation included | 215.6 / 216.8 / 220.1 / 223.6 |
 
 ### Region queries
 
@@ -1234,3 +1235,55 @@ moved test, +3.9% over the 6 rounds and +2.2% in the rerun alone (band +2.0%; 17
 174.1-177.6 ms), but is left unresolved: it plans from the index and never runs record sync, and
 `bench_cycle.sh instr` counts the same instructions in both builds (6.243e10, 3 runs each,
 `tmp/r6/r14_instr_write.txt`).
+
+### Record sync skips offsets whose block size cannot be in range
+
+Record sync tried every byte offset of the inflated blocks after a cut guess as a record start,
+with a call of the chain check per offset; for long reads almost every offset is inside a record
+payload and fails the first test, `32 <= block_size <= 16 MiB`. A `block_size` of at most 16 MiB
+has 0 or 1 as its fourth byte, so the scan now searches the fourth bytes for 0 or 1 with
+`memchr2` (`bstr`'s `find_byteset`) and runs the chain check only there. The `QUAL` check of a
+complete record compares the maximum of each 4 KiB chunk with 93, a loop LLVM vectorizes
+(`pmaxub` in the build), where `all(|&q| q <= 93)` went one byte at a time. The cuts are
+unchanged (`src/tests/record_sync.rs` checks every skipped offset against the chain check, the
+chunked `QUAL` check against the byte loop, and every cut against stock `noodles-bam`). One sync
+inside a long record of the test fixture runs the chain check 8,061 times instead of 327,486 for
+the 310,659 bytes up to its cut.
+
+`perf record` of the planning row (`raw_records()` creation, 5 passes, `cycles:u` at 2 kHz,
+`tmp/r6/r15_prof_*.txt`): all samples 23,262 before and 13,304 after; `chain_status_from` 7,735
+and 290, `sync_bam_record_at` 3,344 and 5, `memchr2` 34 after; `libdeflate` 10,797 and 11,385,
+now most of what is left (`TODO.md`).
+
+Before is build `7444d867990e-d7feccad1` (the code of `856e038fb`), after is
+`856e038fb917-db9ab08b7` (this change on `856e038fb`), both built by `benchmarks/bench_cycle.sh
+build` in `target/bench_src` with 12 layouts, `RUSTFLAGS="-C llvm-args=-align-all-functions=6"`
+and rustc 1.100.1, 12 threads. Input `tmp/bench_data/longread.bam` (`longread_bench`, 300.9 MiB,
+1,128 records made by `gen_longread`). Full run: `target/bench_runs/r15` (every program, a
+warm-up, then 2 rounds in ABBA order, each run in its own layout; `history.csv` round
+`r15-2026-12-18`). Rerun of the flagged rows: `target/bench_runs/r15-rerun` (4 rounds); outcomes
+in `tmp/r6/r15_compare_with.txt`. Median ms of 5, the 2 rounds of the full run, then the 4 of the
+rerun. These rows moved:
+
+| Row | before | after |
+|---|---:|---:|
+| `raw_records()` creation alone (planning) | 181.1 / 181.1 / 177.3 / 174.7 / 177.9 / 177.0 | 102.0 / 102.6 / 100.9 / 101.9 / 107.3 / 100.8 |
+| `raw_records().next_into`, creation included | 288.7 / 298.3 / 289.4 / 296.1 / 298.6 / 292.5 | 216.1 / 216.5 / 215.6 / 216.8 / 220.1 / 223.6 |
+| `par_fold_records` | 112.5 / 112.9 / 112.5 / 114.0 / 114.5 / 112.5 | 105.8 / 105.9 / 106.0 / 106.4 / 109.6 / 106.2 |
+
+The other benchmarks were run and did not move. The full run was noisy (62 rows flagged, the stock
+and rust-htslib controls among them). Unresolved (median change over the 6 rounds):
+`chunk_sweep` 1 x 64 Mbp 512 KiB `par_query_fold` -3.3% and 256 KiB `par_depth` -3.3%;
+`ergo_bench` 10 x 5 Mbp prototype `query().read_record` -15.3% (old 310.7 and 278.3 ms in the full
+run, 180.6-194.2 in the rerun); `fast_api_bench` heavy `fast.records()` +2.4% (+1.8% in the rerun
+alone, band +2.0%) and 10 x 5 Mbp light `fast.query().par_records()` -2.1%; `io_api_bench`
+`io::IndexedReader` 1 x 64 Mbp -6.1% and `io::Writer` level 6 -2.5%; `stream_bench` File
+`StreamReader` -4.6%; and the controls `batched_pileup_bench` B rust-htslib N=10000 +2.5%,
+`deep` V `hts-batch-2000` -2.2%, `hts-persite` +2.1%, V-uncapped `hts-batch-10000` -2.5%,
+`write_bench` level 6 stock MT writer -3.3%. Two rows of this crate passed the moved test but are
+left unresolved: they never run record sync and `bench_cycle.sh instr` counts the same instructions
+in both builds (3 runs each). `write_bench` level 6 `write_raw_record` +4.2% (+3.1% in the rerun
+alone, band +3.1%; 5.425e11 instructions in both, `tmp/r6/r15_instr_write.txt`), while its control
+rust-htslib Writer moved +9.1% (+17.3% in the rerun alone); `fast_api_bench` 100 x 100 kb heavy
+`par_query_fold` -4.4% (7.197e10 against 7.198e10, `tmp/r6/r15_instr_fast.txt`). The control
+`fast_api_bench` 300 x 1 kb noodles 12T `query().records()` also passed the moved test, +2.2%.

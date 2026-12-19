@@ -16,8 +16,8 @@ use super::*;
 use crate::{
     block_stream::BlockSource,
     sync::{
-        ChainProgress, ChainStatus, CutSyncer, FULL_RECORD_CHECKS, SyncScratch, chain_status,
-        chain_status_from,
+        CHAIN_STATUS_CALLS, ChainProgress, ChainStatus, CutSyncer, FULL_RECORD_CHECKS, SyncScratch,
+        chain_status, chain_status_from, next_start_candidate, quality_scores_in_range,
     },
 };
 
@@ -375,6 +375,48 @@ fn a_sync_inside_a_long_record_checks_each_record_of_the_chain_once() {
     );
 }
 
+#[test]
+fn a_sync_inside_a_long_record_checks_only_offsets_whose_block_size_can_be_in_range() {
+    // Inside a long record, only the record heads and a few payload bytes are 0 or 1, the fourth
+    // byte of any `block_size` up to 16 MiB; the chain check runs at those offsets only.
+    let fix = fixture();
+    let source = BlockSource::from_custom(Arc::new(fix.bytes.clone()));
+    let syncer = CutSyncer::new(&fix.header, &source, None);
+    let file_len = fix.bytes.len() as u64;
+    let i = (0..fix.starts.len() - 2)
+        .find(|&i| fix.long[i] && fix.long[i + 1] && fix.long[i + 2])
+        .expect("three long records in a row");
+    let guess = fix.start_vpos[i].compressed() + 1;
+    let first_block = fix.blocks.iter().position(|b| b.coffset >= guess).unwrap();
+    let scanned = fix.starts[i + 1] - fix.blocks[first_block].ustart;
+    assert!(
+        scanned > 100_000,
+        "the cut is only {scanned} bytes after the guessed block"
+    );
+
+    let mut scratch = SyncScratch::new();
+    let before = CHAIN_STATUS_CALLS.with(Cell::get);
+    let got = syncer
+        .sync(&mut scratch, guess, file_len, eof_vpos(file_len))
+        .unwrap()
+        .map(|v| linear(&fix.blocks, v));
+    let calls = CHAIN_STATUS_CALLS.with(Cell::get) - before;
+    assert_eq!(got, Some(fix.starts[i + 1]));
+
+    // Naive count of the offsets up to the cut whose fourth byte is 0 or 1 (the fixture's
+    // qualities go down to 0, so a few percent of the payload), plus a few calls for chains
+    // resumed as blocks arrive.
+    let buf = inflated(fix);
+    let from = fix.blocks[first_block].ustart as usize;
+    let to = fix.starts[i + 1] as usize;
+    let candidates = (from..=to).filter(|&u| buf[u + 3] <= 1).count();
+    assert!(
+        calls <= candidates + 100,
+        "{calls} chain checks to scan {scanned} bytes to the cut, {candidates} offsets with a \
+         plausible fourth byte"
+    );
+}
+
 /// The fixture's uncompressed BGZF payload (header and records), inflated by stock `noodles-bgzf`.
 fn inflated(fix: &Fixture) -> Vec<u8> {
     let mut out = Vec::new();
@@ -453,4 +495,126 @@ fn a_resumed_chain_check_gives_what_a_check_from_the_start_gives() {
         assert_resumes_like_from_scratch(&garbage, off, steps[k % steps.len()], &contigs);
     }
     assert!(n_true > 90, "only {n_true} true starts checked");
+}
+
+/// Walks `buf[from..end]` as the scan of `sync_bam_record_at` does and checks every offset
+/// against [`chain_status`] from that offset: each skipped offset is `Invalid` for both values of
+/// `reached_end`, so every offset the chain check does not reject is visited. Returns the number
+/// of offsets visited.
+fn assert_skips_only_rejected_offsets(
+    buf: &[u8],
+    from: usize,
+    end: usize,
+    contigs: &[usize],
+) -> usize {
+    let mut visited = 0;
+    let mut u = from;
+    loop {
+        let next = next_start_candidate(buf, u, end);
+        assert!(
+            next >= u && next <= end,
+            "candidate {next} outside {u}..={end}"
+        );
+        for s in u..next {
+            for reached_end in [false, true] {
+                assert_eq!(
+                    chain_status(buf, s, contigs, reached_end),
+                    ChainStatus::Invalid,
+                    "skipped offset {s} (from {from}, buffer {}, reached_end {reached_end})",
+                    buf.len()
+                );
+            }
+        }
+        if next >= end {
+            return visited;
+        }
+        visited += 1;
+        u = next + 1;
+    }
+}
+
+#[test]
+fn the_record_start_scan_skips_only_offsets_a_chain_check_rejects() {
+    let fix = fixture();
+    let buf = inflated(fix);
+    let contigs = [CONTIG_LEN];
+    let mut rng = TestRng::new(SEED ^ 0x5CA0_0015);
+
+    // The fixture's records: the short-read part, record heads, long-read payload, the end.
+    let first = fix.starts[0] as usize;
+    let long_i = fix.long.iter().position(|&l| l).unwrap();
+    let long = fix.starts[long_i] as usize;
+    let mut checked = 0;
+    for (from, len) in [
+        (0, 70_000),
+        (first, 70_000),
+        (long - 1_000, 70_000),
+        (long + 100_000, 70_000),
+        (buf.len() - 70_000, 70_000),
+    ] {
+        let end = (from + len).min(buf.len());
+        checked += assert_skips_only_rejected_offsets(&buf, from, end, &contigs);
+        // The same range in a buffer cut just after it, so the last offsets lack their
+        // `block_size` bytes.
+        for cut in 0..5 {
+            let short = &buf[..(end + cut).min(buf.len())];
+            assert_skips_only_rejected_offsets(short, from, end.min(short.len()), &contigs);
+        }
+    }
+    // Random bytes, with zeros and ones as frequent as in record heads.
+    for _ in 0..20 {
+        let n = 1 + rng.gen_range(5_000);
+        let junk: Vec<u8> = (0..n)
+            .map(|_| match rng.gen_range(4) {
+                0 => 0,
+                1 => 1,
+                _ => rng.gen_range(256) as u8,
+            })
+            .collect();
+        let from = rng.gen_range(n);
+        assert_skips_only_rejected_offsets(&junk, from, n, &contigs);
+    }
+    assert!(checked > 1_000, "only {checked} candidates visited");
+}
+
+#[test]
+fn the_quality_check_by_chunks_gives_what_a_byte_loop_gives() {
+    let naive = |q: &[u8]| q.iter().all(|&b| b <= 93);
+    let mut rng = TestRng::new(SEED ^ 0x9A11_0093);
+    assert!(quality_scores_in_range(&[]));
+    for len in [1, 2, 31, 32, 33, 4095, 4096, 4097, 8192, 8193, 20_000] {
+        let good: Vec<u8> = (0..len).map(|_| rng.gen_range(94) as u8).collect();
+        assert!(quality_scores_in_range(&good), "len {len}");
+        // One bad byte at the edges of the slice and of each 4 KiB chunk, and at random places.
+        let mut spots = vec![0, len - 1, len / 2];
+        for edge in (4096..len).step_by(4096) {
+            spots.extend([edge - 1, edge, edge + 1]);
+        }
+        spots.extend((0..8).map(|_| rng.gen_range(len)));
+        for &at in spots.iter().filter(|&&at| at < len) {
+            for bad in [94u8, 0x7f, 0xff] {
+                let mut q = good.clone();
+                q[at] = bad;
+                assert_eq!(
+                    quality_scores_in_range(&q),
+                    naive(&q),
+                    "len {len}, {bad} at {at}"
+                );
+                assert!(!quality_scores_in_range(&q));
+            }
+        }
+    }
+    for _ in 0..200 {
+        let len = rng.gen_range(10_000);
+        let q: Vec<u8> = (0..len)
+            .map(|_| {
+                if rng.gen_range(500) == 0 {
+                    rng.gen_range(256) as u8
+                } else {
+                    rng.gen_range(94) as u8
+                }
+            })
+            .collect();
+        assert_eq!(quality_scores_in_range(&q), naive(&q), "len {len}");
+    }
 }

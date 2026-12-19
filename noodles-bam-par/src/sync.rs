@@ -33,7 +33,10 @@ const MAX_SYNC_LOOKAHEAD_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SYNC_SCAN_COMP_BYTES: u64 = 4 * 1024 * 1024;
 /// Candidate blocks are dropped from the front of the lookahead buffer once this much is stale.
 const SYNC_COMPACT_BYTES: usize = 1024 * 1024;
+/// Largest `block_size` a record start may have. It is below 2^25, so the fourth byte of a
+/// plausible `block_size` is 0 or 1, which [`next_start_candidate`] relies on.
 const MAX_SYNC_RECORD_SIZE: usize = 16 * 1024 * 1024;
+const _: () = assert!(MAX_SYNC_RECORD_SIZE < 1 << 25);
 const QUERY_CONSUMING_MASK: u32 = (1 << 0) | (1 << 1) | (1 << 4) | (1 << 7) | (1 << 8); // M, I, S, =, X
 pub(crate) const MAX_UNINDEXED_CHUNKS: usize = 512;
 
@@ -597,9 +600,10 @@ impl SyncCursor<'_> {
 /// [`MAX_SYNC_SCAN_COMP_BYTES`] of compressed data past `blk0`: with long reads (records of
 /// hundreds of KiB) most blocks contain no record start at all. A start is accepted when it
 /// begins a chain of [`SYNC_CHAIN_RECORDS`] plausible records, or of at least
-/// [`SYNC_LONG_CHAIN_MIN_RECORDS`] records covering [`SYNC_LONG_CHAIN_MIN_BYTES`]. A candidate
-/// whose chain needs more data waits while blocks are added; its chain resumes after the records
-/// already checked, so each complete record of it is checked once.
+/// [`SYNC_LONG_CHAIN_MIN_RECORDS`] records covering [`SYNC_LONG_CHAIN_MIN_BYTES`]. Offsets whose
+/// `block_size` cannot be in range are skipped without a check ([`next_start_candidate`]). A
+/// candidate whose chain needs more data waits while blocks are added; its chain resumes after the
+/// records already checked, so each complete record of it is checked once.
 #[allow(clippy::too_many_arguments)]
 fn sync_bam_record_at(
     source: &BlockSource,
@@ -673,8 +677,11 @@ fn sync_bam_record_at(
 
         pending.clear();
         let block_end = blk.ustart + blk.ulen;
-        for u in blk.ustart..block_end {
-            if cur.lookahead.len() < u + 36 && cur.reached_end {
+        let mut u = blk.ustart;
+        loop {
+            // The offsets skipped here are ones the chain check rejects at once.
+            u = next_start_candidate(cur.lookahead, u, block_end);
+            if u >= block_end || (cur.lookahead.len() < u + 36 && cur.reached_end) {
                 break;
             }
             let mut progress = ChainProgress::new(u);
@@ -683,6 +690,7 @@ fn sync_bam_record_at(
                 ChainStatus::NeedMore => pending.push((u, progress)),
                 ChainStatus::Invalid => {}
             }
+            u += 1;
         }
 
         // Resolve candidates whose chain extends past the loaded blocks.
@@ -719,6 +727,26 @@ fn sync_bam_record_at(
             return Ok(None);
         }
         j = cur.compact(j);
+    }
+}
+
+/// The first offset in `from..end` at which a record can start by its `block_size`, or `end`.
+///
+/// A `block_size` of at most [`MAX_SYNC_RECORD_SIZE`] (below 2^25) has 0 or 1 as its fourth
+/// byte, so an offset whose fourth byte is in `buf` and is 2 or more is skipped: there
+/// [`chain_status_from`] would reject the start at its `block_size` check. The fourth bytes are
+/// searched with `memchr2` (`bstr`'s `find_byteset`). An offset whose `block_size` is not
+/// complete in `buf` is returned, for the chain check to decide.
+#[inline]
+pub(crate) fn next_start_candidate(buf: &[u8], from: usize, end: usize) -> usize {
+    // Offsets below `buf.len() - 3` have all four `block_size` bytes in `buf`.
+    let complete_end = end.min(buf.len().saturating_sub(3));
+    if from >= complete_end {
+        return from.min(end);
+    }
+    match buf[from + 3..complete_end + 3].find_byteset([0u8, 1]) {
+        Some(i) => from + i,
+        None => complete_end,
     }
 }
 
@@ -815,6 +843,8 @@ fn read_u32_le(buf: &[u8]) -> Option<u32> {
 thread_local! {
     /// Complete records checked by [`chain_status_from`] on this thread (for the tests).
     pub(crate) static FULL_RECORD_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Calls of [`chain_status_from`] on this thread (for the tests).
+    pub(crate) static CHAIN_STATUS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Outcome of validating the record chain starting at one candidate offset.
@@ -886,6 +916,8 @@ pub(crate) fn chain_status_from(
     contig_lens: &[usize],
     reached_end: bool,
 ) -> ChainStatus {
+    #[cfg(test)]
+    CHAIN_STATUS_CALLS.with(|n| n.set(n.get() + 1));
     let more = if reached_end {
         ChainStatus::Invalid
     } else {
@@ -1085,12 +1117,21 @@ pub(crate) fn is_plausible_bam_record(rec: &[u8], contig_lens: &[usize]) -> bool
     let qual_slice = &rec[qual_off..aux_off];
     if !qual_slice.is_empty() {
         let all_missing = qual_slice.iter().all(|&q| q == 0xFF);
-        if !all_missing && !qual_slice.iter().all(|&q| q <= 93) {
+        if !all_missing && !quality_scores_in_range(qual_slice) {
             return false;
         }
     }
 
     validate_aux_tags(&rec[aux_off..])
+}
+
+/// `true` if every quality score is at most 93 (`!` to `~` in SAM), as
+/// `qual.iter().all(|&q| q <= 93)`. The maximum of each 4 KiB chunk is compared once: a loop LLVM
+/// vectorizes, where the early exit of `all` keeps it to one byte at a time.
+#[inline]
+pub(crate) fn quality_scores_in_range(qual: &[u8]) -> bool {
+    qual.chunks(4096)
+        .all(|c| c.iter().fold(0u8, |m, &q| m.max(q)) <= 93)
 }
 
 /// `true` if the effective CIGAR of the record comes from its `CG` tag, by the `bam_tag2cigar`

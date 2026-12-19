@@ -240,6 +240,15 @@
     ms instead of 187.1-194.5 ms and `raw_records().next_into` 289.5-298.4 instead of 300.3-313.7
     ms. Numbers in `BENCHMARKS.md`.
 
+  * bam-par/perf: record sync tries a byte offset as a record start only if the fourth byte of its
+    `block_size` is 0 or 1 (a `block_size` of at most 16 MiB, the limit the chain check already
+    used), found with `memchr2`, instead of calling the chain check at every offset; and the
+    quality-score check of a candidate record compares the maximum of each 4 KiB chunk, a vectorized
+    loop, instead of one byte at a time. Cuts, plans, records and errors are unchanged. On
+    `longread_bench` (300 kbp reads, unindexed) planning takes 100.8-107.3 ms instead of 174.7-181.1
+    ms, `raw_records().next_into` 215.6-223.6 instead of 288.7-298.6 ms, and `par_fold_records`
+    105.8-109.6 instead of 112.5-114.5 ms. Numbers in `BENCHMARKS.md`.
+
   * bam-par/docs: the comparisons with stock `noodles` in the README ("How fast") and
     `BENCHMARKS.md` use upstream after the merge `2a8298d79`, whose rewritten `MultithreadedReader`
     is about twice as fast on a whole file. Stock is now faster for one loop over the whole file
