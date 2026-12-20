@@ -43,6 +43,7 @@ commit `5fe581b32` has them.
   - [Record sync checks each record of a waiting chain once](#record-sync-checks-each-record-of-a-waiting-chain-once)
   - [Record sync skips offsets whose block size cannot be in range](#record-sync-skips-offsets-whose-block-size-cannot-be-in-range)
   - [`ParallelWriter` compresses each batch on one pool thread](#parallelwriter-compresses-each-batch-on-one-pool-thread)
+  - [`bgzf::Reader` keeps about 256 KiB in flight per pool thread](#bgzfreader-keeps-about-256-kib-in-flight-per-pool-thread)
 
 ## How benchmarks are run and compared
 
@@ -270,7 +271,11 @@ this crate's rows beyond noise, except one `ergo_bench` row
 ([Upstream merge](#upstream-merge-2a8298d79-stock-noodles-bgzf-readers-and-writers)).
 The `io::Reader` / `io::IndexedReader` rows of the fast API tables and the `io` API table are from
 the code that inflates each BGZF batch on one pool thread: 4 rounds in `target/bench_runs/r7-rerun/`
-([Each BGZF batch is inflated on one pool thread](#each-bgzf-batch-is-inflated-on-one-pool-thread)).
+([Each BGZF batch is inflated on one pool thread](#each-bgzf-batch-is-inflated-on-one-pool-thread)),
+except the whole-file rows of the `io` API table and the whole-file and 1 x 64 Mbp light cells of
+the fast API table, which are from the code that keeps about 256 KiB in flight per pool thread: 4
+rounds in `target/bench_runs/r17-rerun/`
+([`bgzf::Reader` keeps about 256 KiB in flight per pool thread](#bgzfreader-keeps-about-256-kib-in-flight-per-pool-thread)).
 The stream table and the streaming row of `bam_io_bench` are from the code that keeps a
 `StreamReader` batch per pool thread in flight: 4 rounds in `target/bench_runs/r11-rerun/`
 ([`StreamReader` keeps a batch per pool thread in flight](#streamreader-keeps-a-batch-per-pool-thread-in-flight)).
@@ -291,7 +296,9 @@ compresses each `ParallelWriter` batch on one pool thread: 4 rounds in `target/b
   `ParallelReader::records()` 305.7-321.0 ms
   ([the fast API table](#the-fast-api-against-stock-noodles-bam-12-threads-vs-12-threads)). In
   `ergo_bench` the rounds overlap: stock 267.59-335.14 ms, `bam_records()` 291.59-360.29 ms,
-  `bam_records().next_into()` 211.70-268.46 ms. With heavy work the two are about equal (stock
+  `bam_records().next_into()` 211.70-268.46 ms. `io::Reader::records()` takes 283.5-302.0 ms
+  against 268.0-275.6 ms for stock, and `read_record()` 192.7-199.0 against 172.6-182.5 ms
+  (`io_api_bench`, `r17-rerun`). With heavy work the two are about equal (stock
   2573.0-2677.3 ms, `records()` 2583.2-2658.1 ms). The same work on the workers
   (`par_records()`, `par_fold_records`) takes 107.6-155.4 ms light and 387.0-462.9 ms heavy.
   Noted in `TODO.md`.
@@ -300,8 +307,8 @@ compresses each `ParallelWriter` batch on one pool thread: 4 rounds in `target/b
 - **Unindexed long reads**: `par_fold_records` takes 106.0-109.6 ms against stock 100.9-106.3 ms,
   and `raw_records()` 215.6-223.6 ms, of which 100.8-107.3 ms is planning before the first record
   (`TODO.md`).
-- **`io::IndexedReader` on large regions**: 1 x 64 Mbp with light work takes 480.6-494.3 ms
-  against 467.5-481.9 ms for stock in the same runs (`fast_api_bench`, `r7-rerun`), about equal;
+- **`io::IndexedReader` on large regions**: 1 x 64 Mbp with light work takes 475.9-506.0 ms
+  against 478.8-513.3 ms for stock in the same runs (`fast_api_bench`, `r17-rerun`), about equal;
   `ParallelReader::query(..).records()` takes 301.8-329.7 ms there.
 - **One window per 1-bp site** in `par_pileup_windows` is slower than rust-htslib on 500 bp
   batches (A 25.6-28.1 against 19.2-21.3 ms, B 234.1-254.9 against 98.0-110.8 ms). Pass sites
@@ -599,7 +606,10 @@ are in `tmp/mg/stock/fast_old_{1..4}.txt` ([Upstream merge](#upstream-merge-2a82
 The `io::Reader` / `io::IndexedReader` rows are from the later code of
 [Each BGZF batch is inflated on one pool thread](#each-bgzf-batch-is-inflated-on-one-pool-thread):
 `target/bench_runs/r7-rerun/fast_new_{1..4}.txt` (4 rounds, `benchmarks/src/bin/fast_api_bench`),
-the heavy 10 x 5 Mbp cell from `target/bench_runs/r7/fast_new_{1,2}.txt` (2 rounds).
+the heavy 10 x 5 Mbp cell from `target/bench_runs/r7/fast_new_{1,2}.txt` (2 rounds), and the light
+whole-file and 1 x 64 Mbp cells from the code of
+[`bgzf::Reader` keeps about 256 KiB in flight per pool thread](#bgzfreader-keeps-about-256-kib-in-flight-per-pool-thread):
+`target/bench_runs/r17-rerun/fast_new_{1..4}.tsv` (4 rounds).
 
 The regions are random with a fixed seed. Light work per record is the flags (a count and a flag
 sum); heavy work also reads the bases (GC count), the qualities (sum) and the CIGAR (a hash). The
@@ -611,7 +621,7 @@ threads. `ParallelReader` and the `io` readers use the global pool set to 12 thr
 | Method | Whole file | 300 x 1 kbp | 100 x 100 kbp | 10 x 5 Mbp | 1 x 64 Mbp |
 |---|---:|---:|---:|---:|---:|
 | stock `noodles-bam`, 12-thread `MultithreadedReader`, `records()` | 279.5 / 282.3 / 352.3 / 272.4 | 3462.4 / 3414.2 / 3624.1 / 3502.3 | 1302.1 / 1292.2 / 1390.8 / 1335.6 | 363.5 / 355.7 / 354.1 / 370.7 | 492.3 / 492.7 / 472.0 / 473.8 |
-| `io::Reader` / `io::IndexedReader` `records()` | 311.7 / 301.8 / 310.7 / 310.0 | 141.4 / 143.4 / 145.1 / 143.1 | 158.6 / 155.5 / 162.3 / 158.6 | 267.3 / 265.1 / 269.6 / 268.7 | 486.5 / 480.6 / 494.3 / 481.3 |
+| `io::Reader` / `io::IndexedReader` `records()` | 296.1 / 294.6 / 298.9 / 292.0 | 141.4 / 143.4 / 145.1 / 143.1 | 158.6 / 155.5 / 162.3 / 158.6 | 267.3 / 265.1 / 269.6 / 268.7 | 506.0 / 484.4 / 475.9 / 476.9 |
 | `ParallelReader::records()` / `query(..).records()` | 305.7 / 306.4 / 321.0 / 319.0 | 89.9 / 90.4 / 94.8 / 90.5 | 170.8 / 168.7 / 169.5 / 170.2 | 197.5 / 208.0 / 201.1 / 203.8 | 301.8 / 304.1 / 306.6 / 329.7 |
 | `read_record` (whole file: `bam_records().next_into()`, which forwards to `read_record`) | 231.2 / 220.8 / 256.2 / 225.9 | 89.6 / 90.3 / 92.5 / 91.8 | 159.4 / 155.2 / 155.9 / 160.8 | 151.3 / 166.0 / 159.1 / 151.1 | 222.8 / 231.6 / 230.9 / 232.2 |
 | `par_records()` / `query(..).par_records()` | 150.6 / 149.0 / 155.4 / 150.9 | 76.2 / 77.3 / 84.4 / 78.6 | 160.2 / 156.7 / 154.6 / 157.8 | 99.9 / 102.9 / 99.7 / 102.2 | 145.3 / 142.2 / 143.4 / 144.0 |
@@ -632,14 +642,14 @@ What the tables show:
 
 - **One loop over the whole file: stock is faster with light work, about equal with heavy work.**
   With light work, stock takes 272.4-282.3 ms in three rounds and 352.3 ms in the fourth,
-  `ParallelReader::records()` 305.7-321.0 ms and `io::Reader` 301.8-311.7 ms (stock 263.1-277.2
+  `ParallelReader::records()` 305.7-321.0 ms and `io::Reader` 292.0-298.9 ms (stock 296.9-326.1
   ms in the runs of that row); with heavy work
   stock takes 2573.0-2677.3 ms and `records()` 2583.2-2658.1 ms.
 - **Work on the workers is faster than stock**: on the whole file `par_records()` takes
   149.0-155.4 ms and `par_fold_records` 107.6-109.3 ms with light work, 416.8-462.9 and
   387.0-405.3 ms with heavy work.
 - **Region queries are faster than stock in every cell** except the `io::IndexedReader` row on 1 x
-  64 Mbp with light work, which is about equal (480.6-494.3 against 467.5-481.9 ms for stock in the
+  64 Mbp with light work, which is about equal (475.9-506.0 against 478.8-513.3 ms for stock in the
   same runs); with heavy work it is faster (2734.8-2763.7 against 2823.0-2871.6 ms). Stock with 12
   threads is slow on 300 regions of 1 kbp (3414.2-3624.1 ms); stock with 1 thread takes 335.2-341.6
   ms on them (the `io` table below).
@@ -650,12 +660,15 @@ Source: `target/bench_runs/r7-rerun/io_new_{1..4}.txt` (4 rounds of
 `benchmarks/src/bin/io_api_bench`, 12 threads, 7 iterations, same input, the build of
 [Each BGZF batch is inflated on one pool thread](#each-bgzf-batch-is-inflated-on-one-pool-thread), light work).
 Median ms, rounds 1 to 4. The stock 12-thread query rows read 4-7% higher in this binary than in
-the one before it, with the same instruction count (see that entry).
+the one before it, with the same instruction count (see that entry). The two whole-file rows are
+from `target/bench_runs/r17-rerun/io_new_{1..4}.tsv` (4 rounds, the build of
+[`bgzf::Reader` keeps about 256 KiB in flight per pool thread](#bgzfreader-keeps-about-256-kib-in-flight-per-pool-thread),
+every column).
 
 | Workload | stock, 1 thread | stock, 12 threads | `io::Reader` | `io::IndexedReader` |
 |---|---:|---:|---:|---:|
-| Whole file, `records()` | 1148.1 / 1145.2 / 1133.6 / 1142.8 | 260.2 / 259.9 / 273.4 / 259.8 | 303.9 / 307.1 / 325.9 / 308.2 | 309.3 / 309.4 / 301.9 / 312.8 |
-| Whole file, `read_record()` | 1040.5 / 1036.2 / 1042.5 / 1037.3 | 177.5 / 180.2 / 173.9 / 168.2 | 223.7 / 222.5 / 224.9 / 224.3 | not measured |
+| Whole file, `records()` | 1202.0 / 1199.9 / 1197.3 / 1195.7 | 268.0 / 275.6 / 271.6 / 270.5 | 286.4 / 283.5 / 302.0 / 291.3 | 285.5 / 289.4 / 286.6 / 282.1 |
+| Whole file, `read_record()` | 1081.6 / 1084.7 / 1086.2 / 1084.9 | 182.5 / 172.6 / 178.0 / 180.7 | 192.7 / 198.7 / 199.0 / 198.5 | not measured |
 | 300 x 1 kbp, `query().records()` | 331.6 / 330.9 / 328.5 / 331.1 | 3471.5 / 3465.9 / 3464.3 / 3462.1 | 304.5 / 301.3 / 301.8 / 308.9 | 143.3 / 143.9 / 143.2 / 144.5 |
 | 100 x 100 kbp, `query().records()` | 348.1 / 355.7 / 349.7 / 347.4 | 1313.6 / 1310.9 / 1309.7 / 1308.5 | 205.2 / 206.2 / 206.4 / 207.6 | 155.0 / 158.8 / 156.8 / 156.7 |
 | 10 x 5 Mbp, `query().records()` | 707.8 / 722.7 / 709.7 / 707.9 | 361.0 / 361.1 / 360.1 / 360.1 | 268.2 / 275.3 / 268.5 / 269.1 | 269.8 / 272.2 / 267.4 / 269.4 |
@@ -1405,3 +1418,113 @@ The other benchmarks were run and did not move. Unresolved (change over the 6 ro
 rust-htslib fetch+pileup (2000 bp) +2.7%, `trait_route` whole file light stock
 `MultithreadedReader` `read_record()` +4.0%, `write_bench` level 6 stock MT writer (raw) +2.0%
 and stock `write_alignment_record(RecordBuf)` +3.8%.
+
+### `bgzf::Reader` keeps about 256 KiB in flight per pool thread
+
+`bgzf::Reader`, which `io::Reader` and `io::IndexedReader` read through, reads the compressed
+frames on the calling thread and inflates them in batches, each on one pool thread. A read without
+a known end grew to `threads + 2` batches (at most 16) of up to 512 KiB: about 7 MiB of compressed
+data, about 28 MB inflated, in flight at 12 threads, next to a 32 MB L3. A region query started at
+that depth. Stock `MultithreadedReader` keeps `2 x workers` batches of 128 KiB
+(`noodles-bgzf/src/io/multithreaded_reader.rs`): 3 MiB. The default is now the same budget,
+256 KiB of compressed data per pool thread, as batches of up to 512 KiB: `threads / 2` batches,
+at least 2 and at most 256 (6 at 12 threads), on both paths. The batch size, the ramp after
+opening and after a seek, the rule that splits a known range into `2 x batches` batches of 32 KiB
+to 512 KiB, an explicit `read_ahead_batches`, the bytes, virtual positions and errors are
+unchanged.
+`src/tests/bgzf_defaults.rs` checks the documented shape, including `Reader::new`, which
+`io::Reader::new` and `io::IndexedReader` use, and a peak of compressed bytes in flight at
+12 threads (8,256,276 bytes before, against a bound of 3,538,944).
+
+Before the change, on the whole-file light `read_record()` row of `io_api_bench` (build
+`90e9152559bb-d9ba83f7a`, plain link, 12 threads, 7 passes), the row was bound by the calling
+thread: its CPU time per pass was about the pass's wall time, 0.23 s, while the process used less
+CPU than stock (9.56 against 12.46-12.57 s of user time). Most of that thread's time was the
+record copy: `memmove` took 2,265 of its 3,651 samples (`perf record` at 2 kHz), 78% of them in
+stock `read_record`; stock's calling thread had 1,284 there over 9 passes, for the same code and
+bytes. That thread read its data from DRAM (`perf record`, 1 sample per 5,000 L1 fills):
+
+| Calling thread | this crate, 7 passes | stock 12T, 9 passes |
+|---|---:|---:|
+| fills from DRAM (`ls_any_fills_from_sys.mem_io_local`) | 8,007 | 927 |
+| fills from L3 (`ls_any_fills_from_sys.int_cache`) | 1,174 | 2,410 |
+
+The 1 x 64 Mbp `io::IndexedReader` query showed the same, 2,262 against 351 fills from DRAM over
+7 passes each. Peak RSS was 112 MiB against 34-35 MiB for stock.
+
+Three ways to split the budget were swept against the old build (every `io_api_bench` row, the
+`fast_api_bench` `io::` rows with their stock controls, 2 rounds;
+`target/bench_runs/sweep17b-{S,Y,X}`, builds `c45f39fbbc0d-d{dbdc0ffa,83c3dcb2,6f216596}`,
+`tmp/r6/r17b_sweep_{S,Y,X}_compare.txt`): S, stock's shape, 2 batches of 128 KiB per pool thread;
+Y, 1 batch of 256 KiB per thread; X, 1 batch of 512 KiB per 2 threads. Mean of the 2 medians, ms,
+whole file, light work (before: the old build's 6 runs over the three sweeps):
+
+| Row | before | S | Y | X (taken) |
+|---|---:|---:|---:|---:|
+| `io::Reader` `read_record()` | 230 | 212 | 187 | 199 |
+| `io::Reader` `records()` | 323 | 312 | 296 | 283 |
+| `io::IndexedReader` `records()` | 322 | 307 | 292 | 283 |
+| `fast_api_bench` `io::Reader` `records()` | 329 | 323 | 297 | 290 |
+| stock 12T `read_record()` / `records()` (controls) | 179 / 270 | 183 / 268 | 179 / 277 | 176 / 267 |
+
+No `io::` row of any variant was slower beyond its band. Y and X were a tie (Y ahead on
+`read_record()`, X on the three `records()` rows), and X uses less CPU (below), so X was taken.
+A first sweep (`target/bench_runs/sweep17-{S,Y,X}`) is not valid: `Reader::new` still used the old
+depth, so its `io::` rows all ran 14 batches, and X was the old build.
+
+Profile of the two whole-file light rows, 12 threads, 7 passes, two runs per build in the order
+before, Y, X, X, Y, before (`/usr/bin/time` and `perf record` of the same command, plain link of
+each build, `tmp/r6/r17_cpu.sh`, `tmp/r6/r17_cpu.txt`; fills of the calling thread, 1 sample per
+5,000):
+
+| | before | Y | X (taken) |
+|---|---:|---:|---:|
+| `read_record()` median ms | 254.3 / 269.3 | 196.5 / 196.8 | 204.9 / 202.4 |
+| user + system time of the process, s | 11.12 / 11.59 | 12.58 / 12.42 | 11.72 / 11.60 |
+| voluntary context switches | 14,260 / 14,291 | 30,529 / 30,486 | 16,678 / 16,752 |
+| peak RSS, KiB | 108,956 / 114,568 | 51,832 / 51,496 | 62,260 / 66,648 |
+| calling thread, fills from DRAM / L3 | 9,262 / 1,420; 9,258 / 1,341 | 2,827 / 2,989; 2,308 / 2,970 | 2,386 / 2,814; 2,390 / 2,737 |
+| `records()` median ms | 330.9 / 326.7 | 294.1 / 314.2 | 287.6 / 294.5 |
+| user + system time of the process, s | 11.85 / 11.76 | 11.82 / 12.10 | 11.09 / 11.25 |
+| calling thread, fills from DRAM / L3 | 3,369 / 1,665; 3,280 / 1,707 | 1,356 / 2,982; 1,585 / 2,851 | 1,285 / 2,482; 975 / 2,484 |
+
+Before is build `90e9152559bb-d9ba83f7a` (the code of `c45f39fbb`), after is
+`c45f39fbbc0d-d3ce14441` (this change on `c45f39fbb`), both built by `benchmarks/bench_cycle.sh
+build` in `target/bench_src` with 12 layouts, `RUSTFLAGS="-C llvm-args=-align-all-functions=6"`
+and rustc 1.100.1 (records in `target/bench_bins/<id>/build.txt`), 12 threads, input
+`tmp/bench_data/chr20_slice.bam`. Full run: `target/bench_runs/r17` (every program, a warm-up,
+then 2 rounds in ABBA order, each run in its own layout; `history.csv` round `r17-2026-12-20`).
+Rerun of the flagged rows: `target/bench_runs/r17-rerun` (4 rounds); outcomes in
+`tmp/r6/r17_compare_with.txt`, rows in `tmp/r6/r17_moved_rows.txt`. Median ms of 7 iterations,
+the 2 rounds of the full run, then the 4 of the rerun, with the change over the 6 rounds. These
+rows moved:
+
+| Row | before | after | change |
+|---|---:|---:|---:|
+| `io_api_bench` whole file, light, `io::Reader` `read_record()` | 230.9 / 226.7 / 242.8 / 245.2 / 245.6 / 250.6 | 195.5 / 198.6 / 192.7 / 198.7 / 199.0 / 198.5 | -17.9% |
+| `io_api_bench` whole file, light, `io::Reader` `records()` | 323.4 / 325.8 / 332.6 / 335.6 / 332.0 / 341.6 | 290.6 / 295.0 / 286.4 / 283.5 / 302.0 / 291.3 | -12.2% |
+| `io_api_bench` whole file, light, `io::IndexedReader` `records()` | 325.7 / 324.0 / 330.9 / 333.7 / 333.1 / 347.2 | 300.6 / 286.8 / 285.5 / 289.4 / 286.6 / 282.1 | -13.2% |
+| `fast_api_bench` whole file, light, `io::Reader` `records()` | 335.4 / 328.9 / 330.9 / 331.1 / 331.1 / 328.3 | 288.0 / 285.8 / 296.1 / 294.6 / 298.9 / 292.0 | -11.6% |
+| `fast_api_bench` 1 x 64 Mbp, light, `io::IndexedReader` `query().records()` | 517.7 / 505.9 / 536.2 / 516.9 / 495.5 / 526.7 | 492.1 / 479.1 / 506.0 / 484.4 / 475.9 / 476.9 | -5.9% |
+
+Stock in the 4 rerun rounds, after: `io_api_bench` 12 threads `records()` 268.0-275.6 ms and
+`read_record()` 172.6-182.5 ms; `fast_api_bench` 12 threads `records()` 296.9-326.1 ms and 1 x 64
+Mbp light 478.8-513.3 ms. The other region rows of `io::Reader` and `io::IndexedReader` did not
+move (two are unresolved, below).
+
+Moved, but not by this change: `batched_pileup_bench` WORKLOAD C `par_pileup_windows` (1-bp
+sites), 106.8 / 108.6 / 108.4 / 121.1 / 122.1 / 118.0 to 108.4 / 124.3 / 121.7 / 120.0 / 123.3 /
+119.1 ms (+4.7%, the rerun alone +3.2% against a band of 3.1%). Pileup does not read through
+`bgzf::Reader` (only `io::Reader` and `io::IndexedReader` do), both builds read either about 108
+or about 120 ms, and `bench_cycle.sh instr` counts about the same instructions (4.381e+10 against
+4.392e+10, 3 runs each, ranges overlapping; `tmp/r6/r17_instr_pileup.txt`), so it is left
+unresolved, as the rows of rounds 14 to 16 that never ran the changed code.
+
+The other benchmarks were run and did not move. Unresolved (change over the 6 rounds):
+`batched_pileup_bench` B `par_fetch_regions` (N=2000bp, gap=64K) -3.1% and C `par_pileup_windows`
+(N=500 bp) +5.6% (one run at 36.0 ms; the rerun alone -0.5%); `fast_api_bench` 100 x 100 kbp light
+`io::IndexedReader` `query().records()` -2.2% and 1 x 64 Mbp heavy -2.4%; `write_bench` subset,
+level 6, 1000 regions, `par_query_to_writer` (pass-through) +3.0%; and the controls `ergo_bench`
+whole file light stock `MultithreadedReader` `records()` -2.5%, `fast_api_bench` 300 x 1 kbp light
+stock 12 threads -2.2% and 1 x 64 Mbp heavy stock 12 threads -2.0%, `write_bench` level 1
+rust-htslib writer +8.9%.

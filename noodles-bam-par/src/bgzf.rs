@@ -56,6 +56,9 @@ const MAX_BLOCK_ISIZE: usize = 65_536;
 const INIT_BATCH_BYTES: usize = 64 * 1024;
 /// The most compressed bytes in one batch.
 const MAX_BATCH_BYTES: usize = 512 * 1024;
+/// Compressed bytes in flight per pool thread by default: stock `MultithreadedReader` keeps
+/// `2 x workers` batches of 128 KiB.
+const INFLIGHT_BYTES_PER_THREAD: usize = 256 * 1024;
 /// The least compressed bytes in one batch when the end of the range is known.
 const MIN_HINT_BATCH_BYTES: usize = 32 * 1024;
 /// The most inflated bytes in one batch (bounds the memory of tiny, highly compressed blocks).
@@ -64,8 +67,15 @@ const MAX_BATCH_OUT_BYTES: usize = 4 * 1024 * 1024;
 const INPUT_BUF_BYTES: usize = 64 * 1024;
 /// A known range up to this many compressed bytes is inflated on the calling thread.
 pub(crate) const INLINE_SPAN_BYTES: u64 = 128 * 1024;
-/// The deepest read-ahead, in batches.
-const MAX_DEPTH_CAP: usize = 16;
+/// The deepest default read-ahead, in batches (as `StreamReader`'s).
+const MAX_DEPTH_CAP: usize = 256;
+
+/// The default read-ahead, in batches, of a reader on a pool of `n_threads`:
+/// [`INFLIGHT_BYTES_PER_THREAD`] per thread in batches of [`MAX_BATCH_BYTES`], at least 2 and at
+/// most [`MAX_DEPTH_CAP`].
+pub(crate) fn default_read_ahead_batches(n_threads: usize) -> usize {
+    (n_threads.saturating_mul(INFLIGHT_BYTES_PER_THREAD) / MAX_BATCH_BYTES).clamp(2, MAX_DEPTH_CAP)
+}
 
 /// The chunk ends of the latest region query, shared with the index that produced them.
 ///
@@ -184,9 +194,13 @@ impl Builder {
 
     /// Sets the most batches of blocks that are read, inflated or waiting ahead of the caller.
     ///
-    /// The default is the thread count of the pool plus two (at least 2, at most 16). Each batch
-    /// holds at most 512 KiB of compressed data. The reader starts with one small batch after
-    /// opening and after every seek, and grows to this limit as the data is used.
+    /// Each batch holds up to 512 KiB of compressed data, plus at most one block. The default
+    /// keeps about 256 KiB of compressed data in flight per pool thread, as
+    /// `noodles_bgzf::io::MultithreadedReader` does: half the thread count of the pool, at least 2
+    /// and at most 256 batches. The reader starts with one small batch after opening and after
+    /// every seek, and grows to this limit as the data is used. A region query starts at this
+    /// limit: the compressed span of each chunk is split into twice this many batches, of
+    /// 32 KiB to 512 KiB each.
     ///
     /// # Examples
     ///
@@ -271,7 +285,7 @@ impl Builder {
             .max(1);
         let max_depth = self
             .read_ahead_batches
-            .unwrap_or_else(|| (n_threads + 2).clamp(2, MAX_DEPTH_CAP));
+            .unwrap_or_else(|| default_read_ahead_batches(n_threads));
 
         Ok(Reader {
             inner: BufReader::with_capacity(INPUT_BUF_BYTES, reader),
@@ -290,8 +304,9 @@ impl Builder {
 /// The calling thread reads the compressed blocks in order. The blocks are inflated and
 /// checked in groups on a Rayon pool (the current one, or the one set with [`Builder`]), each
 /// group on one pool thread, while the caller uses the data before. The read-ahead is small
-/// after opening and after a seek, and grows as the data is used. It never grows beyond a few MiB
-/// per pool thread.
+/// after opening and after a seek, and grows as the data is used. By default it grows to about
+/// 256 KiB of compressed data per pool thread, as `noodles_bgzf::io::MultithreadedReader` keeps
+/// (see [`Builder::read_ahead_batches`]).
 ///
 /// [`BufRead::fill_buf`] returns at most the rest of one block, so virtual positions stay exact.
 ///
@@ -402,6 +417,28 @@ impl<R> Reader<R> {
     pub(crate) fn verifies_crc(&self) -> bool {
         self.pipe.verify_crc
     }
+
+    /// The read-ahead limits: batches in flight and compressed bytes per batch, at most.
+    #[cfg(test)]
+    pub(crate) fn read_ahead_shape(&self) -> (usize, usize) {
+        (self.pipe.max_depth, MAX_BATCH_BYTES)
+    }
+
+    /// The most compressed bytes that were queued at once.
+    #[cfg(test)]
+    pub(crate) fn peak_inflight_bytes(&self) -> u64 {
+        self.pipe.peak_inflight_bytes
+    }
+
+    /// Sets the reader up for a known range of `span` compressed bytes from offset 0 (as a
+    /// region query does) and returns the compressed bytes per batch it picks. The reader is not
+    /// read afterwards.
+    #[cfg(test)]
+    pub(crate) fn known_range_batch_bytes(&mut self, span: u64) -> usize {
+        let end = VirtualPosition::new(span, 0).expect("span below 2^48");
+        self.pipe.restart(0, Some(end));
+        self.pipe.batch_bytes
+    }
 }
 
 impl<R> Reader<R>
@@ -426,7 +463,7 @@ where
             pipe: Pipeline::new(
                 None,
                 true,
-                (rayon::current_num_threads() + 2).clamp(2, MAX_DEPTH_CAP),
+                default_read_ahead_batches(rayon::current_num_threads()),
             ),
         }
     }
@@ -666,7 +703,8 @@ struct Pipeline {
     /// Compressed offset (exclusive) where read-ahead stops: the end of a known range.
     limit: u64,
 
-    /// Read-ahead: compressed bytes per batch and batches in flight, both grow with use.
+    /// Read-ahead: compressed bytes per batch and batches in flight. Both grow with use, up to
+    /// `MAX_BATCH_BYTES` and `max_depth`; a known range starts at `max_depth`.
     batch_bytes: usize,
     depth: usize,
     popped: usize,
@@ -700,6 +738,9 @@ struct Pipeline {
     inline: bool,
     /// The loaded block can be reused by a seek to its own start (cleared by `get_mut`).
     same_block_ok: bool,
+    /// The most compressed bytes queued at once (tests).
+    #[cfg(test)]
+    peak_inflight_bytes: u64,
 }
 
 impl Drop for Pipeline {
@@ -737,6 +778,8 @@ impl Pipeline {
             failed: false,
             same_block_ok: true,
             inline: false,
+            #[cfg(test)]
+            peak_inflight_bytes: 0,
         }
     }
 
@@ -744,6 +787,16 @@ impl Pipeline {
         self.inflight
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Queues a submitted batch.
+    fn push_inflight(&mut self, inf: InFlight) {
+        self.queue().push_back(inf);
+        #[cfg(test)]
+        {
+            let queued: u64 = self.queue().iter().map(|f| f.comp_bytes).sum();
+            self.peak_inflight_bytes = self.peak_inflight_bytes.max(queued);
+        }
     }
 
     fn virtual_position(&self) -> VirtualPosition {
@@ -1016,7 +1069,7 @@ impl Pipeline {
                 let result = inflate_batch_inline(&mut bufs, verify_crc);
                 let (comp_bytes, n_frames) = (bufs.raw_len as u64, bufs.frames.len() as u64);
                 let _ = tx.send(Ok(Done { bufs, result }));
-                self.queue().push_back(InFlight {
+                self.push_inflight(InFlight {
                     rx,
                     comp_bytes,
                     uncomp_bytes: out_total as u64,
@@ -1039,7 +1092,7 @@ impl Pipeline {
                 let result = inflate_batch_serial(&mut bufs, verify_crc);
                 Done { bufs, result }
             });
-            self.queue().push_back(InFlight {
+            self.push_inflight(InFlight {
                 rx,
                 comp_bytes,
                 uncomp_bytes: out_total as u64,

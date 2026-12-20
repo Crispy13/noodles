@@ -261,6 +261,18 @@
     instead of 1379.3-1452.4 ms (`write_bench`); the process's system time over 5 passes fell
     from 9.35-10.17 to 3.39-3.84 s. Numbers in `BENCHMARKS.md`.
 
+  * bam-par/perf: `bgzf::Reader`, and so `io::Reader` and `io::IndexedReader`, keeps about
+    256 KiB of compressed data in flight per pool thread by default, as stock
+    `MultithreadedReader` does: `threads / 2` batches of up to 512 KiB, at least 2 and at most
+    256 (`read_ahead_batches`; before, `threads + 2` batches, at most 16, about 7 MiB at 12
+    threads). Region queries start at the same depth. `bgzf::Reader::new`, which the `io`
+    readers use, follows the same default. Bytes, virtual positions and errors are unchanged.
+    The calling thread now reads most of the inflated data from L3 instead of DRAM. On 12
+    threads with light work, a whole-file `read_record()` loop takes 192.7-199.0 ms instead of
+    226.7-250.6 ms (stock 172.6-182.5 ms), `records()` 283.5-302.0 instead of 323.4-341.6 ms,
+    and a 1 x 64 Mbp `io::IndexedReader` query 475.9-506.0 instead of 495.5-536.2 ms; peak RSS
+    of the `read_record()` loop fell from 109-115 to 62-67 MB. Numbers in `BENCHMARKS.md`.
+
   * bam-par/docs: the comparisons with stock `noodles` in the README ("How fast") and
     `BENCHMARKS.md` use upstream after the merge `2a8298d79`, whose rewritten `MultithreadedReader`
     is about twice as fast on a whole file. Stock is now faster for one loop over the whole file

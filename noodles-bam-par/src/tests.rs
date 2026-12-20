@@ -21480,6 +21480,7 @@ mod cycle7_batch_a {
 mod admission_fetch_start;
 mod audit_c8;
 mod audit_pileup;
+mod bgzf_defaults;
 mod csi_loffset;
 mod cycle7_batch_b;
 mod cycle7_batch_c;
