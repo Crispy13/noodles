@@ -637,6 +637,37 @@ fn a_cut_inside_a_block_header_delivers_the_blocks_before_it_then_fails() {
     }
 }
 
+/// A difference from stock: bytes that do not start with the BGZF magic are `InvalidData` here,
+/// also where their size field runs past the end of the file. Stock reads the size field first
+/// and reports `UnexpectedEof` there.
+#[test]
+fn a_seek_into_a_block_fails_with_invalid_data_where_stock_reports_unexpected_eof() {
+    let l = mixed(true);
+    // One byte into the EOF marker block: the size field of those bytes reads 0x0300, a frame of
+    // 769 bytes, but 27 are left.
+    let at = (l.bytes.len() - BGZF_EOF.len() + 1) as u64;
+    let pos = VirtualPosition::try_from((at, 0)).unwrap();
+    let want = stock(&l.bytes).seek(pos).unwrap_err();
+    assert_eq!(want.kind(), io::ErrorKind::UnexpectedEof);
+    let got = ours(&l.bytes).seek(pos).unwrap_err();
+    assert_eq!(got.kind(), io::ErrorKind::InvalidData);
+}
+
+/// The same difference when reading on: garbage after the EOF marker block.
+#[test]
+fn garbage_after_the_last_block_fails_with_invalid_data_where_stock_reports_unexpected_eof() {
+    let l = mixed(true);
+    let mut bytes = l.bytes.clone();
+    // Not a block header; its size field reads 0xabab, past the end of the file.
+    bytes.extend_from_slice(&[0xab; 20]);
+    let want = drive(&mut stock(&bytes), 4_000);
+    assert_eq!(want.data, l.data);
+    assert_eq!(want.error, Some(io::ErrorKind::UnexpectedEof));
+    let got = drive(&mut ours(&bytes), 4_000);
+    assert_eq!(got.data, l.data);
+    assert_eq!(got.error, Some(io::ErrorKind::InvalidData));
+}
+
 #[test]
 fn a_reader_that_failed_reports_the_end_until_the_next_seek() {
     let l = many();

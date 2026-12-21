@@ -78,7 +78,7 @@ fuzz_target!(|data: &[u8]| {
     let header = build_header();
     let mut records: Vec<(usize, RecordBuf)> = Vec::new();
 
-    for (idx, rec_bytes) in data[4..].chunks_exact(8).take(48).enumerate() {
+    for (idx, rec_bytes) in data[4..].as_chunks::<8>().0.iter().take(48).enumerate() {
         let start = 1usize + ((u16::from_le_bytes([rec_bytes[0], rec_bytes[1]]) as usize) % 3_000);
         let n_ops = 1usize + usize::from(rec_bytes[2] % 4);
         let mut ops = Vec::with_capacity(n_ops + 1);
@@ -206,9 +206,7 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(depths.len(), q_end - q_start + 1);
 
     let win_depths: Vec<u32> = par
-        .par_depth_windows(Some(std::slice::from_ref(&region)), |_, sl| {
-            Ok(sl.to_vec())
-        })
+        .par_depth_windows(Some(std::slice::from_ref(&region)), |_, sl| Ok(sl.to_vec()))
         .unwrap()
         .into_iter()
         .flatten()

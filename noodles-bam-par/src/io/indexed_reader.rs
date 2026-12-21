@@ -444,6 +444,12 @@ where
     /// end of its reference sequence selects nothing. The errors of seeking and reading the file
     /// are returned by the iterator.
     ///
+    /// The byte ranges come from the chunk planner of this crate and differ from those of
+    /// `noodles-bam`. They end earlier, so damage behind the region is not reported when all of
+    /// its records were read. On a reference sequence with placed unmapped reads they can start
+    /// earlier, so damage just before the region can be an error here only. As in `noodles-bam`,
+    /// a file that was cut exactly between two records ends without an error.
+    ///
     /// # Examples
     ///
     /// ```no_run

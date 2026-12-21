@@ -148,11 +148,13 @@ noodles-bam-par/scripts/verify_strict.sh
 
 # When they apply.
 noodles-bam-par/scripts/verify_strict.sh --sanitizers  # unsafe or threading
-noodles-bam-par/scripts/verify_strict.sh --fuzz        # parsing, BGZF, record sync
-# The default FUZZ_TIME of 10 s per target is a smoke run; after a change to that
-# code, run it with FUZZ_TIME=600. A target that reads the input as a BGZF file
-# must build valid blocks from it (fuzz/fuzz_targets/common.rs): random bytes
-# never pass the CRC32 check, so the code after it is never reached.
+noodles-bam-par/scripts/verify_strict.sh --fuzz        # parsing, BGZF, record sync, readers
+# It also runs fmt and clippy on fuzz/, its own workspace. The default FUZZ_TIME
+# of 10 s per target is a smoke run; after a change to that code, run it with
+# FUZZ_TIME=600. A target that reads the input as a BGZF file must build valid
+# blocks from it (fuzz/fuzz_targets/common.rs): random bytes never pass the CRC32
+# check, so the code after it is never reached. The reader targets compare with
+# stock noodles and allow only the documented differences (common.rs).
 noodles-bam-par/scripts/verify_strict.sh --coverage    # large changes
 
 # Changes to pileup, depth, admission or the planner: the cross-checks against

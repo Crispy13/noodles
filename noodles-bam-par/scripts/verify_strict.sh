@@ -193,12 +193,21 @@ run_fuzz() {
     local fuzz_time="${FUZZ_TIME:-10}"
     local host_triple
     host_triple="$(rustc -vV | awk '/^host:/ { print $2 }')"
-    local targets=(fuzz_aux_and_cigar fuzz_bgzf_and_record fuzz_unindexed_sync fuzz_pileup_and_depth)
-
-    echo "=== cargo +nightly fuzz build + parallel 4-target run (${fuzz_time}s per target) ==="
+    local targets=(
+        fuzz_aux_and_cigar fuzz_bgzf_and_record fuzz_unindexed_sync fuzz_pileup_and_depth
+        fuzz_bgzf_reader fuzz_stream_reader fuzz_indexed_query
+    )
     # One target dir for the build and the run: `cargo fuzz build` would otherwise follow
     # CARGO_TARGET_DIR while the run below looked in fuzz/target, and fuzzed stale binaries.
     local fuzz_target_dir="$CRATE_DIR/fuzz/target"
+
+    # `fuzz/` is its own workspace, so the fmt and clippy gates of the crate do not see it.
+    echo "=== fuzz/: cargo fmt --check, cargo clippy --bins -- -D warnings ==="
+    cargo fmt --manifest-path "$CRATE_DIR/fuzz/Cargo.toml" -- --check
+    cargo clippy --manifest-path "$CRATE_DIR/fuzz/Cargo.toml" --bins \
+        --target-dir "$fuzz_target_dir/lint" -- -D warnings
+
+    echo "=== cargo +nightly fuzz build + parallel ${#targets[@]}-target run (${fuzz_time}s per target) ==="
     cargo +nightly fuzz build --fuzz-dir "$CRATE_DIR/fuzz" --target-dir "$fuzz_target_dir"
 
     local bin_dir="$fuzz_target_dir/$host_triple/release"

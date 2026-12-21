@@ -60,6 +60,20 @@
     had never reached the sync. `fuzz_bgzf_and_record` also streams records through valid BGZF
     blocks.
 
+  * bam-par/fuzz: three differential targets compare the drop-in readers with stock noodles on
+    valid and damaged files built from the input: `fuzz_bgzf_reader` (`bgzf::Reader`: reads,
+    `fill_buf`, seeks, positions, error kinds), `fuzz_stream_reader` (`StreamReader` and
+    `io::Reader`, whole files) and `fuzz_indexed_query` (`io::IndexedReader` and `io::Reader`
+    region queries over a stock BAI, one reader for many regions). `--fuzz` also runs fmt and
+    clippy on `fuzz/`, which no check saw before (one target failed clippy). The `bgzf::Reader`
+    docs now list both differences from stock that the README lists: bytes without the BGZF
+    magic whose size field runs past the end of the file are `InvalidData` here and
+    `UnexpectedEof` for stock (found by the new target, pinned by two tests). Also found and now
+    documented (README, `IndexedReader::query`) and pinned: on a damaged file,
+    `io::IndexedReader::query` reads other byte ranges than stock, so it returns the complete
+    region where stock fails on damage behind it, and can fail on damage just before the region
+    that stock does not read.
+
   * bam-par: `read_record(&mut bam::Record) -> io::Result<usize>` and
     `read_raw_record(&mut RawRecord) -> io::Result<usize>` on `StreamReader`,
     `ParallelBamRecords` (`read_record`), `ParallelRawRecords` (`read_raw_record`) and `Query`

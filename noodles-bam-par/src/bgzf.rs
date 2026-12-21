@@ -316,10 +316,18 @@ impl Builder {
 /// # Errors
 ///
 /// The data before a damaged block is delivered first, then the error (`InvalidData` for a bad
-/// header, size or CRC32, `UnexpectedEof` for a truncated block). A file that ends inside the
-/// header of a block is an error here, where `noodles_bgzf::io::Reader` reports a clean end. After
-/// an error the reader reports the end of the data (it does not repeat the error) until the
-/// next seek.
+/// header, size or CRC32, `UnexpectedEof` for a truncated block). Two cases differ from
+/// `noodles_bgzf::io::Reader`:
+///
+/// - A file that ends inside the header of a block is an error here, where stock reports a clean
+///   end.
+/// - Bytes that do not start with the BGZF magic are `InvalidData` here, also where their size
+///   field runs past the end of the file (after a seek to an offset inside a block, or with
+///   garbage after the last block). Stock reads the size field first and reports
+///   `UnexpectedEof` there.
+///
+/// After an error the reader reports the end of the data (it does not repeat the error) until
+/// the next seek.
 ///
 /// A panic in a pool job is raised again by the call that waits for it.
 ///

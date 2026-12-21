@@ -38,3 +38,18 @@ doc = false
 name = "fuzz_pileup_and_depth"
 path = "fuzz_targets/fuzz_pileup_and_depth.rs"
 doc = false
+
+[[bin]]
+name = "fuzz_bgzf_reader"
+path = "fuzz_targets/fuzz_bgzf_reader.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_stream_reader"
+path = "fuzz_targets/fuzz_stream_reader.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_indexed_query"
+path = "fuzz_targets/fuzz_indexed_query.rs"
+doc = false

@@ -691,6 +691,126 @@ fn indexed_reader_errors_have_the_kinds_stock_gives() {
     }
 }
 
+/// What a query gave: its records, then the kind of the error that ended it, if any.
+type Outcome = (Vec<Record>, Option<io::ErrorKind>);
+
+fn outcome(records: impl Iterator<Item = io::Result<Record>>) -> Outcome {
+    let mut got = Vec::new();
+    for result in records {
+        match result {
+            Ok(record) => got.push(record),
+            Err(e) => return (got, Some(e.kind())),
+        }
+    }
+    (got, None)
+}
+
+/// The query of `r` by stock `noodles-bam`, and the compressed offset where its reader stopped.
+fn stock_outcome(bytes: &[u8], index: &bai::Index, r: &Region) -> (Outcome, u64) {
+    let mut reader = noodles_bam::io::IndexedReader::new(Cursor::new(bytes), index.clone());
+    let header = reader.read_header().unwrap();
+    let got = outcome(reader.query(&header, r).unwrap().records());
+    (got, reader.get_ref().position())
+}
+
+fn our_outcome(bytes: &[u8], index: &bai::Index, r: &Region) -> Outcome {
+    let mut reader = IndexedReader::new(Cursor::new(bytes), index.clone());
+    let header = reader.read_header().unwrap();
+    outcome(reader.query(&header, r).unwrap().records())
+}
+
+/// `bytes` with a flipped CRC32 bit in the block that ends at compressed offset `end`.
+fn with_bad_crc_before(bytes: &[u8], end: u64) -> Vec<u8> {
+    let mut bytes = bytes.to_vec();
+    bytes[end as usize - 8] ^= 1;
+    bytes
+}
+
+/// A difference from stock: its index chunks go on behind the region, so it fails on damage
+/// there. The ranges of the chunk planner end at the region.
+#[test]
+fn a_query_ends_cleanly_when_the_damage_is_behind_its_region_where_stock_fails() {
+    let BamIndex::Bai(index) = index_of(Idx::Bai) else {
+        unreachable!()
+    };
+    let r = region(172_126, 174_126);
+    let want = scan(&r);
+    assert_eq!(want.len(), 90);
+    let (whole, stop) = stock_outcome(&bytes(), &index, &r);
+    assert_eq!(whole, (want.clone(), None));
+
+    // The last block that stock reads for this region.
+    let damaged = with_bad_crc_before(&bytes(), stop);
+    let (stock, _) = stock_outcome(&damaged, &index, &r);
+    assert_eq!(stock, (want.clone(), Some(io::ErrorKind::InvalidData)));
+    assert_eq!(our_outcome(&damaged, &index, &r), (want, None));
+}
+
+/// A difference from stock: with placed unmapped reads on the contig, the chunk planner starts
+/// one step of the linear index earlier (htslib takes those offsets from mapped reads only), so
+/// it can meet damage before the region that stock does not read. That is an error, not a
+/// shorter answer.
+#[test]
+fn a_query_reports_damage_before_its_region_that_stock_does_not_read() {
+    let mut rng = TestRng::new(0xC8B0_0021);
+    let mut spliced = |start: usize, skip: usize| {
+        let seq: Vec<u8> = (0..100).map(|_| b"ACGT"[rng.gen_range(4)]).collect();
+        let cigar = [(Kind::Match, 50), (Kind::Skip, skip), (Kind::Match, 50)];
+        RecordBuf::builder()
+            .set_flags(Flags::empty())
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::try_from(start).unwrap())
+            .set_cigar(
+                cigar
+                    .map(|(kind, len)| Op::new(kind, len))
+                    .into_iter()
+                    .collect(),
+            )
+            .set_sequence(Sequence::from(seq))
+            .set_quality_scores(QualityScores::from(vec![30; 100]))
+            .build()
+    };
+    // One placed unmapped read, then two groups of reads with a splice. The first group spans
+    // index windows 0 and 1 and the second 5 to 9, so they are in different bins (of 128 kb and
+    // 1 Mb), and a query of window 6 looks at both bins. The first group is large enough that the
+    // indexer does not fold its bin into the parent (it does below 64 KiB of compressed data).
+    let mut records = vec![
+        RecordBuf::builder()
+            .set_flags(Flags::UNMAPPED)
+            .set_reference_sequence_id(0)
+            .set_alignment_start(Position::MIN)
+            .build(),
+    ];
+    records.extend((1..=4_000).map(|start| spliced(start, LEAF)));
+    records.extend((1..=50).map(|i| spliced(5 * LEAF + i, 4 * LEAF)));
+
+    let header = header();
+    let mut writer = Writer::new(Vec::new());
+    writer.write_header(&header).unwrap();
+    for record in &records {
+        writer.write_alignment_record(&header, record).unwrap();
+    }
+    let bytes = writer.into_inner().finish().unwrap();
+    let index = build_bai_index(Cursor::new(&bytes)).unwrap();
+
+    // Only the second group reaches into this window.
+    let r = region(6 * LEAF + 1, 7 * LEAF);
+    let want = stock_records(&bytes)[4_001..].to_vec();
+    assert_eq!(want.len(), 50);
+    assert_eq!(our_outcome(&bytes, &index, &r), (want.clone(), None));
+
+    // The second block of the file holds reads of the first group only.
+    let block_end = |start: usize| {
+        start + usize::from(u16::from_le_bytes([bytes[start + 16], bytes[start + 17]])) + 1
+    };
+    let damaged = with_bad_crc_before(&bytes, block_end(block_end(0)) as u64);
+    let (stock, _) = stock_outcome(&damaged, &index, &r);
+    assert_eq!(stock, (want, None));
+    let (records, error) = our_outcome(&damaged, &index, &r);
+    assert_eq!(records, []);
+    assert_eq!(error, Some(io::ErrorKind::InvalidData));
+}
+
 #[test]
 fn indexed_reader_unmapped_records_equal_stock() {
     let BamIndex::Bai(index) = index_of(Idx::Bai) else {
