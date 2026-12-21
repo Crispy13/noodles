@@ -22,7 +22,8 @@
 # hash); <id> is the short commit, plus `-d<hash>` for uncommitted changes. Runs go to
 # target/bench_runs/<round>/: <name>_<old|new>_<r>.{txt,tsv,perf}, warmup/<name>.{txt,tsv},
 # meta.json, fail.txt, log.txt.
-# A run is skipped when its .tsv already ends with `#exit`, so an interrupted round resumes.
+# A run is skipped when its .tsv already ends with `#exit`, so an interrupted round resumes, with
+# the same builds and settings (rounds, rows, layout offset, BENCH_THREADS; otherwise it stops).
 # Compare with bench_compare.py (see BENCHMARKS.md, "How benchmarks are run and compared").
 #
 # Environment: BENCH_DATA (inputs, default tmp/bench_data), BENCH_WORK (scratch for written BAMs,
@@ -274,11 +275,26 @@ def rec(p):
     return {"build": d["id"], "sha": d["commit"], "record": d}
 out, old, new, rounds, flt, offset, threads = sys.argv[1:]
 g = range(int(offset) + 1, int(offset) + int(rounds) + 1)
-json.dump({"old": rec(old), "new": rec(new), "rounds": int(rounds), "order": "warm-up, then ABBA per program",
-           "filter": flt or None, "layout_offset": int(offset), "threads": int(threads),
-           "layouts": {"old": [2 * x - 1 for x in g], "new": [2 * x for x in g]},
-           "cpus": os.cpu_count(), "kernel": platform.release()},
-          open(out, "w"), indent=1)
+meta = {"old": rec(old), "new": rec(new), "rounds": int(rounds), "order": "warm-up, then ABBA per program",
+        "filter": flt or None, "layout_offset": int(offset), "threads": int(threads),
+        "layouts": {"old": [2 * x - 1 for x in g], "new": [2 * x for x in g]},
+        "cpus": os.cpu_count(), "kernel": platform.release()}
+# A round that exists is resumed: the runs that ended are kept, so it must go on with the settings
+# they ran with (a round from before the thread count was recorded ran at 12).
+if os.path.exists(out):
+    with open(out) as f:
+        prev = json.load(f)
+    def settings(m):
+        return {"old build": m["old"]["build"], "new build": m["new"]["build"], "rounds": m.get("rounds"),
+                "rows": m.get("filter") or None, "layout offset": m.get("layout_offset", 0),
+                "threads": m.get("threads") or 12}
+    a, b = settings(prev), settings(meta)
+    diff = [f"{k} {a[k]!r} (now {b[k]!r})" for k in a if a[k] != b[k]]
+    if diff:
+        print(f"bench_cycle: {os.path.dirname(out)} was started with other settings: " + "; ".join(diff)
+              + ". Resume it with the same ones, or use a new round name.", file=sys.stderr)
+        sys.exit(2)
+json.dump(meta, open(out, "w"), indent=1)
 EOF
 }
 

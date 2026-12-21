@@ -150,6 +150,16 @@ noodles-bam-par/scripts/verify_strict.sh
 noodles-bam-par/scripts/verify_strict.sh --sanitizers  # unsafe or threading
 noodles-bam-par/scripts/verify_strict.sh --fuzz        # parsing
 noodles-bam-par/scripts/verify_strict.sh --coverage    # large changes
+
+# Changes to pileup, depth, admission or the planner: the cross-checks against
+# real htslib (rust-htslib, so built from benchmarks/ with tmp/env.sh sourced).
+# Each prints a TOTAL line; both must report 0 mismatches.
+source tmp/env.sh
+cargo build --release --locked --manifest-path noodles-bam-par/benchmarks/Cargo.toml \
+    --bin htslib_oracle_diff --bin htslib_admission_diff
+target/release/htslib_oracle_diff          # 30 adversarial BAMs, about 20 s
+target/release/htslib_admission_diff all --dir tmp/hdiff \
+    --bam tmp/bench_data/chr20_slice.bam   # every pileup API, about 13 min
 ```
 
 `--sanitizers` skips ThreadSanitizer, with a message, if the nightly `rust-src`

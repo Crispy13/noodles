@@ -332,15 +332,30 @@ moved test; they got a 4-round rerun with their sections' control rows
 | `one_mbp_bench` `pileup` | +2.1% | -0.9% | noise |
 | `depth_cap_bench` deep V-uncapped `par-sites` | +6.3% (new 214.1, 190.2 ms) | +0.9% | unresolved (pooled +2.6%, band 3.4%) |
 
-Moved, all in rows that run none of this crate's code: deep V rust-htslib `hts-batch-10000`
-+5.4% and `hts-persite` -3.6%, and `ergo_bench`'s stock `MultithreadedReader` 300 x 1 kbp
-`query().records()` +3.1%, whose code is the same in both builds (the upstream merge precedes
-`f80e3f4bd973`): the build alone moves it (see Builds above). Also unresolved: three deep
-rust-htslib rows (V `hts-batch-2000`, V-uncapped `hts-batch-2000` and `hts-persite`). Slower
-but inside the moved test, not rerun: deep V-uncapped `par-windows-500` +9.2% (old 478.2,
-422.6, new 528.4, 455.8 ms), `trait_route` 1 x 64 Mbp `same, read_record()` +7.2%, `ergo_bench`
-300 x 1 kbp light `par_query_fold` +3.2% and prototype `read_record()` +2.9%, `multi_mid_bench`
-2 BAMs 50 kbp +3.1%, `chunk_sweep` 30 x 1 Mbp 1024 KiB `par_depth` +2.6%.
+Seven more rows of this crate's code were slower but inside the moved test. Round 19 gave them
+a second 4-round rerun with their sections' control rows (`target/bench_runs/r18-oldest-rerun2`,
+the same seeds 5-12, with the other rows):
+
+| Row | First pass | The second rerun alone | Pooled | Outcome |
+|---|---:|---:|---:|---|
+| `depth_cap_bench` deep V-uncapped `par-windows-500` | +9.2% | +6.1% | +7.1% (band 6.9%; against the rust-htslib controls +3.3%, band 6.6%) | unresolved |
+| `trait_route` 1 x 64 Mbp `same, read_record()` | +7.2% | -6.0% | -1.8% | noise |
+| `trait_route` 300 x 1 kbp `noodles Reader, 1 thread + our index only` | +3.2% | -1.9% | -0.2% | noise |
+| `ergo_bench` 300 x 1 kbp light `par_query_fold (closure)` | +3.2% | +0.5% | +1.4% | noise |
+| `ergo_bench` 300 x 1 kbp light prototype `read_record()` | +2.9% | -0.2% | +0.8% | noise |
+| `multi_mid_bench` 2 BAMs 50 kbp | +3.1% | +0.7% | +1.5% | noise |
+| `chunk_sweep` 30 x 1 Mbp 1024 KiB `par_depth` | +2.6% | -0.7% | +0.4% | noise |
+
+With both reruns pooled (`compare r18-oldest --with r18-oldest-rerun --with r18-oldest-rerun2`,
+`tmp/r6/r19_rerun2_compare.txt`, bands from the history after round 18), no row of this crate's
+code is moved. Unresolved: the two deep V-uncapped rows above (`par-sites` +2.6%,
+`par-windows-500` +7.1%), and the rust-htslib rows deep V `hts-persite` -3.6% and V-uncapped
+`hts-batch-2000` -2.4%. Moved, all in rows that run none of this crate's code: deep V
+`hts-batch-10000` +5.4% and V-uncapped `hts-persite` +4.7% (rust-htslib), and `trait_route`'s
+stock one-thread noodles `Reader` 1 x 64 Mbp `query().records()` -3.3%, whose code is the same in
+both builds (the upstream merge precedes `f80e3f4bd973`): the build alone moves it (see Builds
+above). In the first compare `ergo_bench`'s stock `MultithreadedReader` 300 x 1 kbp
+`query().records()` was moved (+3.1%); with the second rerun pooled it is noise.
 
 ## Current state
 

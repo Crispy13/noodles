@@ -47,8 +47,10 @@
     spread (up to 11% on a row for the same code). The thread count is one setting for the
     whole suite, `BENCH_THREADS` (default 12), recorded in `history.csv` (column `threads`) and
     used to keep the noise bands of different counts apart. An interleaved A/A run at 12 and 8
-    threads kept 12: at 8 the rows spread more (median ratio 1.24, 95% interval 1.07-1.46). See
-    `BENCHMARKS.md`, How benchmarks are run and compared.
+    threads kept 12: at 8 the rows spread more (median ratio 1.24, 95% interval 1.07-1.46). An
+    interrupted round resumes only with the builds and settings it was started with (before, a
+    different build, thread count, layout offset, round count or row filter relabelled the
+    finished runs). See `BENCHMARKS.md`, How benchmarks are run and compared.
 
   * bam-par: `read_record(&mut bam::Record) -> io::Result<usize>` and
     `read_raw_record(&mut RawRecord) -> io::Result<usize>` on `StreamReader`,
