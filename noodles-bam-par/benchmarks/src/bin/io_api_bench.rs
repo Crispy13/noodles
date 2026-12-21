@@ -78,12 +78,12 @@ impl Table {
         Ok(())
     }
 
-    /// Prints `row` against the stock rows `one` (1 thread) and `twelve` (12 threads).
-    fn ratio(&self, row: &str, one: &str, twelve: &str) {
+    /// Prints `row` against the stock rows `one` (1 thread) and `many` (`threads` threads).
+    fn ratio(&self, row: &str, one: &str, many: &str, threads: usize) {
         let get = |n: &str| self.rows.iter().find(|r| r.0 == n).map(|r| r.1);
-        if let (Some(r), Some(a), Some(b)) = (get(row), get(one), get(twelve)) {
+        if let (Some(r), Some(a), Some(b)) = (get(row), get(one), get(many)) {
             println!(
-                "    -> {row}: {:.2}x noodles 1T, {:.2}x noodles 12T   [{}]",
+                "    -> {row}: {:.2}x noodles 1T, {:.2}x noodles {threads}T   [{}]",
                 a / r,
                 b / r,
                 self.title
@@ -109,6 +109,9 @@ fn main() -> Res<()> {
     let threads: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(12);
     let limit_rec: usize = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(500_000);
     let nz = NonZero::new(threads).unwrap();
+    // The stock multithreaded rows' labels name the thread count.
+    let stock_mt = format!("noodles {threads}T");
+    let stock_query = format!("{stock_mt} query().records()");
     rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .build_global()?;
@@ -127,7 +130,7 @@ fn main() -> Res<()> {
         let mut t = Table::new("whole file, light work");
         macro_rules! whole {
             ($name:expr, $mk:expr) => {{
-                t.run(concat!($name, " records()"), iters, || {
+                t.run(&format!("{} records()", $name), iters, || {
                     let mut r = $mk;
                     r.read_header()?;
                     let mut o = (0, 0);
@@ -136,7 +139,7 @@ fn main() -> Res<()> {
                     }
                     Ok(o)
                 })?;
-                t.run(concat!($name, " read_record()"), iters, || {
+                t.run(&format!("{} read_record()", $name), iters, || {
                     let mut r = $mk;
                     r.read_header()?;
                     let (mut o, mut x) = ((0, 0), noodles_bam::Record::default());
@@ -152,7 +155,7 @@ fn main() -> Res<()> {
             File::open(path).map(noodles_bam::io::Reader::new)?
         );
         whole!(
-            "noodles 12T",
+            stock_mt,
             noodles_bam::io::Reader::from(bgzf::io::MultithreadedReader::with_worker_count(
                 nz,
                 File::open(path)?
@@ -172,7 +175,12 @@ fn main() -> Res<()> {
             Ok(o)
         })?;
         for ours in ["ours io::Reader records()", "ours io::Reader read_record()"] {
-            t.ratio(ours, "noodles 1T records()", "noodles 12T records()");
+            t.ratio(
+                ours,
+                "noodles 1T records()",
+                &format!("{stock_mt} records()"),
+                threads,
+            );
         }
         mismatch |= t.mismatch;
     }
@@ -235,7 +243,7 @@ fn main() -> Res<()> {
                 bgzf::io::MultithreadedReader::with_worker_count(nz, File::open(path)?),
             );
             mt.read_header()?;
-            t.run("noodles 12T query().records()", iters, || {
+            t.run(&stock_query, iters, || {
                 let mut o = (0, 0);
                 for g in &rs {
                     for x in mt.query(&header, &index, g)?.records() {
@@ -286,20 +294,17 @@ fn main() -> Res<()> {
             "ours io::IndexedReader query().records()",
             "ours io::IndexedReader query().read_record()",
         ] {
-            t.ratio(
-                ours,
-                "noodles 1T query().records()",
-                "noodles 12T query().records()",
-            );
+            t.ratio(ours, "noodles 1T query().records()", &stock_query, threads);
         }
         mismatch |= t.mismatch;
     }
 
     // ---- writing ------------------------------------------------------------------------
     if wanted("write") {
-        const WRITERS: [&str; 2] = ["noodles MultithreadedWriter 12T", "ours io::Writer"];
+        let stock_writer = format!("noodles MultithreadedWriter {threads}T");
+        let writers: [&str; 2] = [&stock_writer, "ours io::Writer"];
         bench::section("writing records (level 6)");
-        if bench::want_any(WRITERS) {
+        if bench::want_any(writers) {
             let mut records = Vec::with_capacity(limit_rec);
             {
                 let mut r = File::open(path).map(noodles_bam::io::Reader::new)?;
@@ -323,7 +328,7 @@ fn main() -> Res<()> {
             };
             let mut want: Option<Out> = None;
             let mut rows: [Option<f64>; 2] = [None; 2];
-            for (k, name) in WRITERS.into_iter().enumerate() {
+            for (k, name) in writers.into_iter().enumerate() {
                 if !bench::want(name) {
                     continue;
                 }
@@ -371,7 +376,7 @@ fn main() -> Res<()> {
                 rows[k] = Some(ts[ts.len() / 2]);
             }
             if let [Some(a), Some(b)] = rows {
-                println!("    -> ours io::Writer: {:.2}x noodles MultithreadedWriter 12T", a / b);
+                println!("    -> ours io::Writer: {:.2}x {stock_writer}", a / b);
             }
             fs::remove_file(&out_path)?;
         }

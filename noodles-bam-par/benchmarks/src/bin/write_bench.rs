@@ -1,9 +1,9 @@
-//! 12T-vs-12T BAM *writing* benchmark (Cycle 7 batch C).
+//! BAM *writing* benchmark, the same thread count on both sides (default 12; Cycle 7 batch C).
 //!
 //! * `raw`: pre-loaded raw records -> `ParallelWriter::write_raw_record`
 //!   vs stock `bgzf::MultithreadedWriter` + `bam::io::Writer` vs rust-htslib `set_threads`.
 //! * `record`: pre-loaded `bam::Record` / `RecordBuf` -> `write_record` / `write_alignment_record`.
-//! * `pipe`: read (raw_records / MultithreadedReader / htslib 12T) -> write.
+//! * `pipe`: read (raw_records / MultithreadedReader / htslib) -> write.
 //! * `subset`: `par_query_to_writer` (whole contig, ~1000 regions) and `par_filter_to_writer`
 //!   keep-all vs rust-htslib fetch + write.
 //!
@@ -392,7 +392,8 @@ fn main() -> Res<()> {
             let p_stock = format!("{out_dir}/pipe_stock_l{l}.bam");
             let p_par = format!("{out_dir}/pipe_par_l{l}.bam");
             let p_hts = format!("{out_dir}/pipe_hts_l{l}.bam");
-            let (n_s, n_p, n_h) = ("stock MT reader + MT writer", "par raw_records -> write_raw_record", "rust-htslib read(12T) + write(12T)");
+            let hts_label = format!("rust-htslib read({threads}T) + write({threads}T)");
+            let (n_s, n_p, n_h) = ("stock MT reader + MT writer", "par raw_records -> write_raw_record", hts_label.as_str());
             let ms_s = time(n_s, iters, &p_stock, || {
                 let f = File::open(&input)?;
                 let mut r = bam::io::Reader::from(bgzf::io::MultithreadedReader::with_worker_count(nz, f));
@@ -486,7 +487,8 @@ fn main() -> Res<()> {
 
             // whole contig
             bench::section(format!("[subset] level {l}: whole contig"));
-            let (n_p, n_pr, n_h) = ("par_query_to_writer (pass-through)", "par_query_to_writer (recompress(true))", "rust-htslib fetch + write (12T+12T)");
+            let hts_label = format!("rust-htslib fetch + write ({threads}T+{threads}T)");
+            let (n_p, n_pr, n_h) = ("par_query_to_writer (pass-through)", "par_query_to_writer (recompress(true))", hts_label.as_str());
             let ms_p = time(n_p, iters, &p_par, || {
                 let mut w = par_writer(l, &p_par, false)?;
                 w.write_header(reader.header())?;
@@ -552,7 +554,8 @@ fn main() -> Res<()> {
 
             // par_filter_to_writer keep-all
             bench::section(format!("[subset] level {l}: par_filter_to_writer keep-all"));
-            let (n_f, n_fr, n_fh) = ("par_filter_to_writer (pass-through)", "par_filter_to_writer (recompress(true))", "rust-htslib read + write (12T+12T)");
+            let hts_label = format!("rust-htslib read + write ({threads}T+{threads}T)");
+            let (n_f, n_fr, n_fh) = ("par_filter_to_writer (pass-through)", "par_filter_to_writer (recompress(true))", hts_label.as_str());
             let ms_f = time(n_f, iters, &p_flt, || {
                 let mut w = par_writer(l, &p_flt, false)?;
                 w.write_header(reader.header())?;
@@ -613,7 +616,8 @@ fn main() -> Res<()> {
 
             // ~1000 regions
             bench::section(format!("[subset] level {l}: {} regions", regions.len()));
-            let (n_g, n_gr, n_rh) = ("par_query_to_writer (pass-through)", "par_query_to_writer (recompress(true))", "rust-htslib fetch x N + write (12T+12T)");
+            let hts_label = format!("rust-htslib fetch x N + write ({threads}T+{threads}T)");
+            let (n_g, n_gr, n_rh) = ("par_query_to_writer (pass-through)", "par_query_to_writer (recompress(true))", hts_label.as_str());
             let ms_g = time(n_g, iters, &p_reg, || {
                 let mut w = par_writer(l, &p_reg, false)?;
                 w.write_header(reader.header())?;

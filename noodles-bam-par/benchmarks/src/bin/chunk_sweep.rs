@@ -1,6 +1,6 @@
 //! Chunk-size sweep for single-region depth, pileup, ordered queries and whole-file folds.
 //!
-//! Usage: chunk_sweep <input.bam> (needs `<input.bam>.bai`; 5 samples per cell at least, the time
+//! Usage: chunk_sweep <input.bam> [threads=12] (needs `<input.bam>.bai`; 5 samples per cell at least, the time
 //! budget and the row output are described in the package's `src/lib.rs`). Sections are the
 //! printed table headings, rows `<KiB> KiB <column>`.
 use std::{env, hint::black_box, io, sync::{Arc, atomic::{AtomicU64, Ordering}}};
@@ -18,7 +18,8 @@ fn med<T>(label: &str, iters: usize, check: impl Fn(&T) -> String, mut f: impl F
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = env::args().nth(1).unwrap();
-    let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(12).build()?);
+    let threads: usize = env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(12);
+    let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(threads).build()?);
     let idx = Arc::new(noodles_bam_par::discover_associated_index(&path)?.unwrap());
     let mut x = 0x9e37_79b9_7f4a_7c15u64;
     let mut rnd = move || { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as usize };

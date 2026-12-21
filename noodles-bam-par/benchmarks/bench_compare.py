@@ -24,7 +24,9 @@ Method:
   one round, pooled over this round and the history, and shrunk towards the program's typical
   sigma (4 pseudo-observations). In a round with layouts (meta.json `layouts`: each run linked in
   its own function order) the runs of one build spread over layouts too, and only history
-  rounds with layouts are pooled (`record` writes each run's layout seed).
+  rounds with layouts are pooled (`record` writes each run's layout seed). Only history rounds at
+  the round's thread count (meta.json `threads`, history column `threads`, empty = 12) are
+  pooled, and a rerun must have run at the round's count.
 * Paired control: a row is also compared after subtracting, per run, the mean log median of the
   control rows (stock / htslib, per controls.json) of the same section. The control is used only
   for rows where it lowers the noise (normalised sigma below raw sigma).
@@ -62,7 +64,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_HISTORY = os.path.join(HERE, "history.csv")
 DEFAULT_CONTROLS = os.path.join(HERE, "controls.json")
 HISTORY_COLS = ["round", "commit", "build", "program", "section", "label", "run", "median_ms", "instructions",
-                "layout"]
+                "layout", "threads"]
 MIN_BAND = 0.02  # 2%
 K_SIGMA = 3.0  # moved
 K_SCREEN = 2.0  # below this: noise
@@ -222,6 +224,12 @@ def read_meta(d):
     return {}
 
 
+def meta_threads(meta):
+    """The thread count a round ran at (bench_cycle.sh BENCH_THREADS); rounds from before it was
+    recorded ran at 12."""
+    return int(meta.get("threads") or 12)
+
+
 # ---------------------------------------------------------------------------------------------
 # checks: row sets, check values, human output
 # ---------------------------------------------------------------------------------------------
@@ -377,15 +385,19 @@ def has_layouts(meta):
     return bool(meta.get("layouts"))
 
 
-def history_sigma(sig, hist, controls, layouts=False):
+def history_sigma(sig, hist, controls, layouts=False, threads=12):
     """Adds the history's within-build groups (one group per round and build). For a round with
     layouts only history rounds with layouts count: within one layout the runs spread much less
-    than across layouts, and pooling them would narrow the band below the layout spread."""
+    than across layouts, and pooling them would narrow the band below the layout spread. Only
+    history rounds at the round's thread count count (an empty `threads` is 12): most rows keep
+    their names at another count, but not their spread."""
     runs = defaultdict(lambda: defaultdict(dict))  # (round, build, program) -> run -> {(sec,label): med}
     for h in hist:
         if not h["median_ms"] or h["section"].startswith("#"):
             continue
         if layouts and not h.get("layout"):
+            continue
+        if int(h.get("threads") or 12) != threads:
             continue
         runs[(h["round"], h["build"], h["program"])][h["run"]][(h["section"], h["label"])] = float(h["median_ms"])
     for (rnd, build, prog), by_run in runs.items():
@@ -468,6 +480,12 @@ def compare(args):
     dirs = [args.dir] + (args.with_ or [])
     data = [load_dir(d, args.legacy, errors) for d in dirs]
     allow = re.compile(args.allow_rows) if args.allow_rows else None
+    threads = meta_threads(read_meta(args.dir))
+    if not args.legacy:
+        for d in dirs[1:]:
+            t = meta_threads(read_meta(d))
+            if t != threads:
+                errors.append(f"{d} ran at {t} threads, {args.dir} at {threads}: they can't be pooled")
     for d, dd in zip(dirs, data):
         meta = read_meta(d)
         for name, sides in sorted(dd.items()):
@@ -483,7 +501,7 @@ def compare(args):
 
     sig = Sigma()
     if not args.legacy:
-        history_sigma(sig, load_history(args.history), controls, has_layouts(read_meta(args.dir)))
+        history_sigma(sig, load_history(args.history), controls, has_layouts(read_meta(args.dir)), threads)
     pool = [load_dir(d, True, []) for d in (args.legacy_pool or [])] if args.legacy else []
     for dd in data + pool:
         for name, sides in dd.items():
@@ -586,7 +604,7 @@ def compare(args):
         else:
             flags = f"rerun {counts['rerun']:>3} (past the moved test {counts['past']:>2})"
         summary.append(f"  {name:<10} rows {total:>4}  {flags}  noise {counts['noise']:>4}{ins_txt}")
-    print(f"== {' + '.join(dirs)}")
+    print(f"== {' + '.join(dirs)} ({threads} threads)")
     print("\n".join(summary))
     if details:
         print("\n".join(details))
@@ -601,7 +619,8 @@ def compare(args):
             done = sum(read_meta(d).get("rounds", 0) + read_meta(d).get("layout_offset", 0) * (i == 0)
                        for i, d in enumerate(dirs))
             offset = f" --layout-offset {done}"
-        print(f"  bench_cycle.sh rerun {ids[0]} {ids[1]} {rnd}-rerun{offset}"
+        env = f"BENCH_THREADS={threads} " if threads != 12 else ""
+        print(f"  {env}bench_cycle.sh rerun {ids[0]} {ids[1]} {rnd}-rerun{offset}"
               + "".join(f" \\\n    --rows {shlex.quote(n + ':' + row_regex(k))}" for n, k in sorted(to_rerun.items())))
     return 2 if errors else 0
 
@@ -644,6 +663,7 @@ def record(args):
         return 2
     migrate_history(args.history)
     lay = meta.get("layouts") or {}
+    thr = str(meta["threads"]) if meta.get("threads") else ""
     new = not os.path.exists(args.history)
     with open(args.history, "a", newline="") as f:
         w = csv.writer(f, lineterminator="\n")
@@ -661,11 +681,11 @@ def record(args):
                         m, _, cnt = r.rows[key]
                         if cnt > 0:
                             w.writerow([args.round, b.get("sha", ""), b.get("build", side), name, key[0], key[1],
-                                        run_id, f"{m:.4g}", "", seed])
+                                        run_id, f"{m:.4g}", "", seed, thr])
                             n += 1
                     if r.instructions:
                         w.writerow([args.round, b.get("sha", ""), b.get("build", side), name, "#perf",
-                                    "instructions:u", run_id, "", r.instructions, seed])
+                                    "instructions:u", run_id, "", r.instructions, seed, thr])
     print(f"appended {n} rows of round {args.round} to {args.history}")
     return 0
 
@@ -680,7 +700,8 @@ def planted(args):
     data = load_dir(args.dir, args.legacy, errors)
     sig = Sigma()
     if not args.legacy:
-        history_sigma(sig, load_history(args.history), controls, has_layouts(read_meta(args.dir)))
+        meta = read_meta(args.dir)
+        history_sigma(sig, load_history(args.history), controls, has_layouts(meta), meta_threads(meta))
     for name, sides in data.items():
         pats = control_patterns(controls, name)
         for side, rs in sides.items():
@@ -744,16 +765,22 @@ def self_test(_args):
         json.dump(controls, f)
 
     def write_round(d, scale=None, nan=None, drop=None, check=None, partial=False, fail=None, sigma=0.005,
-                    drift_sigma=0.02, rounds=2, only=None, layout_sigma=0.0, layouts=False, layout_offset=0):
+                    drift_sigma=0.02, rounds=2, only=None, layout_sigma=0.0, layouts=False, layout_offset=0,
+                    threads=None):
         os.makedirs(d, exist_ok=True)
         # Each scenario its own fixed seed, so adding one doesn't change the others' noise.
         rng.seed(os.path.basename(d))
+        meta = {}
         if layouts:
             # As bench_cycle.sh writes it: each run its own link order, old odd seeds, new even.
             g = range(layout_offset + 1, layout_offset + rounds + 1)
+            meta.update({"rounds": rounds, "layout_offset": layout_offset,
+                         "layouts": {"old": [2 * x - 1 for x in g], "new": [2 * x for x in g]}})
+        if threads is not None:
+            meta["threads"] = threads
+        if meta:
             with open(os.path.join(d, "meta.json"), "w") as f:
-                json.dump({"rounds": rounds, "layout_offset": layout_offset,
-                           "layouts": {"old": [2 * x - 1 for x in g], "new": [2 * x for x in g]}}, f)
+                json.dump(meta, f)
         for side in ("old", "new"):
             for r in range(1, rounds + 1):
                 rows = ["program\tsection\tlabel\tn\tmedian_ms\tcheck\ttimes_ms"]
@@ -983,6 +1010,51 @@ def self_test(_args):
            and [(h["round"], h["label"], h["median_ms"], h["instructions"], h.get("layout")) for h in rows_o[:2]]
            == [("old", "ours row 0", "20.1", "", ""), ("old", "instructions:u", "", "12345", "")]
            and all(h.get("layout") for h in rows_o[2:]) and len(rows_o) > 2, out + str(rows_o[:3]))
+
+    # Thread counts (bench_cycle.sh BENCH_THREADS). A noisy history at 12 threads: three rounds
+    # recorded before the count was (an empty `threads`), two at an explicit 12.
+    thr_hist = os.path.join(base, "history_threads.csv")
+    for i in range(5):
+        d = os.path.join(base, f"hist_noisy{i}")
+        write_round(d, sigma=0.08, drift_sigma=calm, threads=None if i < 3 else 12)
+        run(["record", d, "--round", f"noisy{i}", "--history", thr_hist])
+    d = os.path.join(base, "planted_8t")
+    write_round(d, scale=planted10, drift_sigma=calm, threads=8)
+    rc, out = run(["compare", d, "--history", thr_hist, "--controls", cpath])
+    oc = outcomes(out)
+    expect("history at another thread count is not pooled: a noisy 12-thread history doesn't hide "
+           "+10% in an 8-thread round (every planted row is a rerun)",
+           rc == 0 and all(oc.get(k, ("",))[0] == "rerun" for k in planted10), out)
+    expect("the rerun command of an 8-thread round runs at 8 threads",
+           "BENCH_THREADS=8 bench_cycle.sh rerun <old id> <new id> planted_8t-rerun" in out, out)
+
+    d = os.path.join(base, "planted_12t")
+    write_round(d, scale=planted10, drift_sigma=calm, threads=12)
+    rc, out = run(["compare", d, "--history", thr_hist, "--controls", cpath])
+    oc = outcomes(out)  # flagged rows only: a row not listed is noise
+    expect("history rows without a thread count are 12-thread rows: pooled into a 12-thread round, "
+           "where the noisy history hides +10% (no planted row past the moved test, at least 8 noise)",
+           rc == 0 and not any(oc.get(k, ("", False))[1] for k in planted10)
+           and sum(k not in oc for k in planted10) >= 8, out)
+
+    d = os.path.join(base, "round_12t")
+    write_round(d, drift_sigma=calm, threads=12)
+    rr = os.path.join(base, "rerun_8t")
+    write_round(rr, rounds=4, only={("sec A", "ours row 0"), ("sec A", "stock control")}, drift_sigma=calm,
+                threads=8)
+    rc, out = run(["compare", d, "--with", rr, "--history", hist, "--controls", cpath])
+    expect("a rerun at another thread count than its round is a hard error",
+           rc == 2 and "ran at 8 threads" in out and "can't be pooled" in out, out)
+
+    rec_hist = os.path.join(base, "history_record_threads.csv")
+    rc8, out8 = run(["record", os.path.join(base, "planted_8t"), "--round", "t8", "--history", rec_hist])
+    rc0, out0 = run(["record", os.path.join(base, "hist0"), "--round", "t0", "--history", rec_hist])
+    with open(rec_hist, newline="") as f:
+        rows_t = list(csv.DictReader(f))
+    expect("record writes the round's thread count (empty for a round that didn't record one)",
+           rc8 == 0 and rc0 == 0 and rows_t
+           and {h.get("threads") for h in rows_t if h["round"] == "t8"} == {"8"}
+           and {h.get("threads") for h in rows_t if h["round"] == "t0"} == {""}, out8 + out0 + str(rows_t[:1]))
 
     shutil.rmtree(base)
     print("self-test " + ("passed" if ok else "FAILED"))

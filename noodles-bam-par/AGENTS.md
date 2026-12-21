@@ -50,7 +50,8 @@ Read `TESTING.md` before adding or changing tests.
   4. `bench_compare.py record <round dir> --round <id>` appends the round to
      `benchmarks/history.csv`, which the same commit includes.
   5. Every 5 rounds, also run the current build against the oldest build in
-     `history.csv`, so that small changes can't add up unseen.
+     `history.csv` at the suite's thread count (`BENCH_THREADS`), so that small
+     changes can't add up unseen.
 - For a change to a small internal piece, a Criterion microbenchmark in
   `benchmarks/` may be added next to the full suite; it doesn't replace it.
 - When a change moves a benchmark (outcome `moved`), the same commit records it

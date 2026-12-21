@@ -2,7 +2,7 @@
 //! `par_pileup_sites`, `par_pileup_windows` and `par_fetch_regions` of `noodles-bam-par`, on three
 //! site workloads and a dense chr20 pileup.
 //!
-//! Usage: batched_pileup_bench <input.bam> (needs the index; 3 samples per row at least, the time
+//! Usage: batched_pileup_bench <input.bam> [threads=12] (needs the index; 3 samples per row at least, the time
 //! budget and the row output are described in the package's `src/lib.rs`). Sections are the
 //! printed `WORKLOAD` headings, rows the printed labels without the counts. Times are the
 //! functions' own (the `ms` they return), as before.
@@ -1246,10 +1246,13 @@ fn bench_dense_chr20(
 
 fn main() -> io::Result<()> {
     let Some(bam_path) = env::args().nth(1) else {
-        eprintln!("usage: batched_pileup_bench <input.bam>");
+        eprintln!("usage: batched_pileup_bench <input.bam> [threads=12]");
         std::process::exit(2);
     };
-    let threads = 12usize;
+    let threads: usize = env::args()
+        .nth(2)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(12);
     let iters = 3usize;
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)

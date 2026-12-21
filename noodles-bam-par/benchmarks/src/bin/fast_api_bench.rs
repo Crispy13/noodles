@@ -133,6 +133,9 @@ fn main() -> Res<()> {
     let iters: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(7);
     let threads: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(12);
     let nz = NonZero::new(threads).unwrap();
+    // The stock rows' labels name the thread count.
+    let stock_records = format!("noodles {threads}T records()");
+    let stock_query = format!("noodles {threads}T query().records()");
     rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .build_global()?;
@@ -160,7 +163,7 @@ fn main() -> Res<()> {
             let label = if work == Work::Light { "light" } else { "heavy" };
             let mut t = Table::new(&format!("whole file, {label} work"));
             if stock {
-                t.run("noodles 12T records()", iters, || {
+                t.run(&stock_records, iters, || {
                     let mut r = bam::io::Reader::from(
                         bgzf::io::MultithreadedReader::with_worker_count(nz, File::open(path)?),
                     );
@@ -228,7 +231,7 @@ fn main() -> Res<()> {
                 "ours par_fold_records (zero-copy)",
             ] {
                 if stock {
-                    t.ratio(row, "noodles 12T records()");
+                    t.ratio(row, &stock_records);
                 }
             }
             mismatch |= t.mismatch;
@@ -280,7 +283,7 @@ fn main() -> Res<()> {
                     File::open(path)?,
                 ));
                 mt.read_header()?;
-                t.run("noodles 12T query().records()", iters, || {
+                t.run(&stock_query, iters, || {
                     let mut o = (0, 0);
                     for g in &rs {
                         for x in mt.query(&header, &index, g)?.records() {
@@ -356,7 +359,7 @@ fn main() -> Res<()> {
                 "ours par_query_fold (zero-copy)",
             ] {
                 if stock {
-                    t.ratio(row, "noodles 12T query().records()");
+                    t.ratio(row, &stock_query);
                 }
                 t.ratio(row, "ours io::IndexedReader query().records()");
             }

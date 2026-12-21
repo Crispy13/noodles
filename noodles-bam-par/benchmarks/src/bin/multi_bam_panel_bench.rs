@@ -657,8 +657,11 @@ fn result_check(r: &[Vec<SiteSummary>]) -> String {
     format!("{n} {depth} {sum} {xor}")
 }
 
+/// `diagnostics`: print the plan and progress diagnostics (for the first thread count only).
+#[allow(clippy::too_many_arguments)]
 fn bench_threads(
     threads: usize,
+    diagnostics: bool,
     iters: usize,
     skip_seq: bool,
     only_fold: bool,
@@ -830,7 +833,7 @@ fn bench_threads(
     let check = result_check(&hts_ref);
     drop(hts_ref);
 
-    if threads == 12 || skip_seq {
+    if diagnostics || skip_seq {
         let total_disk_bytes: u64 = paths
             .iter()
             .map(|p| fs::metadata(p).map(|m| m.len()).unwrap_or(0))
@@ -1001,8 +1004,8 @@ fn main() -> io::Result<()> {
         sites.len(),
         grouped.len(),
     );
-    for &t in &thread_list {
-        bench_threads(t, iters.max(1), skip_seq, only_fold, &paths, &grouped, &sites)?;
+    for (i, &t) in thread_list.iter().enumerate() {
+        bench_threads(t, i == 0, iters.max(1), skip_seq, only_fold, &paths, &grouped, &sites)?;
     }
     Ok(())
 }

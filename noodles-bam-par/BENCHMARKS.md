@@ -111,9 +111,13 @@ $benchmarks/bench_compare.py record target/bench_runs/<round> --round <id>
   the layout) and profiling. Heap, stack and data-section placement are not randomized (ASLR
   already moves heap and stack from run to run).
 - **Runs.** The 18 program runs of the earlier full runs (17 programs; `depth_cap_bench` runs on
-  chr20 and on the deep sites), with the same inputs and arguments, 12 threads on both sides,
-  CRC32 on. Each program runs once as a discarded warm-up (as hyperfine's `--warmup`), then
-  old, new, new, old (ABBA, two rounds) before the next program starts. Round r runs the old
+  chr20 and on the deep sites), with the same inputs and arguments, 12 threads on both sides
+  (`one_mbp_bench` 4), CRC32 on. The thread count is one setting for the whole suite,
+  `BENCH_THREADS` (default 12; round 18 measured 8 and kept 12, see Thread count below);
+  `meta.json` and `history.csv` record it, and `bench_cycle.sh` refuses another count for a build
+  whose own `bench_cycle.sh` predates the setting (its programs run only at 12). Each program
+  runs once as a discarded warm-up (as hyperfine's `--warmup`), then old, new, new, old (ABBA,
+  two rounds) before the next program starts. Round r runs the old
   build's layout 2r-1 and the new build's layout 2r; a rerun continues with the next seeds
   (`--layout-offset 2`, which `compare` prints), so the two sides never share a link order, also
   in an A/A run of one build. The runs compared sit
@@ -136,8 +140,10 @@ $benchmarks/bench_compare.py record target/bench_runs/<round> --round <id>
   and the earlier rounds in `benchmarks/history.csv`, and shrunk towards the typical spread of
   the program's rows. The runs of one build are of different layouts, so the band includes the
   layout spread; only history rounds with layouts (`history.csv` column `layout`, the run's seed)
-  are pooled into it, as runs of one layout spread less. This is the approach of rustc-perf, whose significance threshold comes from
-  each benchmark's own history, rather than one threshold for all rows.
+  are pooled into it, as runs of one layout spread less, and only rounds at the round's thread
+  count (column `threads`; empty in rounds before round 18, which ran at 12). This is the
+  approach of rustc-perf, whose significance threshold comes from each benchmark's own history,
+  rather than one threshold for all rows.
 - **Paired control.** The stock noodles and rust-htslib rows of the same section and run are the
   control: the row is also compared after dividing by them. A control is used only for rows
   where it lowers the noise.
@@ -252,6 +258,89 @@ round itself).
   `stream_bench` stock `MultithreadedReader`, File (-2.0%, band 2.6%).
 - The bands widened most for `trait_route` (median 3-sigma band 19%, from 7-8%), whose rows
   spread most across layouts.
+
+**Thread count (round 18).** The machine has 12 vCPUs (WSL2 on the 8-core, 16-thread 5800X), and
+at 12 threads every row keeps more than 12 threads busy: this crate 13 (12 pool threads and the
+caller), stock `MultithreadedReader` 14 (12 workers, its reader thread and the caller),
+rust-htslib up to 12 + 12. Would 8 threads, which leave room for those and for the OS, give
+narrower bands? Build `9a53b3aa26d1-d60af71b2` (this round's benchmark sources) against itself,
+one round per half, in the order 12, 8, 8, 12 so that a drift over the hours hits both counts
+alike: `r18-aa12a` (seeds 1, 2), `r18-aa8a` (1, 2), `r18-aa8b` (3, 4), `r18-aa12b` (3, 4) in
+`target/bench_runs/`, recorded as `history.csv` rounds of the same names (`-2026-12-20`,
+`-2026-12-21`). `r18-aa8a` was stopped for a restart of the machine after 16 of its 18 programs;
+`write_bench` and `bam_io_bench` ran after the restart, each after its own warm-up. Per row and
+count, sigma is the spread of the log run medians within each half (its two runs, minutes
+apart), pooled over the two halves. The rule was fixed before the runs: switch to 8 if the median
+over the rows of sigma(8) / sigma(12) is below 1 and its 95% bootstrap interval (10,000
+resamples of the rows, seed 18) lies below 1 (`tmp/r6/r18_noise.py`, `tmp/r6/r18_noise.txt`).
+
+| Rows | Median sigma(8) / sigma(12) | 95% interval |
+|---|---:|---|
+| All 382 (159 lower at 8) | 1.242 | 1.071-1.455 |
+| Without `write_bench` and `bam_io_bench` (run after the restart in `r18-aa8a`) | 1.140 | 1.001-1.374 |
+| Rows with a thread count to change (no single-thread rows, no `one_mbp_bench`) | 1.304 | 1.093-1.523 |
+
+So the suite stays at 12. As a check of the conditions, the rows whose thread count is the same
+in both had about the same spread in both: the 18 single-thread rows 1.02, `one_mbp_bench`
+(4 threads in both) 0.71. Per program, with the 3-sigma band a 2-round run would get from this
+sigma alone (not pooled with history or shrunk, as `compare` does):
+
+| Program | Rows | Median sigma, 12 / 8 | Median 3-sigma band, 12 / 8 | Rows with a band under 5%, 12 / 8 |
+|---|---:|---|---|---|
+| `bam_io_bench` | 7 | 2.0% / 6.0% | 6.2% / 19.3% | 3 / 0 |
+| `batched_pileup_bench` | 47 | 0.8% / 1.2% | 2.4% / 3.5% | 40 / 30 |
+| `chunk_sweep` | 45 | 0.9% / 1.0% | 2.8% / 3.2% | 31 / 34 |
+| `csi_bench` | 15 | 0.8% / 1.5% | 2.6% / 4.5% | 15 / 8 |
+| `depth_cap_bench` | 23 | 0.9% / 1.5% | 2.7% / 4.5% | 17 / 13 |
+| `depth_cap_bench`, deep sites | 12 | 1.8% / 4.6% | 5.4% / 14.6% | 6 / 1 |
+| `ergo_bench` | 36 | 1.6% / 1.5% | 4.8% / 4.7% | 19 / 19 |
+| `fast_api_bench` | 62 | 2.1% / 2.6% | 6.3% / 8.0% | 27 / 18 |
+| `io_api_bench` | 29 | 1.6% / 1.2% | 4.8% / 3.7% | 16 / 15 |
+| `longread_bench` | 4 | 1.0% / 1.1% | 3.1% / 3.2% | 3 / 3 |
+| `multi_bam_panel_bench` | 4 | 0.5% / 0.5% | 2.0% / 2.0% | 4 / 4 |
+| `multi_mid_bench` | 12 | 1.5% / 1.7% | 4.7% / 5.1% | 6 / 6 |
+| `one_mbp_bench` (4 threads in both) | 8 | 1.4% / 1.0% | 4.3% / 3.0% | 4 / 7 |
+| `pull_bench` | 5 | 1.7% / 3.2% | 5.1% / 10.0% | 2 / 0 |
+| `region_bench` | 3 | 0.6% / 1.9% | 2.0% / 5.9% | 2 / 1 |
+| `stream_bench` | 4 | 0.6% / 3.8% | 2.0% / 12.0% | 3 / 0 |
+| `trait_route` | 28 | 4.3% / 1.8% | 13.3% / 5.5% | 3 / 10 |
+| `write_bench` | 38 | 1.7% / 2.8% | 5.1% / 8.6% | 18 / 7 |
+| All | 382 | | | 219 / 176 |
+
+Only `trait_route`, `io_api_bench` and `chunk_sweep` were quieter at 8. At 12 the new benchmark
+build prints the same rows, check values and non-timing output as round 17's build
+(`tmp/r6/r18_continuity.py`: `r18-aa12a` against `r17`'s new runs, 18 programs, 72 runs), so the
+history keys of the 12-thread rows are unchanged; at 8 the labels that name the count read 8T.
+
+**Against the oldest build (round 18).** `AGENTS.md`: every 5 rounds. Round 17's build
+`c45f39fbbc0d-d3ce14441` (the same crate and benchmark sources as `9a53b3aa2`) against
+`f80e3f4bd973`, every program, 2 rounds, 12 threads, with round 17's `bench_cycle.sh`:
+`target/bench_runs/r18-oldest`, `tmp/r6/r18_oldest_compare.txt`, `history.csv` round
+`r18-oldest-2026-12-20`. 101 rows were flagged, 66 past the moved test. Most faster ones are the
+changes recorded since: `StreamReader` -29% to -52%, `io::Reader` and `io::IndexedReader` -4% to
+-36%, the long-read rows -10% to -48%, the writer rows -3% to -46%, the fast API -3% to -28%,
+`pull_bench` -2% to -4%; also faster, in rows no round had found moved: 7 `chunk_sweep` rows
+-2.0% to -5.8%, 4 `batched_pileup_bench` rows -2.2% to -3.6%, 2 `ergo_bench` rows and 1
+`trait_route` row -4% to -6% (not rerun). Four rows of this crate's code were slower past the
+moved test; they got a 4-round rerun with their sections' control rows
+(`target/bench_runs/r18-oldest-rerun`, `tmp/r6/r18_oldest_rerun_compare.txt`):
+
+| Row | First pass | The rerun alone | Outcome |
+|---|---:|---:|---|
+| `depth_cap_bench` deep V `par-windows-500` | +8.2% (new 325.8, 411.5 ms) | -2.6% | noise |
+| `ergo_bench` 300 x 1 kbp light, prototype `query().records()` | +4.4% | +0.5% | noise |
+| `one_mbp_bench` `pileup` | +2.1% | -0.9% | noise |
+| `depth_cap_bench` deep V-uncapped `par-sites` | +6.3% (new 214.1, 190.2 ms) | +0.9% | unresolved (pooled +2.6%, band 3.4%) |
+
+Moved, all in rows that run none of this crate's code: deep V rust-htslib `hts-batch-10000`
++5.4% and `hts-persite` -3.6%, and `ergo_bench`'s stock `MultithreadedReader` 300 x 1 kbp
+`query().records()` +3.1%, whose code is the same in both builds (the upstream merge precedes
+`f80e3f4bd973`): the build alone moves it (see Builds above). Also unresolved: three deep
+rust-htslib rows (V `hts-batch-2000`, V-uncapped `hts-batch-2000` and `hts-persite`). Slower
+but inside the moved test, not rerun: deep V-uncapped `par-windows-500` +9.2% (old 478.2,
+422.6, new 528.4, 455.8 ms), `trait_route` 1 x 64 Mbp `same, read_record()` +7.2%, `ergo_bench`
+300 x 1 kbp light `par_query_fold` +3.2% and prototype `read_record()` +2.9%, `multi_mid_bench`
+2 BAMs 50 kbp +3.1%, `chunk_sweep` 30 x 1 Mbp 1024 KiB `par_depth` +2.6%.
 
 ## Current state
 

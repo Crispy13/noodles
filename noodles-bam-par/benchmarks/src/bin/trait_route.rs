@@ -2,7 +2,7 @@
 //! Prototype: pipelined parallel inflate behind `bgzf::io::{Read, BufRead, Seek}`, plugged into
 //! `bam::io::Reader::from`. Also the ceiling: noodles parsing already-inflated memory.
 //!
-//! Usage: trait_route <input.bam>  (needs `<input.bam>.bai`; 7 samples per row at least; the time
+//! Usage: trait_route <input.bam> [threads=12]  (needs `<input.bam>.bai`; 7 samples per row at least; the time
 //! budget and the row output are described in the package's `src/lib.rs`). Sections are the printed
 //! headings, rows the printed labels.
 
@@ -136,8 +136,9 @@ fn med(name: &str, want: &mut Option<Out>, mut f: impl FnMut() -> io::Result<Out
 fn add(o: &mut Out, r: &Record) { o.0 += 1; o.1 += u64::from(r.flags().bits()); }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = env::args().nth(1).unwrap(); let path = path.as_str();
-    let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(12).build()?);
-    let nz = NonZero::new(12).unwrap();
+    let threads: usize = env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(12);
+    let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(threads).build()?);
+    let nz = NonZero::new(threads).expect("threads > 0");
     let ours = ParallelReader::builder(path).thread_pool(Arc::clone(&pool)).build()?;
     println!("whole file, light work");
     bench::section("whole file, light work");

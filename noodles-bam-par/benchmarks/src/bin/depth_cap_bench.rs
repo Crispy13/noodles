@@ -8,7 +8,8 @@
 //! Counts (columns / depth sums) are printed as a checksum and NOT asserted: the max_depth rules of the
 //! two sides are allowed to differ.
 //!
-//! Usage: depth_cap_bench <bam> [iters=5] [--sites <tsv>] [--all] [--uncapped] [--same-filter] [--par-only]
+//! Usage: depth_cap_bench <bam> [iters=5] [--threads N (default 12)] [--sites <tsv>] [--all] [--uncapped]
+//! [--same-filter] [--par-only]
 //!   `--sites <tsv>` (columns `chrom pos(1-based) ref alt`) replaces A/B/C by one workload V (tag `V`) and skips
 //!   TILED/WHOLE unless `--all`; `--uncapped` then re-runs V with no cap on both sides (tag `V-uncapped`).
 //!   `--same-filter`: noodles excludes only UNMAPPED before `max_depth` admission and the tally skips
@@ -50,7 +51,6 @@ thread_local! {
 const MIN_BASE_Q: u8 = 15;
 /// The default cap, used on both sides.
 const CAP: u32 = 8000;
-const THREADS: usize = 12;
 /// `--same-filter`: the noodles reader excludes only UNMAPPED (as htslib's pileup does) and the
 /// column tally skips SECONDARY / QC_FAIL / DUPLICATE (as the htslib tally does), so capped counts
 /// are comparable read for read.
@@ -644,9 +644,11 @@ fn bench_sites(
     pool: &rayon::ThreadPool,
     cap: u32,
 ) -> io::Result<()> {
+    // Pool threads on both sides (`--threads`).
+    let nt = pool.current_num_threads();
     let cap_txt = if cap >= i32::MAX as u32 { "unlimited".to_string() } else { cap.to_string() };
     let site_regions: Vec<Region> = sites.iter().map(|s| s.region.clone()).collect();
-    let par = build_par(bam_path, index, THREADS, 512 * 1024, 1024 * 1024)?;
+    let par = build_par(bam_path, index, nt, 512 * 1024, 1024 * 1024)?;
 
     // The section is the heading without the TSV path.
     bench::section(label.split(" (sites from ").next().unwrap_or(label));
@@ -659,7 +661,7 @@ fn bench_sites(
 
     println!("=========================================================================");
     println!(
-        "{label} ({} sites, {detail}{THREADS}T vs {THREADS}T, cap {cap_txt} both sides, CRC32 ON)",
+        "{label} ({} sites, {detail}{nt}T vs {nt}T, cap {cap_txt} both sides, CRC32 ON)",
         sites.len()
     );
 
@@ -711,7 +713,7 @@ fn bench_sites(
             best_n = n_bp;
         }
         println!(
-            "  [{tag}-hts-batch-{n_bp}] rust-htslib {THREADS}T fetch+pileup ({:>5} batches of {n_bp} bp) : {m:>8.1} ms | sites_with_depth={cov} depth={dsum}",
+            "  [{tag}-hts-batch-{n_bp}] rust-htslib {nt}T fetch+pileup ({:>5} batches of {n_bp} bp) : {m:>8.1} ms | sites_with_depth={cov} depth={dsum}",
             batches.len()
         );
     }
@@ -730,7 +732,7 @@ fn bench_sites(
         bench::record("hts-persite", &times, format!("{cov} {dsum}"));
         let m = med(&times);
         println!(
-            "  [{tag}-hts-persite] rust-htslib {THREADS}T one fetch per site ({:>5} fetches) : {m:>8.1} ms | sites_with_depth={cov} depth={dsum}",
+            "  [{tag}-hts-persite] rust-htslib {nt}T one fetch per site ({:>5} fetches) : {m:>8.1} ms | sites_with_depth={cov} depth={dsum}",
             per_site.len()
         );
     } else {
@@ -759,7 +761,7 @@ fn bench_sites(
         bench::record("par-sites", &times, format!("{cov} {dsum}"));
         let m = med(&times);
         println!(
-            "  [{tag}-par-sites] noodles-bam-par {THREADS}T par_pileup_sites (raw 1-bp sites, {tasks:>5} tasks) : {m:>8.1} ms | {}sites_with_depth={cov} depth={dsum} {rs} {}{}",
+            "  [{tag}-par-sites] noodles-bam-par {nt}T par_pileup_sites (raw 1-bp sites, {tasks:>5} tasks) : {m:>8.1} ms | {}sites_with_depth={cov} depth={dsum} {rs} {}{}",
             vs_best(m),
             eq(&c),
             same(&c, &counts_persite, "vs-hts-persite")
@@ -781,7 +783,7 @@ fn bench_sites(
         bench::record("par-windows-500", &times, format!("{cov} {dsum}"));
         let m = med(&times);
         println!(
-            "  [{tag}-par-windows-500] noodles-bam-par {THREADS}T par_pileup_windows (500 bp batches, {wins:>5} wins) : {m:>8.1} ms | {}sites_with_depth={cov} depth={dsum} {rs} {}{}",
+            "  [{tag}-par-windows-500] noodles-bam-par {nt}T par_pileup_windows (500 bp batches, {wins:>5} wins) : {m:>8.1} ms | {}sites_with_depth={cov} depth={dsum} {rs} {}{}",
             vs_best(m),
             eq(&c),
             same(&c, &counts_500, "vs-hts-batch-500")
@@ -915,6 +917,8 @@ fn bench_tiled_and_whole(
     iters: usize,
     pool: &rayon::ThreadPool,
 ) -> io::Result<()> {
+    // Pool threads on both sides (`--threads`).
+    let nt = pool.current_num_threads();
     // The sections are fixed names (not the headings, which carry the span found below) so that
     // `BENCH_FILTER` can skip the span scan.
     const ROWS: [(&str, &[&str]); 2] = [
@@ -928,7 +932,7 @@ fn bench_tiled_and_whole(
     if !wanted {
         return Ok(());
     }
-    let par = build_par(bam_path, index, THREADS, 512 * 1024, 1024 * 1024)?;
+    let par = build_par(bam_path, index, nt, 512 * 1024, 1024 * 1024)?;
     let (tid, name, lo, hi) = covered_span(&par)?;
     let hts_tid = {
         let r = hts_bam::IndexedReader::from_path(bam_path).expect("open");
@@ -949,7 +953,7 @@ fn bench_tiled_and_whole(
     let tiles: Vec<Region> = ranges.iter().map(|&(s, e)| region_of(&name, s, e)).collect();
     println!("=========================================================================");
     println!(
-        "TILED ({} touching 1 kb tiles over {name}:{lo}-{hi}, {THREADS}T vs {THREADS}T, cap {CAP} both sides, CRC32 ON)",
+        "TILED ({} touching 1 kb tiles over {name}:{lo}-{hi}, {nt}T vs {nt}T, cap {CAP} both sides, CRC32 ON)",
         tiles.len()
     );
     bench::section("TILED");
@@ -1026,7 +1030,7 @@ fn bench_tiled_and_whole(
     }
 
     // ---- whole region
-    let chunk = (hi - lo + 1).div_ceil(THREADS);
+    let chunk = (hi - lo + 1).div_ceil(nt);
     let mut chunks = Vec::new();
     let mut s = lo;
     while s <= hi {
@@ -1037,7 +1041,7 @@ fn bench_tiled_and_whole(
     let whole = region_of(&name, lo, hi);
     println!("=========================================================================");
     println!(
-        "WHOLE (one region {name}:{lo}-{hi}; htslib in {} equal fetched chunks, {THREADS}T vs {THREADS}T, cap {CAP} both sides, CRC32 ON)",
+        "WHOLE (one region {name}:{lo}-{hi}; htslib in {} equal fetched chunks, {nt}T vs {nt}T, cap {CAP} both sides, CRC32 ON)",
         chunks.len()
     );
     bench::section("WHOLE");
@@ -1048,7 +1052,7 @@ fn bench_tiled_and_whole(
         let (times, _) = sample_ms(iters, || Ok::<_, io::Error>(run_hts_ranges(pool, hts_tid, &chunks)), |r| r.0)?;
         bench::record("WHOLE-hts", &times, format!("{} {}", h0.cols, h0.depth));
         let m = med(&times);
-        print_row("WHOLE-hts", "rust-htslib fetch+pileup in 12 equal chunks", m, None, h0, "");
+        print_row("WHOLE-hts", &format!("rust-htslib fetch+pileup in {nt} equal chunks"), m, None, h0, "");
         (m_hts, h) = (Some(m), Some(h0));
     }
 
@@ -1126,13 +1130,21 @@ fn load_sites_tsv(bam_path: &str, tsv: &str) -> io::Result<Vec<SnvSite>> {
 }
 
 fn main() -> io::Result<()> {
-    // Positional `[bam] [iters]` as before; flags `--sites <tsv>`, `--all`, `--uncapped` anywhere.
+    // Positional `[bam] [iters]` as before; flags `--threads N`, `--sites <tsv>`, `--all`, `--uncapped` anywhere.
     let mut pos_args: Vec<String> = Vec::new();
     let (mut sites_tsv, mut all, mut uncapped) = (None::<String>, false, false);
+    let mut threads = 12usize;
     let mut it = env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
             "--sites" => sites_tsv = Some(it.next().expect("--sites needs a path")),
+            "--threads" => {
+                threads = it
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|&n| n > 0)
+                    .expect("--threads needs a positive count")
+            }
             "--all" => all = true,
             "--uncapped" => uncapped = true,
             "--par-only" => PAR_ONLY.store(true, Ordering::Relaxed),
@@ -1146,7 +1158,7 @@ fn main() -> io::Result<()> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "usage: depth_cap_bench <bam> [iters=5] [--sites <tsv>] ..."))?;
     let iters: usize = pos_args.get(1).and_then(|s| s.parse().ok()).unwrap_or(5).max(1);
     let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(THREADS)
+        .num_threads(threads)
         .build()
         .map_err(|e| io::Error::other(format!("rayon pool: {e}")))?;
     let index = Arc::new(

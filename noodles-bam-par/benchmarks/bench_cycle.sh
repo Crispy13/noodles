@@ -29,7 +29,11 @@
 # default /dev/shm/bench_cycle, a RAM disk as in earlier rounds), BENCH_ENV (sourced before
 # building and running, default tmp/env.sh: conda's libclang for rust-htslib's bindgen),
 # BENCH_TIMEOUT (seconds per program run, default 1800), BENCH_LAYOUTS (link orders per build,
-# default 12: the 2 rounds of a run and the 4 of its rerun, two sides each).
+# default 12: the 2 rounds of a run and the 4 of its rerun, two sides each), BENCH_THREADS (the
+# thread count of every program: this crate's pool, stock's workers and htslib's threads, default
+# 12, which spread less than 8 in round 18's A/A (BENCHMARKS.md, Thread count); `onembp4` keeps
+# its 4. meta.json records it; a build whose own bench_cycle.sh predates the
+# setting, `bench threads` missing from its build.txt, runs only at 12).
 set -euo pipefail
 
 ROOT="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
@@ -46,8 +50,22 @@ DATA="${BENCH_DATA:-$ROOT/tmp/bench_data}"
 WORK="${BENCH_WORK:-/dev/shm/bench_cycle}"
 ENV_FILE="${BENCH_ENV:-$ROOT/tmp/env.sh}"
 TIMEOUT="${BENCH_TIMEOUT:-1800}"
+THREADS="${BENCH_THREADS:-12}"
 
 die() { echo "bench_cycle: $*" >&2; exit 2; }
+
+[[ "$THREADS" =~ ^[1-9][0-9]*$ ]] || die "BENCH_THREADS must be a positive integer, not '$THREADS'"
+
+# Builds made before the thread count was a setting hard-code 12 in some programs and would
+# ignore it, so they run only at 12.
+check_threads() {
+  local b
+  [ "$THREADS" = 12 ] && return
+  for b in "$@"; do
+    grep -qxF "bench threads: argument" "$BINS/$b/build.txt" ||
+      die "build $b runs its programs only at 12 threads (no 'bench threads' in its build.txt), not $THREADS"
+  done
+}
 
 load_env() {
   # tmp/env.sh activates conda and cd's to the repo root.
@@ -61,27 +79,28 @@ load_env() {
 }
 
 # name|binary|arguments ($B chr20 slice, $L long reads, $D deep sites prefix, $W scratch, $C csi
-# work dir, $P panel cohort dir). Same programs and arguments as the earlier full runs.
+# work dir, $P panel cohort dir, $T the thread count). Same programs and arguments as the earlier
+# full runs.
 programs() {
   cat <<'EOF'
-fast|fast_api_bench|$B 7 12
-io|io_api_bench|$B $W 7 12
-trait|trait_route|$B
-region|region_bench|$B 12 7
-ergo|ergo_bench|$B 12 5
-chunk|chunk_sweep|$B
+fast|fast_api_bench|$B 7 $T
+io|io_api_bench|$B $W 7 $T
+trait|trait_route|$B $T
+region|region_bench|$B $T 7
+ergo|ergo_bench|$B $T 5
+chunk|chunk_sweep|$B $T
 onembp4|one_mbp_bench|$B $W 4 5
-pull|pull_bench|$B 12 5
-stream|stream_bench|$B 12 5
-batched|batched_pileup_bench|$B
-depthcap|depth_cap_bench|$B
-deep|depth_cap_bench|$D.bam 5 --sites $D.tsv --uncapped
-panel|multi_bam_panel_bench|--dir $P --iters 3
-mid|multi_mid_bench|$B 12 5
-csi|csi_bench|$B $C 12 5
-long|longread_bench|$L 12 5
-write|write_bench|$B $W 12 5
-bamio|bam_io_bench|$B $W 12 3
+pull|pull_bench|$B $T 5
+stream|stream_bench|$B $T 5
+batched|batched_pileup_bench|$B $T
+depthcap|depth_cap_bench|$B --threads $T
+deep|depth_cap_bench|$D.bam 5 --sites $D.tsv --uncapped --threads $T
+panel|multi_bam_panel_bench|--dir $P --iters 3 --threads $T
+mid|multi_mid_bench|$B $T 5
+csi|csi_bench|$B $C $T 5
+long|longread_bench|$L $T 5
+write|write_bench|$B $W $T 5
+bamio|bam_io_bench|$B $W $T 3
 EOF
 }
 
@@ -189,6 +208,8 @@ cmd_build() {
     echo "layouts: $LAYOUTS (layout<k>/: the timed programs linked with $LAYOUT_ARG<k>)"
     echo "features: default"
     echo "Cargo.lock sha256: $(sha256sum "$SRC/$REL/Cargo.lock" | cut -c1-16)"
+    # Whether its programs take the thread count (BENCH_THREADS); builds without this line run at 12.
+    if grep -q BENCH_THREADS "$SRC/$REL/bench_cycle.sh"; then echo "bench threads: argument"; fi
     echo "built: $(date -Is)"
   } > "$out/build.txt"
   echo "$id"
@@ -197,7 +218,7 @@ cmd_build() {
 prepare_inputs() {
   local newbin="$1"
   B="$DATA/chr20_slice.bam"; L="$DATA/longread.bam"; D="$DATA/deep_sites"
-  W="$WORK"; C="$DATA/csi"; P="$DATA/panel_28"
+  W="$WORK"; C="$DATA/csi"; P="$DATA/panel_28"; T="$THREADS"
   [ -f "$B" ] && [ -f "$B.bai" ] || die "missing input $B (+ .bai)"
   mkdir -p "$W" "$C" "$P"
   [ -f "$L" ] || "$newbin/gen_longread" "$L" >&2
@@ -205,7 +226,7 @@ prepare_inputs() {
   # The panel program generates its cohort on first use and says so in its output; generate it
   # here (no row runs under this filter) so every run prints the same lines.
   [ -f "$P/panel_27.bam" ] || BENCH_FILTER='^$x' "$newbin/multi_bam_panel_bench" --dir "$P" --iters 1 >&2
-  export B L D W C P
+  export B L D W C P T
 }
 
 run_one() {
@@ -246,15 +267,15 @@ warm_up() {
 
 write_meta() {
   local o="$1" old="$2" new="$3" rounds="$4" filter="$5" offset="$6"
-  python3 - "$o/meta.json" "$BINS/$old/build.txt" "$BINS/$new/build.txt" "$rounds" "$filter" "$offset" <<'EOF'
+  python3 - "$o/meta.json" "$BINS/$old/build.txt" "$BINS/$new/build.txt" "$rounds" "$filter" "$offset" "$THREADS" <<'EOF'
 import json, os, platform, sys
 def rec(p):
     d = dict(l.split(": ", 1) for l in open(p).read().strip().split("\n"))
     return {"build": d["id"], "sha": d["commit"], "record": d}
-out, old, new, rounds, flt, offset = sys.argv[1:]
+out, old, new, rounds, flt, offset, threads = sys.argv[1:]
 g = range(int(offset) + 1, int(offset) + int(rounds) + 1)
 json.dump({"old": rec(old), "new": rec(new), "rounds": int(rounds), "order": "warm-up, then ABBA per program",
-           "filter": flt or None, "layout_offset": int(offset),
+           "filter": flt or None, "layout_offset": int(offset), "threads": int(threads),
            "layouts": {"old": [2 * x - 1 for x in g], "new": [2 * x for x in g]},
            "cpus": os.cpu_count(), "kernel": platform.release()},
           open(out, "w"), indent=1)
@@ -276,6 +297,7 @@ cmd_run() {
   [ -f "$BINS/$old/build.txt" ] || die "no build $old (bench_cycle.sh build <rev>)"
   [ -f "$BINS/$new/build.txt" ] || die "no build $new (bench_cycle.sh build <rev>)"
   [ "$rerun" = 0 ] || [ ${#rows[@]} -gt 0 ] || die "rerun needs --rows <name>:<regex>"
+  check_threads "$old" "$new"
   # A rerun continues the seeds after those of the first two rounds, so its runs are new layouts.
   [ -n "$offset" ] || offset=$((2 * rerun))
   local top=$((2 * (rounds + offset))) b
@@ -324,6 +346,7 @@ cmd_instr() {
   local old="${1:?old build id}" new="${2:?new build id}" spec="${3:?<name>:<regex>}"; shift 3
   local times=3
   [ "${1:-}" = "--times" ] && times="$2"
+  check_threads "$old" "$new"
   load_env
   local n="${spec%%:*}" re="${spec#*:}" line bin args
   line=$(programs | grep "^$n|") || die "no program $n"

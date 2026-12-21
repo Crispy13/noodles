@@ -44,8 +44,11 @@
     (built in two directories, every crate's code was placed differently). Each build also
     links its timed programs in 12 function orders (lld `--shuffle-sections`) and every run uses
     its own, so each side is averaged over code layouts and the noise band includes their
-    spread (up to 11% on a row for the same code). See `BENCHMARKS.md`, How benchmarks are run
-    and compared.
+    spread (up to 11% on a row for the same code). The thread count is one setting for the
+    whole suite, `BENCH_THREADS` (default 12), recorded in `history.csv` (column `threads`) and
+    used to keep the noise bands of different counts apart. An interleaved A/A run at 12 and 8
+    threads kept 12: at 8 the rows spread more (median ratio 1.24, 95% interval 1.07-1.46). See
+    `BENCHMARKS.md`, How benchmarks are run and compared.
 
   * bam-par: `read_record(&mut bam::Record) -> io::Result<usize>` and
     `read_raw_record(&mut RawRecord) -> io::Result<usize>` on `StreamReader`,

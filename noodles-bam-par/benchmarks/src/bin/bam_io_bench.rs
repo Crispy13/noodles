@@ -63,7 +63,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let nz_threads = NonZero::new(threads).unwrap();
     let in_size = fs::metadata(input_bam)?.len();
     println!(
-        "=== General BAM I/O 12T Fair Benchmark ===\nInput: {input_bam} ({:.2} MiB), threads={threads}, iters={iters}, CRC32=ON\nFilter: mapped_primary + min_mapq(20)",
+        "=== General BAM I/O {threads}T Fair Benchmark ===\nInput: {input_bam} ({:.2} MiB), threads={threads}, iters={iters}, CRC32=ON\nFilter: mapped_primary + min_mapq(20)",
         in_size as f64 / (1024.0 * 1024.0)
     );
 
