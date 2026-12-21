@@ -196,9 +196,12 @@ run_fuzz() {
     local targets=(fuzz_aux_and_cigar fuzz_bgzf_and_record fuzz_unindexed_sync fuzz_pileup_and_depth)
 
     echo "=== cargo +nightly fuzz build + parallel 4-target run (${fuzz_time}s per target) ==="
-    cargo +nightly fuzz build --fuzz-dir "$CRATE_DIR/fuzz"
+    # One target dir for the build and the run: `cargo fuzz build` would otherwise follow
+    # CARGO_TARGET_DIR while the run below looked in fuzz/target, and fuzzed stale binaries.
+    local fuzz_target_dir="$CRATE_DIR/fuzz/target"
+    cargo +nightly fuzz build --fuzz-dir "$CRATE_DIR/fuzz" --target-dir "$fuzz_target_dir"
 
-    local bin_dir="$CRATE_DIR/fuzz/target/$host_triple/release"
+    local bin_dir="$fuzz_target_dir/$host_triple/release"
     local pids=()
     local logs=()
     for t in "${targets[@]}"; do

@@ -31,6 +31,8 @@
 
 ## Verification
 
+- **No fuzz target for `bgzf::Reader`, `StreamReader` or the record decoder** (round 20). Their parsing changed in rounds 7-17; they have differential unit tests against stock noodles (`cycle8_bgzf.rs`, `stream_defaults.rs`, `record_decoder.rs`) and Miri for the decoder's unsafe code, but no fuzzing. A target would build valid BGZF from the input as `fuzz_unindexed_sync` does (`fuzz/fuzz_targets/common.rs`) and compare with stock noodles.
+- **Unindexed planning scans again for every cut inside one long record** (round 20, seen while fuzzing). Each cut guess is synced on its own by scanning forward to the next record start, so cuts that fall inside the same record repeat the same scan. With a 64-byte chunk target, a file of one 30 kB record in 15,070 BGZF blocks of 2 bytes took 0.5 s for the fuzz target's whole check (both I/O modes, each planning and reading it twice; 0.8 s with 1-byte blocks, release build without fuzz instrumentation, `tmp/r6/r20_smoke/art/`); each scan is bounded (4 MiB compressed) and so is the cut count (512), and real files have 64 kB blocks and larger chunk targets, so it was not measured on real data.
 - **Dense no-cap `par_pileup_windows` (pre-opened chr20) read 2-9% slower in some runs after `d23c7c19a`**: instruction counts are flat (-0.2% for the whole `batched_pileup_bench`, -1.2% for the whole-region probe), so it looks like noise or code layout; if it shows up again, compare instruction counts first.
 
 ## Benchmarks

@@ -52,6 +52,14 @@
     different build, thread count, layout offset, round count or row filter relabelled the
     finished runs). See `BENCHMARKS.md`, How benchmarks are run and compared.
 
+  * bam-par/fuzz: `verify_strict.sh --fuzz` builds and runs the fuzz targets in one target dir
+    (with `CARGO_TARGET_DIR` set it had fuzzed binaries from 2026-12-09). `fuzz_unindexed_sync`
+    builds a valid BAM from the input (records, BGZF block sizes) and checks that unindexed
+    `raw_records()` and `par_filter_map_records` give every record, against the spec framing
+    of the uncompressed bytes; before, random bytes never passed the first block's CRC32, so it
+    had never reached the sync. `fuzz_bgzf_and_record` also streams records through valid BGZF
+    blocks.
+
   * bam-par: `read_record(&mut bam::Record) -> io::Result<usize>` and
     `read_raw_record(&mut RawRecord) -> io::Result<usize>` on `StreamReader`,
     `ParallelBamRecords` (`read_record`), `ParallelRawRecords` (`read_raw_record`) and `Query`
