@@ -12,10 +12,12 @@
 //! - `io::Reader` is a drop-in for the stock reader: the same header, records and error kinds,
 //!   with the default `bgzf::Reader` and with one of fuzz-chosen threads and read-ahead.
 //!
-//! The two documented differences of this crate's BGZF reading are allowed: where the file ends
+//! The three documented differences of this crate's BGZF reading are allowed: where the file ends
 //! inside a block header, stock reports a clean end and both readers here an error
 //! (`UnexpectedEof` for `io::Reader`); bytes without the BGZF magic whose size field runs past
-//! the end are `UnexpectedEof` for stock and `InvalidData` for `io::Reader`.
+//! the end are `UnexpectedEof` for stock and `InvalidData` for `io::Reader`; a block that
+//! inflates to fewer bytes than its size field says always fails here, but not in stock
+//! (`common::for_stock`).
 
 #![no_main]
 
@@ -108,7 +110,7 @@ fn run(data: &[u8]) -> Result<()> {
     );
 
     let (want, stock_pos) = {
-        let mut r = bam::io::Reader::new(Cursor::new(&bytes));
+        let mut r = bam::io::Reader::new(Cursor::new(common::for_stock(&bytes, damage)));
         let header = r.read_header();
         let want = drain(header, |rec| r.read_record(rec));
         (want, r.get_ref().position())

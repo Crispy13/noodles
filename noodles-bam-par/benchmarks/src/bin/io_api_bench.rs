@@ -5,6 +5,8 @@
 //!   (`records()` and `read_record()`), our `io::IndexedReader`;
 //! * regions 300 x 1 kbp, 100 x 100 kbp, 10 x 5 Mbp, 1 x 64 Mbp (random, fixed seed): noodles 1
 //!   thread, noodles `MultithreadedReader`, our `io::Reader::query`, our `io::IndexedReader::query`;
+//! * regions 300 x 200 bp, one every 2 kbp (sorted and close together, like the targets of a
+//!   panel): the same rows. Such a query often starts in the block that the last one ended in;
 //! * writing the first `limit` records to `/dev/shm`: noodles `MultithreadedWriter` vs our
 //!   `io::Writer`, with the output inflated and compared.
 //!
@@ -207,26 +209,34 @@ fn main() -> Res<()> {
         s ^= s << 17;
         s as usize
     };
-    for (n, l) in [
-        (300usize, 1_000usize),
-        (100, 100_000),
-        (10, 5_000_000),
-        (1, 64_000_000),
+    // The number of regions, their length and, for sorted regions, the distance of their starts.
+    for (n, l, every) in [
+        (300usize, 1_000usize, None),
+        (100, 100_000, None),
+        (10, 5_000_000, None),
+        (1, 64_000_000, None),
+        (300, 200, Some(2_000)),
     ] {
         if !wanted(&format!("{n}x{l}")) {
             continue;
         }
         let l = l.min(hi - lo - 100);
         let rs: Vec<Region> = (0..n)
-            .map(|_| {
-                let a = lo + rnd() % (hi - lo - l);
+            .map(|i| {
+                let a = match every {
+                    Some(step) => 20_000_000 + i * step,
+                    None => lo + rnd() % (hi - lo - l),
+                };
                 Region::new(
                     name.clone(),
                     Position::new(a).unwrap()..=Position::new(a + l).unwrap(),
                 )
             })
             .collect();
-        let mut t = Table::new(&format!("{n} x {l} bp regions, light work"));
+        let mut t = Table::new(&match every {
+            Some(step) => format!("{n} x {l} bp regions every {step} bp, light work"),
+            None => format!("{n} x {l} bp regions, light work"),
+        });
         if stock {
             let mut one = File::open(path).map(noodles_bam::io::Reader::new)?;
             one.read_header()?;

@@ -391,8 +391,7 @@ where
     /// `noodles-csi` built can therefore lose reads here, as it does in `noodles-bam`.
     /// [`IndexedReader::query`](super::IndexedReader::query) does not: it plans the chunks of a
     /// BAI or a CSI itself and repairs them. A reader made by [`Reader::new`] or
-    /// [`Reader::from_bgzf`] reads ahead only as far as the chunks reach, except for a chunk that
-    /// starts in the block that was read last.
+    /// [`Reader::from_bgzf`] reads ahead only as far as the chunks reach.
     ///
     /// # Examples
     ///

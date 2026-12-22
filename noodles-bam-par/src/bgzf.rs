@@ -316,7 +316,7 @@ impl Builder {
 /// # Errors
 ///
 /// The data before a damaged block is delivered first, then the error (`InvalidData` for a bad
-/// header, size or CRC32, `UnexpectedEof` for a truncated block). Two cases differ from
+/// header, size or CRC32, `UnexpectedEof` for a truncated block). Three cases differ from
 /// `noodles_bgzf::io::Reader`:
 ///
 /// - A file that ends inside the header of a block is an error here, where stock reports a clean
@@ -325,6 +325,9 @@ impl Builder {
 ///   field runs past the end of the file (after a seek to an offset inside a block, or with
 ///   garbage after the last block). Stock reads the size field first and reports
 ///   `UnexpectedEof` there.
+/// - A block that inflates to fewer bytes than its `ISIZE` field says is `InvalidData` here.
+///   Stock does not check the length. It computes the CRC32 over the missing bytes too, as they
+///   were in its buffer before, and accepts the block if they happen to be the right ones.
 ///
 /// After an error the reader reports the end of the data (it does not repeat the error) until
 /// the next seek.
@@ -546,6 +549,10 @@ where
         {
             if usize::from(upos) <= self.pipe.data_len {
                 self.pipe.cursor = usize::from(upos);
+                // The read-ahead goes on from where it is, but to the end of the new range.
+                if let Some(end) = self.pipe.hints.end_of(pos) {
+                    self.pipe.set_range_end(end);
+                }
                 return Ok(pos);
             }
             // As after the read of the block: the cursor is at its start.
@@ -854,19 +861,28 @@ impl Pipeline {
         self.batch_bytes = INIT_BATCH_BYTES;
         self.depth = 1;
 
-        if let Some(end) = range_end {
-            // The range end is known: read ahead at full depth at once, but not past the end.
-            // A frame at the end offset is only needed if the range reaches into it.
-            let end_c = end.compressed() + u64::from(end.uncompressed() > 0);
-            if end_c > cpos {
-                self.limit = end_c;
-                self.inline = end_c - cpos <= INLINE_SPAN_BYTES;
-                self.depth = self.max_depth;
-                let span = usize::try_from(end_c - cpos).unwrap_or(usize::MAX);
-                self.batch_bytes =
-                    (span / (2 * self.max_depth)).clamp(MIN_HINT_BATCH_BYTES, MAX_BATCH_BYTES);
-            }
+        // An end in front of the start is ignored.
+        if let Some(end) = range_end
+            && (end.compressed(), end.uncompressed()) > (cpos, 0)
+        {
+            self.set_range_end(end);
         }
+    }
+
+    /// Sets the known end of the range to read: from the next frame on, read-ahead has its full
+    /// depth at once, but does not go past `end`. If that was read already, nothing more is read
+    /// until the caller reads on.
+    fn set_range_end(&mut self, end: VirtualPosition) {
+        // A frame at the end offset is only needed if the range reaches into it.
+        let end_c = end.compressed() + u64::from(end.uncompressed() > 0);
+        let span = end_c.saturating_sub(self.next_c);
+        self.limit = self.next_c + span;
+        self.inline = span <= INLINE_SPAN_BYTES;
+        self.depth = self.max_depth;
+        self.popped = 0;
+        let span = usize::try_from(span).unwrap_or(usize::MAX);
+        self.batch_bytes =
+            (span / (2 * self.max_depth)).clamp(MIN_HINT_BATCH_BYTES, MAX_BATCH_BYTES);
     }
 
     fn recycle(&mut self, bufs: Bufs) {

@@ -591,6 +591,40 @@ fn indexed_reader_gives_the_same_records_for_the_same_region_asked_twice() {
     assert_eq!(a, b);
 }
 
+/// Sorted regions of 200 bp, one every 2 kbp: the next query often starts in the block that the
+/// last one ended in.
+fn nearby_regions() -> impl Iterator<Item = Region> {
+    (0..500).map(|i| region(1 + i * 2_000, 200 + i * 2_000))
+}
+
+#[test]
+fn reader_queries_of_sorted_nearby_regions_equal_stock() {
+    let index = index_of(Idx::Bai);
+    let (mut stock, mut ours, header) = stock_and_ours();
+    let mut found = 0;
+    for g in nearby_regions() {
+        let want = collect(stock.query(&header, &index, &g).unwrap().records());
+        let got = collect(ours.query(&header, &index, &g).unwrap().records());
+        assert_eq!(got, want, "{g}");
+        found += usize::from(!want.is_empty());
+    }
+    assert!(found >= 100, "only {found} regions have records");
+}
+
+#[test]
+fn indexed_reader_queries_of_sorted_nearby_regions_equal_stock() {
+    for idx in [Idx::Bai, Idx::SpecCsi] {
+        let index = index_of(idx);
+        let (mut stock, _, header) = stock_and_ours();
+        let mut ours = indexed(idx);
+        for g in nearby_regions() {
+            let want = collect(stock.query(&header, &index, &g).unwrap().records());
+            let got = collect(ours.query(&header, &g).unwrap().records());
+            assert_eq!(got, want, "{idx:?} {g}");
+        }
+    }
+}
+
 #[test]
 fn indexed_reader_dropping_a_query_early_leaves_it_usable() {
     let header = header();

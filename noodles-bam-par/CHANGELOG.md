@@ -76,7 +76,10 @@
     documented (README, `IndexedReader::query`) and pinned: on a damaged file,
     `io::IndexedReader::query` reads other byte ranges than stock, so it returns the complete
     region where stock fails on damage behind it, and can fail on damage just before the region
-    that stock does not read.
+    that stock does not read. A third difference was found later by the same targets, documented
+    and pinned: a damaged block that inflates to fewer bytes than its size field says is always
+    `InvalidData` here (`gzip -t` rejects it too); stock does not check the length, so it accepts
+    the block if the missing bytes happen to equal what its buffer held before.
 
   * bam-par: `read_record(&mut bam::Record) -> io::Result<usize>` and
     `read_raw_record(&mut RawRecord) -> io::Result<usize>` on `StreamReader`,
@@ -532,6 +535,15 @@
     (use `read_raw_record`). They forward to the new names, and return `bool` as before.
 
 ### Fixed
+
+  * bam-par/bgzf: a region query that starts in the block that `bgzf::Reader` has loaded, as
+    queries of sorted, nearby regions often do, kept the read-ahead limit of the query before, or
+    none, and read past its own chunks. The records were right; only work was wasted. It
+    affected `io::IndexedReader` and the `io::Reader` of `Reader::new` and `Reader::from_bgzf`.
+    `seek` now takes the end of the new chunk also when it does not have to load a block:
+    `io::IndexedReader` takes 7-8% less time on 300 sorted regions of 200 bp, one every 2 kb, and
+    `io::Reader` about the same (`BENCHMARKS.md`, A query that starts in the loaded block stops at
+    its own end). `io_api_bench` has these regions as a new section.
 
   * bam-par/plan: record sync could miss the BGZF block a cut guess lands before. It accepted a
     candidate block only if the whole block after it was inside the 128 KiB window read from the

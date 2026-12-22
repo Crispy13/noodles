@@ -44,6 +44,7 @@ commit `5fe581b32` has them.
   - [Record sync skips offsets whose block size cannot be in range](#record-sync-skips-offsets-whose-block-size-cannot-be-in-range)
   - [`ParallelWriter` compresses each batch on one pool thread](#parallelwriter-compresses-each-batch-on-one-pool-thread)
   - [`bgzf::Reader` keeps about 256 KiB in flight per pool thread](#bgzfreader-keeps-about-256-kib-in-flight-per-pool-thread)
+  - [A query that starts in the loaded block stops at its own end](#a-query-that-starts-in-the-loaded-block-stops-at-its-own-end)
 
 ## How benchmarks are run and compared
 
@@ -360,6 +361,35 @@ stock one-thread noodles `Reader` 1 x 64 Mbp `query().records()` -3.3%, whose co
 both builds (the upstream merge precedes `f80e3f4bd973`): the build alone moves it (see Builds
 above). In the first compare `ergo_bench`'s stock `MultithreadedReader` 300 x 1 kbp
 `query().records()` was moved (+3.1%); with the second rerun pooled it is noise.
+
+**Against the oldest build (round 23).** Round 23's build `52c5692ad914-d3e5d36ae` against
+`f80e3f4bd973`, every program, 2 rounds, 12 threads: `tmp/bench/runs/r23-oldest`,
+`tmp/r6/r23_oldest_compare.txt`, `history.csv` round `r23-oldest-2026-12-22`. The oldest build does
+not have the new section of `io_api_bench` (300 x 200 bp every 2 kbp), which `compare` reports as a
+hard error of the text output, also with `--allow-rows`. Without the section's 9 lines both outputs
+are equal except for the timings, so the round was compared with `--ignore-errors`. 92 rows were
+flagged, 54 past the moved test: 45 faster rows of this crate, 4 faster stock rows and 5 slower rows.
+The faster ones were not rerun; most are the changes recorded since: `StreamReader` -29% to -50%
+(`stream_bench`, `bam_io_bench`), `io::Reader` and `io::IndexedReader` -7% to -35%, the long-read
+rows -10% to -46%, 7 `write_bench` rows -11% to -46%, `pull_bench` -5% to -7%, 3 rows of the fast API
+-5% to -6% and 2 `chunk_sweep` rows -3%.
+
+All 16 slower rows of this crate's code, past the moved test or not, got a 4-round rerun with their
+sections' control rows (`tmp/bench/runs/r23-oldest-rerun`, `tmp/r6/r23_oldest_compare2.txt`). None is
+moved: 13 are noise and 3 unresolved.
+
+| Row | First pass | The rerun alone | Pooled | Outcome |
+|---|---:|---:|---:|---|
+| `one_mbp_bench` explicit 4 MiB+1 `par_query_fold` | +5.9% | +0.5% | +2.3% (band 2.0%) | unresolved |
+| `one_mbp_bench` default `par_query_to_writer` 10 regions | +2.8% | +1.7% | +2.1% (band 2.0%) | unresolved |
+| `depth_cap_bench` deep V `par-windows-500` | +3.6% | +1.3% | +2.1% (band 2.6%; against the rust-htslib controls +4.9%, band 4.6%) | unresolved |
+| `one_mbp_bench` default `par_query_fold` | +3.9% | +0.2% | +1.4% | noise |
+| `one_mbp_bench` explicit 4 MiB+1 `pileup` | +2.8% | +0.9% | +1.5% | noise |
+| `chunk_sweep` 1 x 64 Mbp 128 KiB `par_depth` | +3.1% | +0.3% | +1.2% | noise |
+
+All six `one_mbp_bench` rows that were rerun (4 threads) read 0.6% to 2.3% slower, each too little to
+tell from noise; the next comparison should look at them first. Moved, in a row that runs none of
+this crate's code: deep V `hts-batch-2000` -3.5% (rust-htslib).
 
 ## Current state
 
@@ -781,6 +811,11 @@ every column).
 | 100 x 100 kbp, `query().records()` | 348.1 / 355.7 / 349.7 / 347.4 | 1313.6 / 1310.9 / 1309.7 / 1308.5 | 205.2 / 206.2 / 206.4 / 207.6 | 155.0 / 158.8 / 156.8 / 156.7 |
 | 10 x 5 Mbp, `query().records()` | 707.8 / 722.7 / 709.7 / 707.9 | 361.0 / 361.1 / 360.1 / 360.1 | 268.2 / 275.3 / 268.5 / 269.1 | 269.8 / 272.2 / 267.4 / 269.4 |
 | 1 x 64 Mbp, `query().records()` | 1343.4 / 1341.3 / 1337.9 / 1340.7 | 491.2 / 489.0 / 487.8 / 487.6 | 472.2 / 470.2 / 477.5 / 474.5 | 487.6 / 493.4 / 482.6 / 483.8 |
+| 300 x 200 bp, one every 2 kbp, `query().records()` | 312.5 / 326.1 / 307.9 / 307.0 | 3832.1 / 3824.4 / 3822.0 / 3801.3 | 282.0 / 281.5 | 146.4 / 146.5 / 141.8 / 141.3 |
+
+The last row is from `tmp/bench/runs/r23-rerun` (4 rounds), its `io::Reader` cell from
+`tmp/bench/runs/r23` (2 rounds; it was not flagged, so not rerun), the build of
+[A query that starts in the loaded block stops at its own end](#a-query-that-starts-in-the-loaded-block-stops-at-its-own-end).
 
 `io::IndexedReader::query().read_record()` took 142.5 / 142.7 / 142.8 / 141.9,
 133.3 / 133.3 / 133.1 / 132.5, 212.2 / 211.4 / 211.7 / 210.9 and 375.2 / 373.3 / 374.2 / 372.9 ms on
@@ -1636,3 +1671,58 @@ level 6, 1000 regions, `par_query_to_writer` (pass-through) +3.0%; and the contr
 whole file light stock `MultithreadedReader` `records()` -2.5%, `fast_api_bench` 300 x 1 kbp light
 stock 12 threads -2.2% and 1 x 64 Mbp heavy stock 12 threads -2.0%, `write_bench` level 1
 rust-htslib writer +8.9%.
+
+### A query that starts in the loaded block stops at its own end
+
+A region query tells `bgzf::Reader` where each of its chunks ends, and the reader reads ahead only
+that far. `seek` looked the end up only when it had to load a block. For a target in the block that
+was already loaded it kept the limit of the query before, or none, and read past the region.
+Queries of sorted, nearby regions often start in the block that the last one ended in. `seek` now
+takes the new end there too, from the next compressed block on; it still reads nothing itself. The
+records are the same.
+
+The suite had only random regions, which can't show this: on 300 x 1 kbp the trial of round 22
+(below) left the 54.3 MiB that `io::IndexedReader` reads unchanged. So `io_api_bench` has a new
+section: 300 regions of 200 bp, one every 2 kbp. Both sides have it: before is `52c5692ad` plus only
+that section (build `52c5692ad914-db27d28e9`), after adds the change (build
+`52c5692ad914-d3e5d36ae`), both built by `benchmarks/bench_cycle.sh build` in `tmp/bench/src` with
+12 layouts, `RUSTFLAGS="-C llvm-args=-align-all-functions=6"` and rustc 1.100.1, 12 threads, input
+`tmp/bench_data/chr20_slice.bam`. The committed code differs from the second build only in comments,
+docs and tests: the `.text` of all 21 programs is the same. Full run: `tmp/bench/runs/r23` (every
+program, a warm-up, then 2 rounds in ABBA order, each run in its own layout; `history.csv` round
+`r23-2026-12-22`). Rerun of the flagged rows: `tmp/bench/runs/r23-rerun` (4 rounds); outcomes in
+`tmp/r6/r23_compare2.txt`. Median ms, the 2 rounds of the full run, then the 4 of the rerun, with
+the change over the 6 rounds. These rows moved:
+
+| Row (`io_api_bench`, 300 x 200 bp every 2 kbp) | before | after | change |
+|---|---:|---:|---:|
+| `io::IndexedReader` `query().records()` | 152.0 / 151.3 / 159.2 / 160.3 / 156.7 / 159.1 | 144.2 / 144.5 / 146.4 / 146.5 / 141.8 / 141.3 | -7.8% |
+| `io::IndexedReader` `query().read_record()` | 152.3 / 150.9 / 158.8 / 154.5 / 156.4 / 159.5 | 143.4 / 143.7 / 148.4 / 144.2 / 141.1 / 143.8 | -7.3% |
+
+In the same section `io::Reader` did not move (284.8 / 281.1 to 282.0 / 281.5 ms). Its chunks come
+from the stock planner; a trial of this change in round 22 saved it under 1% of the bytes read on
+such regions, against 10% for `io::IndexedReader` (3,000 x 200 bp every 2 kbp, 472.8 to 426.1 MiB,
+one run, `tmp/r6/r22_near_{now,fix}.txt`). No other `io::Reader` or `io::IndexedReader` row moved.
+
+Past the moved test, but not by this change, as only `io::Reader` and `io::IndexedReader` read
+through `bgzf::Reader`:
+
+- `depth_cap_bench` WORKLOAD C `par-windows-500`, 24.9 / 24.2 / 24.2 / 24.0 / 25.5 / 23.5 to 25.4 /
+  24.9 / 26.1 / 25.0 / 24.3 / 24.5 ms (+2.7%, the rerun alone +2.8% against a band of 2.0%). The
+  program contains no function of the `bgzf` module. `bench_cycle.sh instr` counts the same
+  instructions (1.836e+10 in both, 3 runs each). 13 of its 4,591 functions differ, in the offsets
+  of thread-local variables, in registers and in one symbol name. Left unresolved, as the rows of
+  earlier rounds that never ran the changed code.
+- `batched_pileup_bench` B `par_fetch_regions` (N=10000bp, gap=64K) -2.8% and `fast_api_bench` 1 x
+  64 Mbp light `par_query_fold` -3.1%.
+- The controls `batched_pileup_bench` C rust-htslib (N=500 bp) -2.8%, `depth_cap_bench` C
+  `hts-batch-2000` -3.3% and `pull_bench` stock `MultithreadedReader` + `read_record` -3.5%.
+
+The other benchmarks were run and did not move. Unresolved (change over the 6 rounds):
+`batched_pileup_bench` B `par_fetch_regions` (N=2000bp, gap=256K) -2.3% and (N=10000bp, gap=256K)
+-3.4%; `chunk_sweep` 1 x 64 Mbp 4096 KiB `par_query_fold` -2.1%; `depth_cap_bench`
+`TILED-par-pileup-regions` -3.0%; `fast_api_bench` 1 x 64 Mbp, light `query().read_record()` -3.8%
+and `par_records()` -2.1%, heavy `io::IndexedReader` -2.2% and `query().records()` -3.1%;
+`write_bench` level 1 `write_record(bam::Record)` -2.8%; and the controls `ergo_bench` 1 x 64 Mbp
+light stock `MultithreadedReader` +3.4% and rust-htslib `fetch` + `read` +2.1%, and
+`fast_api_bench` whole file heavy stock 12 threads -2.3%.

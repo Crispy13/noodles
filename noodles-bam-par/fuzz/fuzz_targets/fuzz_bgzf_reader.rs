@@ -6,10 +6,11 @@
 //! `fill_buf` + `consume`, `seek` (to a position seen before or another one) and `read_to_end`.
 //! Both readers make each call on the same bytes, and after it the results, `virtual_position()`
 //! and `position()` must be equal. After an error only a seek is made, as the reader reports the
-//! end until then. The two documented differences are allowed: where the file ends inside a
+//! end until then. The three documented differences are allowed: where the file ends inside a
 //! block header, stock reports a clean end and ours `UnexpectedEof` (`common::cut_header_at`);
 //! bytes without the BGZF magic whose size field runs past the end are `UnexpectedEof` for stock
-//! and `InvalidData` for ours (`common::bad_header_past_end`).
+//! and `InvalidData` for ours (`common::bad_header_past_end`); a block that inflates to fewer
+//! bytes than its size field says always fails in ours, but not in stock (`common::for_stock`).
 
 #![no_main]
 
@@ -108,7 +109,7 @@ fn run(data: &[u8]) -> Result<()> {
     let file_len = bytes.len();
     let file = bytes.clone();
 
-    let mut stock: Stock = bgzf::io::Reader::new(Cursor::new(bytes.clone()));
+    let mut stock: Stock = bgzf::io::Reader::new(Cursor::new(common::for_stock(&bytes, damage)));
     let mut ours: Ours = pbgzf::Builder::default()
         .threads(threads)
         .read_ahead_batches(read_ahead)

@@ -387,6 +387,7 @@ records and their order, and the iterator types (`Query`, `Records` and `RecordB
 |---|---|---|
 | File ends inside a BGZF block header (1 to 17 bytes) | clean end | `UnexpectedEof` |
 | Random bytes that are not BGZF | `InvalidData` or `UnexpectedEof` | `InvalidData` |
+| Damaged block that inflates to fewer bytes than its size field says | CRC32 also over the leftover bytes of its buffer, so it can pass | `InvalidData` |
 | Reading after a read error | may keep returning errors | reports the end until the next seek |
 | `seek_with_index` with a `SeekFrom` other than `Start` | panics | `Unsupported` |
 | `io::Writer<W>` | generic over the BGZF writer | generic over the sink `W`; `get_ref`, `get_mut` and `into_inner` return a `ParallelWriter`, and `into_inner().finish()` returns the sink |

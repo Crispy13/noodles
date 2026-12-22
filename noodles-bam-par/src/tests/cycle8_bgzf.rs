@@ -668,6 +668,30 @@ fn garbage_after_the_last_block_fails_with_invalid_data_where_stock_reports_unex
     assert_eq!(got.error, Some(io::ErrorKind::InvalidData));
 }
 
+/// A difference from stock: a block that inflates to fewer bytes than its `ISIZE` field says is
+/// `InvalidData` here. Stock ignores the inflated length and computes the CRC32 over the rest of
+/// its buffer too, which holds zeros in a new reader.
+#[test]
+fn a_block_that_inflates_to_less_than_its_size_fails_where_stock_can_accept_it() {
+    let written = b"noodles\0";
+    let mut writer = bgzf::io::Writer::new(Vec::new());
+    writer.write_all(&written[..7]).unwrap();
+    let mut bytes = writer.finish().unwrap();
+    // The trailer of a block that lost the last byte, a zero, to damage: the CRC32 and the size
+    // (`ISIZE`, RFC 1952) are those of the 8 bytes that were written.
+    let end = bytes.len() - BGZF_EOF.len();
+    let mut crc = libdeflater::Crc::new();
+    crc.update(written);
+    bytes[end - 8..end - 4].copy_from_slice(&crc.sum().to_le_bytes());
+    bytes[end - 4..end].copy_from_slice(&(written.len() as u32).to_le_bytes());
+
+    let want = drive(&mut stock(&bytes), 100);
+    assert_eq!((want.data.as_slice(), want.error), (&written[..], None));
+    let got = drive(&mut ours(&bytes), 100);
+    assert_eq!(got.data, b"");
+    assert_eq!(got.error, Some(io::ErrorKind::InvalidData));
+}
+
 #[test]
 fn a_reader_that_failed_reports_the_end_until_the_next_seek() {
     let l = many();
@@ -1382,6 +1406,98 @@ fn a_seek_inside_the_loaded_block_uses_neither_the_source_nor_the_pool() {
             s.virtual_position(),
             "upos {upos} after reading"
         );
+    }
+}
+
+/// The furthest offset of the source that was read since `mark`.
+fn read_to(log: &Log, mark: usize) -> u64 {
+    log.since(mark)
+        .into_iter()
+        .map(|e| match e {
+            Ev::Read(at, n) => at + n as u64,
+            Ev::Seek(_) => 0,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// A reader with block 10 loaded: it was sought there, with a hint for the blocks `10..to` if
+/// there is one, and 100 bytes were read.
+fn reader_in_block_10(l: &Layout, to: Option<usize>) -> (SpyReader, Log) {
+    let (mut r, log) = spy_reader(&l.bytes, pbgzf::Builder::default().threads(2));
+    if let Some(to) = to {
+        hint(&r, l, 10, to);
+    }
+    r.seek(l.vpos(10, 0)).unwrap();
+    r.read_exact(&mut [0; 100]).unwrap();
+    (r, log)
+}
+
+/// Hints the range from the byte 5 of block 10 to block `to`, and seeks there: inside the loaded
+/// block, so without the source.
+fn seek_to_a_range_in_block_10(r: &mut SpyReader, log: &Log, l: &Layout, to: usize) {
+    let start = l.vpos(10, 5);
+    r.hints().set(vec![Chunk::new(start, l.vpos(to, 0))]);
+    let mark = log.len();
+    r.seek(start).unwrap();
+    assert_no_source_use(log, mark, "the seek");
+}
+
+/// Reads the blocks `10..100` as a range that starts in the loaded block, after a hint for
+/// `10..old_to`, and checks that the source is read no further than that range needs. What was
+/// read before the seek does not count.
+fn assert_a_range_in_the_loaded_block_has_its_own_end(old_to: Option<usize>) {
+    let l = many();
+    let to = 100;
+    let (mut r, log) = reader_in_block_10(&l, old_to);
+    let before = read_to(&log, 0);
+    seek_to_a_range_in_block_10(&mut r, &log, &l, to);
+    let mark = log.len();
+    let len = l.blocks[to].2 - l.blocks[10].2 - 5;
+    let got = drive_n(&mut r, 700, len);
+    let mut s = stock(&l.bytes);
+    s.seek_to_virtual_position(l.vpos(10, 5)).unwrap();
+    assert_eq!(got, drive_n(&mut s, 700, len));
+    // The end of the range and the 64 KiB buffer of compressed input.
+    let limit = before.max(l.blocks[to].0 + 64 * 1024);
+    assert!(limit + 256 * 1024 < l.bytes.len() as u64);
+    let end = read_to(&log, mark);
+    assert!(
+        end <= limit,
+        "read to {end}, {} bytes past the limit {limit}",
+        end.saturating_sub(limit)
+    );
+}
+
+#[test]
+fn a_range_in_the_loaded_block_has_its_own_end_after_reading_with_no_known_end() {
+    assert_a_range_in_the_loaded_block_has_its_own_end(None);
+}
+
+#[test]
+fn a_range_in_the_loaded_block_has_its_own_end_after_a_shorter_range() {
+    assert_a_range_in_the_loaded_block_has_its_own_end(Some(12));
+}
+
+#[test]
+fn a_range_in_the_loaded_block_has_its_own_end_after_a_longer_range() {
+    assert_a_range_in_the_loaded_block_has_its_own_end(Some(290));
+}
+
+#[test]
+fn reading_on_past_a_range_in_the_loaded_block_reads_like_stock() {
+    let l = many();
+    let mut s = stock(&l.bytes);
+    s.seek_to_virtual_position(l.vpos(10, 5)).unwrap();
+    let want = drive(&mut s, 1_500);
+    assert_eq!(want.data, l.data[l.blocks[10].2 + 5..]);
+    // The end of the new range (block 11) was read already, or it (block 100) was not.
+    for old_to in [None, Some(12), Some(290)] {
+        for to in [11, 100] {
+            let (mut r, log) = reader_in_block_10(&l, old_to);
+            seek_to_a_range_in_block_10(&mut r, &log, &l, to);
+            assert_eq!(drive(&mut r, 1_500), want, "{old_to:?}, then {to}");
+        }
     }
 }
 

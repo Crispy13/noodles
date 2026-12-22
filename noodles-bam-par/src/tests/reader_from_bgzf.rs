@@ -51,14 +51,6 @@ fn a_query_of_small_chunks_runs_no_job_on_the_pool() {
                 .iter()
                 .all(|c| needed_end(&file, c) - c.start().compressed() <= INLINE_SPAN)
         })
-        // No chunk starts in the block that is loaded: a seek inside that block keeps the old
-        // end (`TODO.md`). The loaded block is block 0 or the last one of the chunk before.
-        .filter(|(_, chunks)| {
-            chunks[0].start().compressed() > 0
-                && chunks
-                    .windows(2)
-                    .all(|w| w[0].end().compressed() != w[1].start().compressed())
-        })
         .map(|(r, _)| r)
         .collect();
     assert!(small.len() >= 20, "only {} small regions", small.len());
@@ -107,15 +99,15 @@ fn even_bam(header: &sam::Header) -> (Vec<u8>, bai::Index) {
 }
 
 /// Queries `region` of [`even_bam`] and checks how far the source was read.
-fn assert_reads_no_further_than_the_last_chunk(region: &str, large: bool) {
+fn assert_reads_no_further_than_the_last_chunk(region: &str, in_block_0: bool, large: bool) {
     let header = header();
     let (file, index) = even_bam(&header);
     let region: Region = region.parse().unwrap();
     let chunks = index.query(0, region.interval()).unwrap();
-    // The case must be the intended one: a chunk on the pool or not, not in block 0 (which is
-    // loaded, `TODO.md`), and enough data after it for a reader that does not know the end to
-    // read too far.
-    assert!(chunks[0].start().compressed() > 0);
+    // The case must be the intended one: a chunk that starts in block 0 (which is loaded after the
+    // header) or not, on the pool or not, and enough data after it for a reader that does not
+    // know the end to read too far.
+    assert_eq!(chunks[0].start().compressed() == 0, in_block_0);
     let span = |c: &Chunk| needed_end(&file, c) - c.start().compressed();
     assert_eq!(chunks.iter().any(|c| span(c) > INLINE_SPAN), large);
     let limit = chunks.iter().map(|c| needed_end(&file, c)).max().unwrap() + INPUT_BUF;
@@ -142,12 +134,17 @@ fn assert_reads_no_further_than_the_last_chunk(region: &str, large: bool) {
 
 #[test]
 fn a_small_query_reads_no_further_than_its_last_chunk_and_the_input_buffer() {
-    assert_reads_no_further_than_the_last_chunk("chr1:400001-401000", false);
+    assert_reads_no_further_than_the_last_chunk("chr1:400001-401000", false, false);
 }
 
 #[test]
 fn a_large_query_reads_no_further_than_its_last_chunk_and_the_input_buffer() {
-    assert_reads_no_further_than_the_last_chunk("chr1:300001-1000000", true);
+    assert_reads_no_further_than_the_last_chunk("chr1:300001-1000000", false, true);
+}
+
+#[test]
+fn a_large_query_from_the_loaded_block_reads_no_further_than_its_last_chunk_and_the_input_buffer() {
+    assert_reads_no_further_than_the_last_chunk("chr1:100001-1000000", true, true);
 }
 
 #[test]

@@ -8,6 +8,7 @@ edition = "2024"
 cargo-fuzz = true
 
 [dependencies]
+libdeflater = "1.19.0"
 libfuzzer-sys = "0.4"
 noodles-bam = { path = "../../noodles-bam" }
 noodles-bam-par = { path = ".." }

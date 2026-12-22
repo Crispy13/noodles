@@ -7,11 +7,12 @@
 //! and unknown contigs. Each reader is opened once and queried for every region in turn, so the
 //! range hints of the read-ahead are replaced while blocks of the last query are still in
 //! flight. For each region, the query must fail with the same error kind as stock's, or give the
-//! same records followed by the same error (if any). `query_unmapped` is checked last. The two
+//! same records followed by the same error (if any). `query_unmapped` is checked last. The three
 //! documented differences of this crate's BGZF reading are allowed: where the file ends inside a
 //! block header, stock reports a clean end and ours `UnexpectedEof` (`common::cut_header_at`);
 //! bytes without the BGZF magic whose size field runs past the end are `UnexpectedEof` for stock
-//! and `InvalidData` for ours (`common::bad_header_past_end`).
+//! and `InvalidData` for ours (`common::bad_header_past_end`); a block that inflates to fewer
+//! bytes than its size field says always fails in ours, but not in stock (`common::for_stock`).
 //!
 //! `io::IndexedReader` reads the byte ranges of this crate's planner, which can end before
 //! stock's and start before them (`IndexedReader::query` docs). So on a damaged file it may meet
@@ -127,7 +128,10 @@ fn run(data: &[u8]) -> Result<()> {
     let len = bytes.len();
     let file = bytes.clone();
 
-    let mut stock = bam::io::IndexedReader::new(Cursor::new(bytes.clone()), index.clone());
+    let mut stock = bam::io::IndexedReader::new(
+        Cursor::new(common::for_stock(&bytes, damage)),
+        index.clone(),
+    );
     // A BAI, so `io::IndexedReader` takes its fast path (the chunk planner and range hints).
     let mut indexed =
         noodles_bam_par::io::IndexedReader::new(Cursor::new(bytes.clone()), index.clone());

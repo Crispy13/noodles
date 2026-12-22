@@ -14,6 +14,7 @@ use std::{
     num::NonZero,
 };
 
+use libdeflater::Decompressor;
 use libfuzzer_sys::arbitrary::{Result, Unstructured};
 use noodles_bam::{
     self as bam, bai,
@@ -459,7 +460,7 @@ pub fn first_difference<T: PartialEq>(got: &[T], want: &[T]) -> Option<usize> {
     (0..got.len().max(want.len())).find(|&i| got.get(i) != want.get(i))
 }
 
-/// The one documented difference of this crate's BGZF reading from stock (`bgzf::Reader` docs,
+/// The first documented difference of this crate's BGZF reading from stock (`bgzf::Reader` docs,
 /// Errors; pinned by `a_cut_inside_a_block_header_delivers_the_blocks_before_it_then_fails`):
 /// where the source ends 1 to 17 bytes into a block header, stock reports a clean end and this
 /// crate `UnexpectedEof`. True if a stock reader whose compressed position is `pos` stopped at
@@ -482,4 +483,28 @@ pub fn bad_header_past_end(bgzf: &[u8], pos: u64) -> bool {
     };
     let block_size = usize::from(u16::from_le_bytes([header[16], header[17]])) + 1;
     header[..4] != [0x1f, 0x8b, 0x08, 0x04] && block_size >= 26 && p + block_size > bgzf.len()
+}
+
+/// The third documented difference (`bgzf::Reader` docs, Errors; pinned by
+/// `a_block_that_inflates_to_less_than_its_size_fails_where_stock_can_accept_it`): stock does not
+/// check that a block inflates to the `ISIZE` bytes its trailer promises. It computes the CRC32
+/// over the bytes that its buffer held before too, and accepts the block if they happen to be
+/// the right ones, where this crate fails with `InvalidData`. Returns the file for the stock
+/// reader: `bgzf` with the CRC32 of such blocks changed, so that stock fails there as well.
+pub fn for_stock(bgzf: &[u8], damage: &str) -> Vec<u8> {
+    let mut file = bgzf.to_vec();
+    // No other damage changes the deflate data.
+    if damage != "deflate data corrupted" {
+        return file;
+    }
+    let mut decompressor = Decompressor::new();
+    let mut out = vec![0; 1 << 16];
+    for (start, end) in block_ranges(bgzf) {
+        let size = u32::from_le_bytes(bgzf[end - 4..end].try_into().expect("4 bytes")) as usize;
+        let inflated = decompressor.deflate_decompress(&bgzf[start + 18..end - 8], &mut out);
+        if inflated.is_ok_and(|n| n < size) {
+            file[end - 8] ^= 1;
+        }
+    }
+    file
 }
