@@ -36,7 +36,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     path::Path,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -52,6 +52,8 @@ use crate::stream_reader::{
 
 /// The largest `ISIZE` of a BGZF block.
 const MAX_BLOCK_ISIZE: usize = 65_536;
+/// The largest BGZF frame (`BSIZE` is 16 bits wide).
+const MAX_FRAME_BYTES: usize = 65_536;
 /// Compressed bytes per batch just after opening or seeking.
 const INIT_BATCH_BYTES: usize = 64 * 1024;
 /// The most compressed bytes in one batch.
@@ -67,6 +69,13 @@ const MAX_BATCH_OUT_BYTES: usize = 4 * 1024 * 1024;
 const INPUT_BUF_BYTES: usize = 64 * 1024;
 /// A known range up to this many compressed bytes is inflated on the calling thread.
 pub(crate) const INLINE_SPAN_BYTES: u64 = 128 * 1024;
+/// A batch of a short range ends at this many compressed and inflated bytes, so that it fits into
+/// a slot. BAM data seldom gets there: 32 KiB of it inflate to about 180 KiB.
+const SLOT_BATCH_BYTES: usize = 256 * 1024;
+/// The most data (compressed and inflated) of short ranges that is kept for the next query.
+const KEPT_BYTES: usize = 4 * 1024 * 1024;
+/// The most batches that are kept, so that small ones don't take up many slots.
+const KEPT_BATCHES: usize = 24;
 /// The deepest default read-ahead, in batches (as `StreamReader`'s).
 const MAX_DEPTH_CAP: usize = 256;
 
@@ -77,22 +86,36 @@ pub(crate) fn default_read_ahead_batches(n_threads: usize) -> usize {
     (n_threads.saturating_mul(INFLIGHT_BYTES_PER_THREAD) / MAX_BATCH_BYTES).clamp(2, MAX_DEPTH_CAP)
 }
 
-/// The chunk ends of the latest region query, shared with the index that produced them.
+/// The chunks of the latest region query, shared with the index that produced them.
 ///
-/// A seek to the start of one of them tells the reader how far it may read ahead.
+/// A seek to the start of one of them tells the reader how far it may read ahead, and a new query
+/// which of the blocks it has kept are still needed.
 #[derive(Debug, Default)]
 pub(crate) struct Hints {
-    chunks: Mutex<Vec<Chunk>>,
+    query: Mutex<Query>,
+}
+
+#[derive(Debug, Default)]
+struct Query {
+    /// Counts the queries.
+    id: u64,
+    chunks: Vec<Chunk>,
 }
 
 impl Hints {
+    fn query(&self) -> MutexGuard<'_, Query> {
+        self.query.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub(crate) fn set(&self, chunks: Vec<Chunk>) {
-        *self.chunks.lock().unwrap_or_else(PoisonError::into_inner) = chunks;
+        let mut query = self.query();
+        query.id += 1;
+        query.chunks = chunks;
     }
 
     /// The end of the chunk that starts at `start`, if there is one.
     fn end_of(&self, start: VirtualPosition) -> Option<VirtualPosition> {
-        let chunks = self.chunks.lock().unwrap_or_else(PoisonError::into_inner);
+        let chunks = &self.query().chunks;
         chunks
             .binary_search_by_key(&start, |c| c.start())
             .ok()
@@ -313,6 +336,20 @@ impl Builder {
 /// The compressed source is read through a buffer, and it is read ahead of the caller:
 /// [`Reader::get_mut`] and [`Reader::into_inner`] give a source at an unspecified position.
 ///
+/// # Queries of nearby regions
+///
+/// An index bin covers at least 16 kb, so queries of nearby regions read the same blocks. The
+/// reader keeps blocks of the latest region query, and the next query uses those that it needs
+/// again and releases the others. It keeps at most 4 MiB, compressed and inflated data together,
+/// and only blocks of short ranges: up to 64 KiB of compressed data for each batch of
+/// [`Builder::read_ahead_batches`], which is 384 KiB with the default on 12 threads. The memory
+/// stays with the reader for later queries. Reading without a query keeps nothing.
+///
+/// This needs a reader that knows the ranges of a query: one that [`crate::io::Reader::new`],
+/// [`crate::io::Reader::from_bgzf`] or [`crate::io::IndexedReader`] has made or taken. If the
+/// source changes while it is read, change it through [`Reader::get_mut`]: the next seek then
+/// drops the kept blocks.
+///
 /// # Errors
 ///
 /// The data before a damaged block is delivered first, then the error (`InvalidData` for a bad
@@ -384,6 +421,9 @@ impl<R> Reader<R> {
 
     /// Returns a mutable reference to the underlying reader.
     ///
+    /// The source may change through it, so the next seek reads its blocks again, also those that
+    /// were [kept](Reader#queries-of-nearby-regions).
+    ///
     /// # Examples
     ///
     /// ```
@@ -393,7 +433,7 @@ impl<R> Reader<R> {
     /// let _inner = reader.get_mut();
     /// ```
     pub fn get_mut(&mut self) -> &mut R {
-        // The caller may change the source: a seek must read the block again.
+        // The caller may change the source: a seek must read the blocks again.
         self.pipe.same_block_ok = false;
         self.inner.get_mut()
     }
@@ -439,6 +479,18 @@ impl<R> Reader<R> {
     #[cfg(test)]
     pub(crate) fn peak_inflight_bytes(&self) -> u64 {
         self.pipe.peak_inflight_bytes
+    }
+
+    /// The data of the batches that are kept for the next query.
+    #[cfg(test)]
+    pub(crate) fn kept_bytes(&self) -> usize {
+        self.pipe.kept.iter().map(data_bytes).sum()
+    }
+
+    /// The slots created so far.
+    #[cfg(test)]
+    pub(crate) fn created_slots(&self) -> usize {
+        self.pipe.created_slots
     }
 
     /// Sets the reader up for a known range of `span` compressed bytes from offset 0 (as a
@@ -519,8 +571,9 @@ where
     /// Seeks the stream to the given virtual position.
     ///
     /// The block at the compressed position is read and inflated now, and the cursor moves to the
-    /// uncompressed position, like [`noodles_bgzf::io::Reader::seek`]. Read-ahead that was
-    /// queued before is dropped.
+    /// uncompressed position, like [`noodles_bgzf::io::Reader::seek`]. A block that is loaded or
+    /// [kept](Reader#queries-of-nearby-regions) is not read again. Read-ahead that was queued
+    /// before is dropped.
     ///
     /// # Examples
     ///
@@ -563,7 +616,8 @@ where
         let hint = self.pipe.hints.end_of(pos);
         self.pipe.restart(cpos, hint);
 
-        if let Err(e) = self.inner.seek(SeekFrom::Start(cpos)) {
+        // Behind the kept batches that are used again, if there are any.
+        if let Err(e) = self.inner.seek(SeekFrom::Start(self.pipe.next_c)) {
             self.pipe.failed = true;
             return Err(e);
         }
@@ -701,6 +755,40 @@ where
     }
 }
 
+/// A batch in the queue.
+enum Queued {
+    /// A batch that a job inflates or has inflated.
+    Job {
+        inf: InFlight,
+        /// Its buffers are a slot.
+        slot: bool,
+    },
+    /// A kept batch that is used again, from its frame `first` on.
+    Kept { bufs: Bufs, first: usize },
+}
+
+/// The compressed offset (exclusive) up to which frames start that a range ending at `end` needs:
+/// a frame at the end offset is only needed if the range reaches into it.
+fn frames_end(end: VirtualPosition) -> u64 {
+    end.compressed() + u64::from(end.uncompressed() > 0)
+}
+
+/// The compressed and inflated bytes of a batch.
+fn data_bytes(bufs: &Bufs) -> usize {
+    let inflated = bufs.frames.last().map_or(0, |f| f.out_start + f.out_len);
+    bufs.raw_len + inflated
+}
+
+/// Whether a query with these chunks reads a frame of the batch.
+fn is_needed(bufs: &Bufs, chunks: &[Chunk]) -> bool {
+    let (Some(first), Some(last)) = (bufs.frames.first(), bufs.frames.last()) else {
+        return false;
+    };
+    chunks
+        .iter()
+        .any(|c| c.start().compressed() <= last.coffset && first.coffset < frames_end(c.end()))
+}
+
 /// Everything of a reader that does not depend on the source type.
 struct Pipeline {
     pool: Option<Arc<rayon::ThreadPool>>,
@@ -725,14 +813,25 @@ struct Pipeline {
     popped: usize,
 
     /// A `Mutex` that is only used through `get_mut`: it keeps the reader `Sync` where `R` is.
-    inflight: Mutex<VecDeque<InFlight>>,
+    inflight: Mutex<VecDeque<Queued>>,
     /// Set when the queued jobs are stale (a seek, a failure, the drop of the reader).
     stop: Arc<AtomicBool>,
     free: Vec<Bufs>,
+    /// Buffers for the batches of short ranges. They have a fixed size and are never dropped, so
+    /// reading many short ranges allocates nothing. There are at most `KEPT_BATCHES` and those in
+    /// flight, as new ones are only created when none is free.
+    slots: Vec<Bufs>,
+    /// The first used batches of short ranges of the current query. Every frame of them was
+    /// inflated and checked. A seek to one of the frames uses them again, as queries of nearby
+    /// regions read the same blocks. The next query releases those that it does not need.
+    kept: Vec<Bufs>,
+    /// The query that `kept` was last checked against.
+    query_id: u64,
 
-    /// The batch being consumed, the number of its frames that are usable, the next frame to
-    /// load, and the error that follows the usable frames.
+    /// The batch being consumed, whether its buffers are a slot, the number of its frames that are
+    /// usable, the next frame to load, and the error that follows the usable frames.
     cur: Bufs,
+    cur_slot: bool,
     cur_ok: usize,
     cur_next: usize,
     cur_err: Option<(u64, io::Error)>,
@@ -751,11 +850,14 @@ struct Pipeline {
     /// The known range is small: its batches are inflated on the calling thread, which costs
     /// less than handing them to the pool.
     inline: bool,
-    /// The loaded block can be reused by a seek to its own start (cleared by `get_mut`).
+    /// The loaded block and the kept batches can be reused by a seek (cleared by `get_mut`).
     same_block_ok: bool,
     /// The most compressed bytes queued at once (tests).
     #[cfg(test)]
     peak_inflight_bytes: u64,
+    /// The slots created so far (tests).
+    #[cfg(test)]
+    created_slots: usize,
 }
 
 impl Drop for Pipeline {
@@ -781,7 +883,11 @@ impl Pipeline {
             inflight: Mutex::new(VecDeque::new()),
             stop: Arc::new(AtomicBool::new(false)),
             free: Vec::new(),
+            slots: Vec::new(),
+            kept: Vec::new(),
+            query_id: 0,
             cur: Bufs::default(),
+            cur_slot: false,
             cur_ok: 0,
             cur_next: 0,
             cur_err: None,
@@ -795,21 +901,27 @@ impl Pipeline {
             inline: false,
             #[cfg(test)]
             peak_inflight_bytes: 0,
+            #[cfg(test)]
+            created_slots: 0,
         }
     }
 
-    fn queue(&mut self) -> &mut VecDeque<InFlight> {
+    fn queue(&mut self) -> &mut VecDeque<Queued> {
         self.inflight
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Queues a submitted batch.
-    fn push_inflight(&mut self, inf: InFlight) {
-        self.queue().push_back(inf);
+    fn push_inflight(&mut self, inf: InFlight, slot: bool) {
+        self.queue().push_back(Queued::Job { inf, slot });
         #[cfg(test)]
         {
-            let queued: u64 = self.queue().iter().map(|f| f.comp_bytes).sum();
+            let bytes = |q: &Queued| match q {
+                Queued::Job { inf, .. } => inf.comp_bytes,
+                Queued::Kept { .. } => 0,
+            };
+            let queued: u64 = self.queue().iter().map(bytes).sum();
             self.peak_inflight_bytes = self.peak_inflight_bytes.max(queued);
         }
     }
@@ -833,15 +945,20 @@ impl Pipeline {
     fn cancel_queued(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         self.stop = Arc::new(AtomicBool::new(false));
-        self.queue().clear();
+        for queued in mem::take(self.queue()) {
+            if let Queued::Kept { bufs, .. } = queued {
+                self.keep(bufs);
+            }
+        }
     }
 
     /// Sets the pipeline up to read from the compressed offset `cpos`, with an optional known
-    /// end of the range to read.
+    /// end of the range to read. The source must then be moved to `next_c`, which is after
+    /// `cpos` if kept batches cover the start of the range.
     fn restart(&mut self, cpos: u64, range_end: Option<VirtualPosition>) {
         self.cancel_queued();
-        let old = mem::take(&mut self.cur);
-        self.recycle(old);
+        self.retire_cur();
+        self.release_kept();
         self.cur_ok = 0;
         self.cur_next = 0;
         self.cur_err = None;
@@ -862,10 +979,27 @@ impl Pipeline {
         self.depth = 1;
 
         // An end in front of the start is ignored.
-        if let Some(end) = range_end
-            && (end.compressed(), end.uncompressed()) > (cpos, 0)
-        {
+        let range_end = range_end.filter(|e| (e.compressed(), e.uncompressed()) > (cpos, 0));
+        self.queue_kept(range_end.map_or(u64::MAX, frames_end));
+        if let Some(end) = range_end {
             self.set_range_end(end);
+        }
+    }
+
+    /// Queues the kept batches that follow each other from `next_c` on, up to the compressed
+    /// offset `end`, and moves `next_c` behind them.
+    fn queue_kept(&mut self, end: u64) {
+        while self.next_c < end {
+            let at = self.next_c;
+            let found = self.kept.iter().enumerate().find_map(|(i, bufs)| {
+                let first = bufs.frames.binary_search_by_key(&at, |f| f.coffset).ok()?;
+                Some((i, first))
+            });
+            let Some((i, first)) = found else { break };
+            let bufs = self.kept.remove(i);
+            let last = &bufs.frames[bufs.frames.len() - 1];
+            self.next_c = last.coffset + last.raw_len as u64;
+            self.queue().push_back(Queued::Kept { bufs, first });
         }
     }
 
@@ -873,9 +1007,7 @@ impl Pipeline {
     /// depth at once, but does not go past `end`. If that was read already, nothing more is read
     /// until the caller reads on.
     fn set_range_end(&mut self, end: VirtualPosition) {
-        // A frame at the end offset is only needed if the range reaches into it.
-        let end_c = end.compressed() + u64::from(end.uncompressed() > 0);
-        let span = end_c.saturating_sub(self.next_c);
+        let span = frames_end(end).saturating_sub(self.next_c);
         self.limit = self.next_c + span;
         self.inline = span <= INLINE_SPAN_BYTES;
         self.depth = self.max_depth;
@@ -888,6 +1020,62 @@ impl Pipeline {
     fn recycle(&mut self, bufs: Bufs) {
         if bufs.raw.capacity() != 0 && self.free.len() < self.max_depth + 2 {
             self.free.push(bufs);
+        }
+    }
+
+    /// Takes a free slot, or creates one.
+    fn slot(&mut self) -> Bufs {
+        self.slots.pop().unwrap_or_else(|| {
+            #[cfg(test)]
+            {
+                self.created_slots += 1;
+            }
+            // Room for the last block of a batch on top.
+            Bufs {
+                raw: Vec::with_capacity(MIN_HINT_BATCH_BYTES + MAX_FRAME_BYTES),
+                out: Vec::with_capacity(SLOT_BATCH_BYTES + MAX_BLOCK_ISIZE),
+                ..Bufs::default()
+            }
+        })
+    }
+
+    /// Puts the used current batch away. It must be called before `cur_ok` is reset.
+    fn retire_cur(&mut self) {
+        let bufs = mem::take(&mut self.cur);
+        if !mem::take(&mut self.cur_slot) {
+            self.recycle(bufs);
+        } else if self.cur_ok == bufs.frames.len() {
+            self.keep(bufs);
+        } else {
+            // A frame is damaged: the next query must find that again.
+            self.slots.push(bufs);
+        }
+    }
+
+    /// Keeps a batch of a short range, all of whose frames are good, if there is room. If a query
+    /// reads more than that, its first batches are the ones to keep: the next query starts there.
+    fn keep(&mut self, bufs: Bufs) {
+        let kept: usize = self.kept.iter().map(data_bytes).sum();
+        if self.kept.len() < KEPT_BATCHES && kept + data_bytes(&bufs) <= KEPT_BYTES {
+            self.kept.push(bufs);
+        } else {
+            self.slots.push(bufs);
+        }
+    }
+
+    /// Releases the kept batches that a new query does not need, and all of them if the source may
+    /// have changed since they were read.
+    fn release_kept(&mut self) {
+        let hints = Arc::clone(&self.hints);
+        let query = hints.query();
+        let is_new = mem::replace(&mut self.query_id, query.id) != query.id;
+        if !self.same_block_ok {
+            self.slots.append(&mut self.kept);
+        } else if is_new {
+            let released = self
+                .kept
+                .extract_if(.., |bufs| !is_needed(bufs, &query.chunks));
+            self.slots.extend(released);
         }
     }
 
@@ -950,14 +1138,13 @@ impl Pipeline {
 
     /// Takes the next inflated batch as the current one. Returns `Ok(false)` if there is none.
     fn next_batch<R: Read>(&mut self, inner: &mut BufReader<R>) -> io::Result<bool> {
-        let old = mem::take(&mut self.cur);
-        self.recycle(old);
+        self.retire_cur();
         self.cur_ok = 0;
         self.cur_next = 0;
 
         loop {
             self.fill_inflight(inner);
-            let Some(inf) = self.queue().pop_front() else {
+            let Some(queued) = self.queue().pop_front() else {
                 if self.limit != u64::MAX && !self.source_done {
                     // The range end was only a hint, and the caller reads on.
                     self.limit = u64::MAX;
@@ -968,6 +1155,17 @@ impl Pipeline {
                     return Err(self.fail_at(at, e));
                 }
                 return Ok(false);
+            };
+
+            let (inf, slot) = match queued {
+                Queued::Job { inf, slot } => (inf, slot),
+                Queued::Kept { bufs, first } => {
+                    self.cur_ok = bufs.frames.len();
+                    self.cur_next = first;
+                    self.cur_slot = true;
+                    self.cur = bufs;
+                    return Ok(true);
+                }
             };
 
             // Read-ahead grows once the caller has used a few batches.
@@ -987,6 +1185,7 @@ impl Pipeline {
                 }
             };
             let Done { bufs, result } = done;
+            self.cur_slot = slot;
             match result {
                 Ok(()) => self.cur_ok = bufs.frames.len(),
                 Err(failure) => {
@@ -1033,13 +1232,20 @@ impl Pipeline {
 
     fn fill_inflight_inner<R: Read>(&mut self, inner: &mut BufReader<R>) {
         while self.queue().len() < self.depth && !self.source_done && self.next_c < self.limit {
-            let mut bufs = self.free.pop().unwrap_or_default();
+            // A range with batches of the least size is short.
+            let slot = self.limit != u64::MAX && self.batch_bytes == MIN_HINT_BATCH_BYTES;
+            let mut bufs = if slot {
+                self.slot()
+            } else {
+                self.free.pop().unwrap_or_default()
+            };
             bufs.raw_len = 0;
             bufs.frames.clear();
             let mut out_total = 0usize;
 
             while bufs.raw_len < self.batch_bytes
                 && out_total < MAX_BATCH_OUT_BYTES
+                && !(slot && bufs.raw_len + out_total >= SLOT_BATCH_BYTES)
                 && self.next_c < self.limit
             {
                 let coffset = self.next_c;
@@ -1083,7 +1289,11 @@ impl Pipeline {
             }
 
             if bufs.frames.is_empty() {
-                self.free.push(bufs);
+                if slot {
+                    self.slots.push(bufs);
+                } else {
+                    self.free.push(bufs);
+                }
                 break;
             }
 
@@ -1093,12 +1303,15 @@ impl Pipeline {
                 let result = inflate_batch_inline(&mut bufs, verify_crc);
                 let (comp_bytes, n_frames) = (bufs.raw_len as u64, bufs.frames.len() as u64);
                 let _ = tx.send(Ok(Done { bufs, result }));
-                self.push_inflight(InFlight {
-                    rx,
-                    comp_bytes,
-                    uncomp_bytes: out_total as u64,
-                    n_frames,
-                });
+                self.push_inflight(
+                    InFlight {
+                        rx,
+                        comp_bytes,
+                        uncomp_bytes: out_total as u64,
+                        n_frames,
+                    },
+                    slot,
+                );
                 continue;
             }
             let stop = Arc::clone(&self.stop);
@@ -1116,12 +1329,15 @@ impl Pipeline {
                 let result = inflate_batch_serial(&mut bufs, verify_crc);
                 Done { bufs, result }
             });
-            self.push_inflight(InFlight {
-                rx,
-                comp_bytes,
-                uncomp_bytes: out_total as u64,
-                n_frames,
-            });
+            self.push_inflight(
+                InFlight {
+                    rx,
+                    comp_bytes,
+                    uncomp_bytes: out_total as u64,
+                    n_frames,
+                },
+                slot,
+            );
         }
     }
 }

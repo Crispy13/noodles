@@ -10,6 +10,7 @@
 
 use super::*;
 use crate::bgzf as pbgzf;
+use csi::binning_index::index::reference_sequence::bin::Chunk;
 use std::io::{Read, Write};
 
 /// The most compressed bytes in one batch, as documented.
@@ -19,6 +20,13 @@ const MAX_FRAME: usize = 65_536;
 
 fn reader(builder: pbgzf::Builder) -> pbgzf::Reader<Cursor<Vec<u8>>> {
     builder.build_from_reader(Cursor::new(Vec::new())).unwrap()
+}
+
+fn reader_of(bytes: Vec<u8>) -> pbgzf::Reader<Cursor<Vec<u8>>> {
+    pbgzf::Builder::default()
+        .threads(12)
+        .build_from_reader(Cursor::new(bytes))
+        .unwrap()
 }
 
 fn shape(builder: pbgzf::Builder) -> (usize, usize) {
@@ -143,4 +151,60 @@ fn compressed_bytes_in_flight_stay_within_256_kib_per_pool_thread_by_default() {
         peak <= budget,
         "seed {seed:#x}: {peak} compressed bytes in flight at once, more than {budget}"
     );
+}
+
+/// The most data, compressed and inflated, that is kept for the next query, as documented
+/// (`bgzf::Reader`).
+const KEPT: usize = 4 * 1024 * 1024;
+
+/// The compressed offsets of the blocks, from their `BSIZE` fields.
+fn block_offsets(bytes: &[u8]) -> Vec<u64> {
+    let mut offsets = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        offsets.push(at as u64);
+        at += usize::from(u16::from_le_bytes([bytes[at + 16], bytes[at + 17]])) + 1;
+    }
+    offsets
+}
+
+#[test]
+fn blocks_kept_for_the_next_query_stay_within_4_mib() {
+    // Blocks of 64 KiB that compress to about 8 KiB.
+    let mut rng = TestRng::new(0x2400_0004);
+    let mut writer = bgzf::io::Writer::new(Vec::new());
+    for _ in 0..130 {
+        let random: Vec<u8> = (0..8 << 10).map(|_| rng.gen_range(256) as u8).collect();
+        writer.write_all(&random).unwrap();
+        writer.write_all(&[0; 56 << 10]).unwrap();
+    }
+    let bytes = writer.finish().unwrap();
+    let offsets = block_offsets(&bytes);
+    let mut reader = reader_of(bytes);
+
+    // One query with 3 chunks of 40 blocks: short ranges with about 8.5 MiB of data together.
+    let at = |i: usize| bgzf::VirtualPosition::try_from((offsets[i], 0)).unwrap();
+    let chunks: Vec<_> = [0, 41, 82]
+        .map(|i| Chunk::new(at(i), at(i + 40)))
+        .into_iter()
+        .collect();
+    reader.hints().set(chunks.clone());
+    let mut buf = vec![0; 1 << 16];
+    for chunk in chunks {
+        reader.seek(chunk.start()).unwrap();
+        while reader.virtual_position() < chunk.end() {
+            assert!(reader.read(&mut buf).unwrap() > 0);
+        }
+    }
+    let kept = reader.kept_bytes();
+    assert!(kept > KEPT / 2, "only {kept} bytes kept");
+    assert!(kept <= KEPT, "{kept} bytes kept, more than {KEPT}");
+}
+
+#[test]
+fn sequential_reading_keeps_no_blocks() {
+    let (bytes, _) = stored_bgzf(0x2400_0005);
+    let mut reader = reader_of(bytes);
+    reader.read_to_end(&mut Vec::new()).unwrap();
+    assert_eq!(reader.kept_bytes(), 0);
 }

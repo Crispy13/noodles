@@ -1146,12 +1146,17 @@ impl std::io::Seek for Spy {
 
 pub(super) type SpyReader = pbgzf::Reader<Spy>;
 
-pub(super) fn spy_reader(bytes: &[u8], b: pbgzf::Builder) -> (SpyReader, Log) {
+pub(super) fn spy(bytes: &[u8]) -> (Spy, Log) {
     let log = Log::default();
     let spy = Spy {
         cur: Cursor::new(bytes.to_vec()),
         log: log.clone(),
     };
+    (spy, log)
+}
+
+pub(super) fn spy_reader(bytes: &[u8], b: pbgzf::Builder) -> (SpyReader, Log) {
+    let (spy, log) = spy(bytes);
     (b.build_from_reader(spy).unwrap(), log)
 }
 
@@ -1373,6 +1378,193 @@ fn a_hint_for_another_start_does_not_limit_a_seek() {
     // 31 is not the start of a hinted chunk: the read goes on to the end of the file.
     r.seek(l.vpos(31, 0)).unwrap();
     assert_eq!(drive(&mut r, 4_000).data, l.data[l.blocks[31].2..]);
+}
+
+// Blocks of a known range are kept and used again (round 24).
+
+/// Queries the blocks `from..to` as a region query does and reads them all.
+fn read_range(r: &mut SpyReader, l: &Layout, from: usize, to: usize) -> Trace {
+    hint(r, l, from, to);
+    r.seek(l.vpos(from, 0)).unwrap();
+    drive_n(r, 700, l.blocks[to].2 - l.blocks[from].2)
+}
+
+/// The offsets of the reads of the source since `mark` that returned data.
+fn reads_since(log: &Log, mark: usize) -> Vec<u64> {
+    log.since(mark)
+        .into_iter()
+        .filter_map(|e| match e {
+            Ev::Read(at, n) if n > 0 => Some(at),
+            _ => None,
+        })
+        .collect()
+}
+
+/// As by default on 12 threads: ranges of up to 6 x 64 KiB of compressed data are kept.
+fn six_batches() -> pbgzf::Builder {
+    pbgzf::Builder::default().threads(2).read_ahead_batches(6)
+}
+
+fn assert_a_second_query_reads_nothing(small: bool) {
+    let l = many();
+    let (from, to) = (10, range_of(&l, 10, small));
+    let (mut r, log) = spy_reader(&l.bytes, six_batches());
+    let want = stock_trace_of_range(&l, from, to);
+    assert_eq!(read_range(&mut r, &l, from, to), want);
+    let mark = log.len();
+    assert_eq!(read_range(&mut r, &l, from, to), want);
+    assert_eq!(reads_since(&log, mark), Vec::<u64>::new());
+}
+
+#[test]
+fn a_second_query_of_a_small_range_reads_nothing_from_the_source() {
+    assert_a_second_query_reads_nothing(true);
+}
+
+#[test]
+fn a_second_query_of_a_large_range_reads_nothing_from_the_source() {
+    assert_a_second_query_reads_nothing(false);
+}
+
+#[test]
+fn a_range_that_starts_inside_the_last_one_reads_only_the_rest_from_the_source() {
+    let l = many();
+    let (from, to) = (10, range_of(&l, 10, false));
+    let (mut r, log) = spy_reader(&l.bytes, six_batches());
+    read_range(&mut r, &l, from, to);
+    let mark = log.len();
+    // The start is a few blocks into a batch, not at the start of one.
+    let got = read_range(&mut r, &l, from + 3, to + 8);
+    assert_eq!(got, stock_trace_of_range(&l, from + 3, to + 8));
+    let reads = reads_since(&log, mark);
+    assert_eq!(reads.first(), Some(&l.blocks[to].0));
+    assert!(reads.iter().all(|&at| at >= l.blocks[to].0), "{reads:?}");
+}
+
+#[test]
+fn a_query_releases_the_kept_blocks_that_it_does_not_need() {
+    let l = many();
+    let (mut r, _) = spy_reader(&l.bytes, pbgzf::Builder::default().threads(2));
+    let (from, to) = (10, range_of(&l, 10, true));
+    read_range(&mut r, &l, from, to);
+    let far = to + 5;
+    hint(&r, &l, far, far + 2);
+    r.seek(l.vpos(far, 0)).unwrap();
+    assert_eq!(r.kept_bytes(), 0);
+}
+
+#[test]
+fn a_second_query_of_a_small_range_after_a_large_one_reads_nothing_from_the_source() {
+    // The large range leaves large buffers behind, which are not kept.
+    let l = layout(0x2400_0006, &[60_000; 400], true);
+    let (mut r, log) = spy_reader(&l.bytes, pbgzf::Builder::default().threads(2));
+    read_range(&mut r, &l, 0, 390);
+    read_range(&mut r, &l, 391, 393);
+    let mark = log.len();
+    read_range(&mut r, &l, 391, 393);
+    assert_eq!(reads_since(&log, mark), Vec::<u64>::new());
+}
+
+#[test]
+fn queries_create_no_more_slots_than_are_kept_and_in_flight() {
+    let l = layout(0x2400_0007, &[60_000; 400], true);
+    let (mut r, _) = spy_reader(&l.bytes, six_batches());
+    let mut rng = TestRng::new(0x2400_0008);
+    for _ in 0..10 {
+        for blocks in (1..=60).rev() {
+            let from = rng.gen_range(400 - blocks);
+            read_range(&mut r, &l, from, from + blocks);
+        }
+    }
+    // One query with 100 short chunks, which take a slot each while they are read.
+    let chunk = |i: usize| Chunk::new(l.vpos(4 * i, 0), l.vpos(4 * i + 1, 0));
+    r.hints().set((0..100).map(chunk).collect());
+    for i in 0..100 {
+        r.seek(chunk(i).start()).unwrap();
+        drive_n(&mut r, 700, 60_000);
+    }
+    // 24 kept, 6 in flight and the one being read.
+    assert!(r.created_slots() > 0);
+    assert!(r.created_slots() <= 31, "{} slots", r.created_slots());
+}
+
+#[test]
+fn a_series_of_ranges_reads_like_stock() {
+    let l = many();
+    let last = l.blocks.len() - 1;
+    for (threads, read_ahead) in [(1, 1), (2, 2), (3, 6)] {
+        let builder = pbgzf::Builder::default()
+            .threads(threads)
+            .read_ahead_batches(read_ahead);
+        let (mut r, _) = spy_reader(&l.bytes, builder);
+        let mut s = stock(&l.bytes);
+        let mut rng = TestRng::new(0x2400_0001);
+        let mut near = 0;
+        for step in 0..400 {
+            // Mostly close to the last range: before it, over it or after it.
+            near = if rng.gen_range(10) == 0 {
+                rng.gen_range(last)
+            } else {
+                (near + rng.gen_range(12)).saturating_sub(6).min(last - 1)
+            };
+            let to = (near + 1 + rng.gen_range(25)).min(last);
+            let start = l.vpos(near, rng.gen_range(l.blocks[near].3 + 1) as u16);
+            // One seek in 8 has no known range, as one that no query made.
+            let chunks = match rng.gen_range(8) {
+                0 => Vec::new(),
+                _ => vec![Chunk::new(start, l.vpos(to, 0))],
+            };
+            r.hints().set(chunks);
+            // Left early, read to the end, or read past it.
+            let len = (l.blocks[to].2 - l.blocks[near].2) * rng.gen_range(5) / 3;
+            assert_eq!(
+                r.seek(start).unwrap(),
+                s.seek_to_virtual_position(start).unwrap()
+            );
+            assert_eq!(
+                drive_n(&mut r, 1_900, len),
+                drive_n(&mut s, 1_900, len),
+                "{threads} threads, step {step}, blocks {near}..{to}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_range_after_get_mut_reads_the_source_again() {
+    let sizes = [500; 6];
+    let first = layout(0x2400_0002, &sizes, true);
+    let other = layout(0x2400_0003, &sizes, true);
+    let mut r = ours(&first.bytes);
+    let mut buf = vec![0; 2_000];
+    let range = |l: &Layout| vec![Chunk::new(l.vpos(0, 0), l.vpos(4, 0))];
+    r.hints().set(range(&first));
+    r.seek(first.vpos(0, 0)).unwrap();
+    r.read_exact(&mut buf).unwrap();
+    assert_eq!(buf, first.data[..2_000]);
+    // The source is replaced behind the reader's back, after its blocks were used.
+    *r.get_mut() = Cursor::new(other.bytes.clone());
+    r.hints().set(range(&other));
+    r.seek(other.vpos(0, 0)).unwrap();
+    r.read_exact(&mut buf).unwrap();
+    assert_eq!(buf, other.data[..2_000]);
+}
+
+#[test]
+fn a_damaged_block_in_a_range_fails_in_every_query() {
+    let l = many();
+    let (from, to) = (10, range_of(&l, 10, false));
+    let bad = (from + to) / 2;
+    let (mut r, _) = spy_reader(&with_bad_crc(&l, bad), six_batches());
+    for query in 0..3 {
+        let got = read_range(&mut r, &l, from, to);
+        assert_eq!(
+            got.data,
+            l.data[l.blocks[from].2..l.blocks[bad].2],
+            "query {query}"
+        );
+        assert_eq!(got.error, Some(io::ErrorKind::InvalidData), "query {query}");
+    }
 }
 
 fn assert_no_source_use(log: &Log, mark: usize, what: &str) {

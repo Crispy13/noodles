@@ -527,6 +527,15 @@
   * bam-par/block_stream: the per-thread buffer pool keeps at most 4 idle streams
     (was 32) and releases spill buffers larger than 1 MiB.
 
+  * bam-par/bgzf: `bgzf::Reader` keeps up to 4 MiB of the blocks of the latest region query, and
+    the next query uses those that it needs again, instead of reading and inflating them once more.
+    Queries of nearby regions, such as the targets of a panel, mostly read the same blocks. 300
+    regions of 200 bp, one every 2 kb, take 76% less time with `io::Reader` (`Reader::new` and
+    `Reader::from_bgzf`) and 61% less with `io::IndexedReader`; `io::Reader` also takes 7-11% less
+    on random regions of 1 kb and 100 kb (`BENCHMARKS.md`, Queries of nearby regions use blocks
+    again). Only ranges of up to 64 KiB of compressed data per read-ahead batch are kept.
+    `Reader::get_mut` drops the kept blocks at the next seek.
+
 ### Deprecated
 
   * bam-par: `ParallelReader::bam_records` (use `records`), `ParallelBamRecords::next_into`

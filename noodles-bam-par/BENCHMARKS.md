@@ -45,6 +45,7 @@ commit `5fe581b32` has them.
   - [`ParallelWriter` compresses each batch on one pool thread](#parallelwriter-compresses-each-batch-on-one-pool-thread)
   - [`bgzf::Reader` keeps about 256 KiB in flight per pool thread](#bgzfreader-keeps-about-256-kib-in-flight-per-pool-thread)
   - [A query that starts in the loaded block stops at its own end](#a-query-that-starts-in-the-loaded-block-stops-at-its-own-end)
+  - [Queries of nearby regions use blocks again](#queries-of-nearby-regions-use-blocks-again)
 
 ## How benchmarks are run and compared
 
@@ -807,15 +808,16 @@ every column).
 |---|---:|---:|---:|---:|
 | Whole file, `records()` | 1202.0 / 1199.9 / 1197.3 / 1195.7 | 268.0 / 275.6 / 271.6 / 270.5 | 286.4 / 283.5 / 302.0 / 291.3 | 285.5 / 289.4 / 286.6 / 282.1 |
 | Whole file, `read_record()` | 1081.6 / 1084.7 / 1086.2 / 1084.9 | 182.5 / 172.6 / 178.0 / 180.7 | 192.7 / 198.7 / 199.0 / 198.5 | not measured |
-| 300 x 1 kbp, `query().records()` | 331.6 / 330.9 / 328.5 / 331.1 | 3471.5 / 3465.9 / 3464.3 / 3462.1 | 304.5 / 301.3 / 301.8 / 308.9 | 143.3 / 143.9 / 143.2 / 144.5 |
-| 100 x 100 kbp, `query().records()` | 348.1 / 355.7 / 349.7 / 347.4 | 1313.6 / 1310.9 / 1309.7 / 1308.5 | 205.2 / 206.2 / 206.4 / 207.6 | 155.0 / 158.8 / 156.8 / 156.7 |
+| 300 x 1 kbp, `query().records()` | 331.6 / 330.9 / 328.5 / 331.1 | 3471.5 / 3465.9 / 3464.3 / 3462.1 | 275.3 / 273.4 / 272.6 / 276.4 | 143.3 / 143.9 / 143.2 / 144.5 |
+| 100 x 100 kbp, `query().records()` | 348.1 / 355.7 / 349.7 / 347.4 | 1313.6 / 1310.9 / 1309.7 / 1308.5 | 195.1 / 194.1 / 196.6 / 200.8 | 155.0 / 158.8 / 156.8 / 156.7 |
 | 10 x 5 Mbp, `query().records()` | 707.8 / 722.7 / 709.7 / 707.9 | 361.0 / 361.1 / 360.1 / 360.1 | 268.2 / 275.3 / 268.5 / 269.1 | 269.8 / 272.2 / 267.4 / 269.4 |
 | 1 x 64 Mbp, `query().records()` | 1343.4 / 1341.3 / 1337.9 / 1340.7 | 491.2 / 489.0 / 487.8 / 487.6 | 472.2 / 470.2 / 477.5 / 474.5 | 487.6 / 493.4 / 482.6 / 483.8 |
-| 300 x 200 bp, one every 2 kbp, `query().records()` | 312.5 / 326.1 / 307.9 / 307.0 | 3832.1 / 3824.4 / 3822.0 / 3801.3 | 282.0 / 281.5 | 146.4 / 146.5 / 141.8 / 141.3 |
+| 300 x 200 bp, one every 2 kbp, `query().records()` | 312.5 / 326.1 / 307.9 / 307.0 | 3832.1 / 3824.4 / 3822.0 / 3801.3 | 69.5 / 70.6 / 66.5 / 69.2 | 56.7 / 60.3 / 55.9 / 56.1 |
 
-The last row is from `tmp/bench/runs/r23-rerun` (4 rounds), its `io::Reader` cell from
-`tmp/bench/runs/r23` (2 rounds; it was not flagged, so not rerun), the build of
-[A query that starts in the loaded block stops at its own end](#a-query-that-starts-in-the-loaded-block-stops-at-its-own-end).
+The stock cells of the last row are from `tmp/bench/runs/r23-rerun` (4 rounds). Its other cells, and
+the `io::Reader` cells of 300 x 1 kbp and 100 x 100 kbp, are from `tmp/bench/runs/r24-rerun`
+(4 rounds), the build of
+[Queries of nearby regions use blocks again](#queries-of-nearby-regions-use-blocks-again).
 
 `io::IndexedReader::query().read_record()` took 142.5 / 142.7 / 142.8 / 141.9,
 133.3 / 133.3 / 133.1 / 132.5, 212.2 / 211.4 / 211.7 / 210.9 and 375.2 / 373.3 / 374.2 / 372.9 ms on
@@ -1726,3 +1728,58 @@ and `par_records()` -2.1%, heavy `io::IndexedReader` -2.2% and `query().records(
 `write_bench` level 1 `write_record(bam::Record)` -2.8%; and the controls `ergo_bench` 1 x 64 Mbp
 light stock `MultithreadedReader` +3.4% and rust-htslib `fetch` + `read` +2.1%, and
 `fast_api_bench` whole file heavy stock 12 threads -2.3%.
+
+### Queries of nearby regions use blocks again
+
+An index bin covers at least 16 kb, so queries of nearby regions get the same chunk. Each of them
+read and inflated all of it again: `bgzf::Reader::seek` used only the one loaded block again. The
+reader now keeps up to 4 MiB of the blocks (compressed and inflated) of the latest region query. A
+seek to one of them uses it, and the next query releases those it does not need. Only short ranges
+are kept, up to 64 KiB of compressed data per read-ahead batch: 384 KiB on 12 threads. The records
+are the same.
+
+Before is `f2de728a8` (build `f2de728a8a6b`), after adds the change (build `f2de728a8a6b-dff284271`),
+both built by `benchmarks/bench_cycle.sh build` with 12 layouts, 12 threads, input
+`tmp/bench_data/chr20_slice.bam`. The source is the committed one; only Markdown files and
+`history.csv` changed after the build. Full run: `tmp/bench/runs/r24` (every program, 2 rounds in
+ABBA order; `history.csv` round `r24-2026-12-23`). Rerun of the 119 flagged rows:
+`tmp/bench/runs/r24-rerun` (4 rounds, stopped for a system restart and resumed the next day);
+outcomes in `tmp/r6/r24_compare2.txt`. Median ms, the 2 rounds of the full run, then the 4 of the
+rerun, with the change over the 6 rounds. These rows moved:
+
+| Row (`io_api_bench`, light work) | before | after | change |
+|---|---:|---:|---:|
+| 300 x 200 bp every 2 kbp, `io::Reader` `records()` | 281.2 / 292.0 / 292.6 / 294.1 / 279.3 / 273.8 | 67.4 / 67.3 / 69.5 / 70.6 / 66.5 / 69.2 | -76.0% |
+| 300 x 200 bp every 2 kbp, `io::IndexedReader` `records()` | 143.8 / 148.5 / 146.7 / 156.3 / 142.7 / 139.9 | 57.7 / 57.2 / 56.7 / 60.3 / 55.9 / 56.1 | -60.8% |
+| 300 x 200 bp every 2 kbp, `io::IndexedReader` `read_record()` | 143.8 / 143.9 / 145.5 / 155.7 / 143.1 / 140.2 | 56.0 / 56.5 / 56.3 / 59.6 / 55.5 / 56.5 | -60.9% |
+| 300 x 1 kbp random, `io::Reader` `records()` | 305.7 / 307.2 / 305.3 / 320.4 / 303.1 / 301.4 | 275.6 / 276.5 / 275.3 / 273.4 / 272.6 / 276.4 | -10.5% |
+| 100 x 100 kbp random, `io::Reader` `records()` | 212.1 / 214.6 / 211.3 / 217.3 / 212.3 / 205.8 | 199.1 / 204.1 / 195.1 / 194.1 / 196.6 / 200.8 | -6.6% |
+
+No `io::Reader` or `io::IndexedReader` row is confirmed slower. A quick check before the full run had
+`io::IndexedReader` `records()` 1.3% slower on 300 x 1 kbp random (144.5 to 146.4 ms, 9 pairs,
+`tmp/r6/r24_quick5.txt`); the full run has it at noise. Peak RSS of `io_api_bench` in that check, by
+section: 16.1 to 26.0 MiB (300 x 200 bp), 26.9 to 31.9 (300 x 1 kbp), 41.0 to 41.1 (100 x 100 kbp)
+and 59.7 to 62.2 (10 x 5 Mbp).
+
+Past the moved test, but slower without running the changed code. All are left unresolved: old and
+new execute the same instructions (within 0.12%, 3 runs each, `tmp/r6/r24_instr.txt`), and of the 6
+programs only `fast_api_bench` contains functions of the `bgzf` module, which these rows don't call.
+
+| Row | change |
+|---|---:|
+| `stream_bench` Pipe `StreamReader` (one of 6 runs at 558.3 ms, the others 295.9-341.6) | +10.0% |
+| `ergo_bench` whole file, heavy `bam_records().next_into()` | +4.3% |
+| `depth_cap_bench` B `par-sites` | +4.0% |
+| `multi_mid_bench` 2 BAMs, 50 kbp regions | +3.9% |
+| `fast_api_bench` 10 x 5 Mbp heavy `query().read_record()` | +3.7% |
+| `chunk_sweep` 10 x 5 Mbp, 128 KiB `pileup().for_each` | +3.3% |
+| `fast_api_bench` 100 x 100 kbp heavy `query().read_record()` | +3.2% |
+
+The pass was noisy. Also past the moved test, and not by this change: `batched_pileup_bench` A
+`par_pileup_windows` (N=500 bp) -3.0%, `chunk_sweep` 30 x 1 Mbp 128 KiB `par_depth` -3.4% and
+`pileup().for_each` -2.6%, the `csi_bench` rows 300 x 1 bp BAI -3.2% and noodles CSI -3.2% and 30 x
+1 Mbp noodles CSI -3.2%, `depth_cap_bench` deep V-uncapped `par-windows-500` -7.2%,
+`multi_mid_bench` 8 BAMs, 1 Mbp -3.2%, `write_bench` pipe level 1 `write_raw_record` -2.9%; and the
+controls `depth_cap_bench` `hts-batch-500` A +7.9% and B +3.7%, C `hts-persite` +2.5%,
+`stream_bench` stock File -4.8% and Pipe +5.1%, `write_bench` pipe level 1 rust-htslib +3.5%. The
+other rows did not move; `tmp/r6/r24_compare2.txt` lists the 22 unresolved ones.

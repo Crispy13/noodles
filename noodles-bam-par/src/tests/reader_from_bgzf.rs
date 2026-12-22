@@ -4,10 +4,13 @@
 //! come from the stock index, the records from a stock query, and the 128 KiB and 64 KiB below
 //! from the documented rules (`INLINE_SPAN_BYTES`, `INPUT_BUF_BYTES` in `src/bgzf.rs`).
 
-use super::cycle8_bgzf::{Ev, counting_pool, spy_reader};
+use super::cycle8_bgzf::{Ev, Log, counting_pool, spy, spy_reader};
 use super::cycle8_io::{Idx, bytes, header, index_of, regions, stock_query};
 use super::*;
-use crate::{bgzf as pbgzf, io::Reader as IoReader};
+use crate::{
+    bgzf as pbgzf,
+    io::{IndexedReader as IoIndexedReader, Reader as IoReader},
+};
 use csi::binning_index::{BinningIndex, index::reference_sequence::bin::Chunk};
 use std::sync::atomic::Ordering;
 
@@ -145,6 +148,62 @@ fn a_large_query_reads_no_further_than_its_last_chunk_and_the_input_buffer() {
 #[test]
 fn a_large_query_from_the_loaded_block_reads_no_further_than_its_last_chunk_and_the_input_buffer() {
     assert_reads_no_further_than_the_last_chunk("chr1:100001-1000000", true, true);
+}
+
+/// Adjacent regions of 1 kb. Several of them have the same chunk, as an index bin covers at least
+/// 16 kb (here most cover 128 kb).
+fn adjacent_regions() -> impl Iterator<Item = Region> {
+    (100..500).map(|i| {
+        let start = Position::try_from(i * 1_000 + 1).unwrap();
+        let end = Position::try_from((i + 1) * 1_000).unwrap();
+        Region::new("chr1", start..=end)
+    })
+}
+
+/// Checks that the source of `file_len` bytes was read about once, not once per region.
+fn assert_read_about_once(log: &Log, file_len: usize) {
+    let read: usize = log
+        .since(0)
+        .into_iter()
+        .map(|event| match event {
+            Ev::Read(_, n) => n,
+            Ev::Seek(_) => 0,
+        })
+        .sum();
+    assert!(
+        read <= 2 * file_len,
+        "read {read} bytes of a file of {file_len}"
+    );
+}
+
+#[test]
+fn adjacent_queries_of_a_reader_read_the_file_about_once() {
+    let header = header();
+    let (file, index) = even_bam(&header);
+    let (source, log) = spy(&file);
+    let mut reader = IoReader::new(source);
+    reader.read_header().unwrap();
+    for region in adjacent_regions() {
+        let query = reader.query(&header, &index, &region).unwrap();
+        let records: Vec<Record> = query.records().collect::<io::Result<_>>().unwrap();
+        assert!(!records.is_empty());
+    }
+    assert_read_about_once(&log, file.len());
+}
+
+#[test]
+fn adjacent_queries_of_an_indexed_reader_read_the_file_about_once() {
+    let header = header();
+    let (file, index) = even_bam(&header);
+    let (source, log) = spy(&file);
+    let mut reader = IoIndexedReader::new(source, index);
+    reader.read_header().unwrap();
+    for region in adjacent_regions() {
+        let query = reader.query(&header, &region).unwrap();
+        let records: Vec<Record> = query.records().collect::<io::Result<_>>().unwrap();
+        assert!(!records.is_empty());
+    }
+    assert_read_about_once(&log, file.len());
 }
 
 #[test]
