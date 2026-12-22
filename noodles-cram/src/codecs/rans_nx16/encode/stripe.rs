@@ -1,27 +1,32 @@
 use std::{io, num::NonZero};
 
-use crate::{
-    codecs::rans_nx16::Flags,
-    io::writer::num::{write_u8, write_uint7},
-};
+use crate::io::writer::num::{write_u8, write_uint7};
 
 const CHUNK_COUNT: NonZero<usize> = NonZero::new(4).unwrap();
 
-pub(super) fn encode(src: &[u8]) -> io::Result<Vec<u8>> {
+pub fn encode<F>(src: &[u8], dst: &mut Vec<u8>, mut f: F) -> io::Result<()>
+where
+    F: FnMut(&[u8]) -> io::Result<Vec<u8>>,
+{
     let uncompressed_sizes = build_uncompressed_sizes(src.len(), CHUNK_COUNT);
     let uncompressed_chunks = transpose(src, &uncompressed_sizes);
 
     let compressed_chunks: Vec<_> = uncompressed_chunks
         .into_iter()
-        .map(|chunk| super::encode(Flags::NO_SIZE, &chunk))
+        .map(|chunk| f(&chunk))
         .collect::<io::Result<_>>()?;
 
-    let mut dst = Vec::new();
-    write_chunk_count(&mut dst, CHUNK_COUNT)?;
-    write_compressed_sizes(&mut dst, &compressed_chunks)?;
-    dst.extend(compressed_chunks.into_iter().flatten());
+    write_chunk_count(dst, CHUNK_COUNT)?;
+    write_compressed_sizes(dst, &compressed_chunks)?;
 
-    Ok(dst)
+    let compressed_size = compressed_chunks.iter().map(|chunk| chunk.len()).sum();
+    dst.reserve(compressed_size);
+
+    for chunk in &compressed_chunks {
+        dst.extend(chunk);
+    }
+
+    Ok(())
 }
 
 // § 3.6 "Striped rANS Nx16" (2023-03-15): "The uncompressed data length may not necessary be an
@@ -41,13 +46,45 @@ fn build_uncompressed_sizes(len: usize, chunk_count: NonZero<usize>) -> Vec<usiz
 fn transpose(src: &[u8], chunk_sizes: &[usize]) -> Vec<Vec<u8>> {
     let mut chunks: Vec<_> = chunk_sizes.iter().map(|&len| vec![0; len]).collect();
 
-    for (i, chunk) in chunks.iter_mut().enumerate() {
-        for (j, d) in chunk.iter_mut().enumerate() {
-            *d = src[j * chunk_sizes.len() + i];
-        }
+    match chunks.as_mut_slice() {
+        [c0, c1, c2, c3] => transpose_4(src, [c0, c1, c2, c3]),
+        _ => transpose_generic(src, &mut chunks),
     }
 
     chunks
+}
+
+fn transpose_4(src: &[u8], chunks: [&mut [u8]; 4]) {
+    let (src_chunks, remainder) = src.as_chunks::<4>();
+    let [c0, c1, c2, c3] = chunks;
+
+    for (&[s0, s1, s2, s3], (((d0, d1), d2), d3)) in src_chunks.iter().zip(
+        c0.iter_mut()
+            .zip(c1.iter_mut())
+            .zip(c2.iter_mut())
+            .zip(c3.iter_mut()),
+    ) {
+        *d0 = s0;
+        *d1 = s1;
+        *d2 = s2;
+        *d3 = s3;
+    }
+
+    let i = src_chunks.len();
+
+    for (chunk, &s) in [c0, c1, c2, c3].into_iter().zip(remainder) {
+        chunk[i] = s;
+    }
+}
+
+fn transpose_generic(src: &[u8], chunks: &mut [Vec<u8>]) {
+    let n = chunks.len();
+
+    for (i, chunk) in chunks.iter_mut().enumerate() {
+        for (j, d) in chunk.iter_mut().enumerate() {
+            *d = src[j * n + i];
+        }
+    }
 }
 
 fn write_chunk_count(dst: &mut Vec<u8>, chunk_count: NonZero<usize>) -> io::Result<()> {
@@ -76,16 +113,16 @@ mod tests {
 
     #[test]
     fn test_encode() -> io::Result<()> {
-        let src = b"ndls";
-        let actual = encode(src)?;
+        let mut actual = Vec::new();
+        encode(b"noodles", &mut actual, |chunk| Ok(chunk.to_vec()))?;
 
         let expected = [
             0x04, // chunk count = 4
-            0x02, 0x02, 0x02, 0x02, // compressed sizes = [2, 2, 2, 2]
-            0x30, 0x6e, // chunks[0]
-            0x30, 0x64, // chunks[1]
-            0x30, 0x6c, // chunks[2]
-            0x30, 0x73, // chunks[3]
+            0x02, 0x02, 0x02, 0x01, // compressed sizes = [2, 2, 2, 1]
+            b'n', b'l', // chunks[0]
+            b'o', b'e', // chunks[1]
+            b'o', b's', // chunks[2]
+            b'd', // chunks[3]
         ];
 
         assert_eq!(actual, expected);
@@ -103,13 +140,20 @@ mod tests {
 
     #[test]
     fn test_transpose() {
-        let chunk_sizes = [5, 4, 4];
-        let src = b"aA1bB2cC3dD4e";
+        assert_eq!(
+            transpose(b"aA1bB2cC3dD4e", &[5, 4, 4]),
+            [Vec::from(b"abcde"), Vec::from(b"ABCD"), Vec::from(b"1234")]
+        );
 
         assert_eq!(
-            transpose(src, &chunk_sizes),
-            [Vec::from(b"abcde"), Vec::from(b"ABCD"), Vec::from(b"1234")]
-        )
+            transpose(b"aA1!bB2", &[2, 2, 2, 1]),
+            [
+                Vec::from(b"ab"),
+                Vec::from(b"AB"),
+                Vec::from(b"12"),
+                Vec::from(b"!")
+            ]
+        );
     }
 
     #[test]

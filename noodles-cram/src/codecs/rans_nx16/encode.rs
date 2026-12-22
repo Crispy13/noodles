@@ -2,13 +2,15 @@ pub mod bit_pack;
 mod order_0;
 mod order_1;
 mod rle;
-mod stripe;
+pub mod stripe;
+mod symbol;
 
 use std::{
     borrow::Cow,
     io::{self, Write},
 };
 
+use self::symbol::Symbol;
 use super::{ALPHABET_SIZE, Flags};
 use crate::io::writer::num::{write_u8, write_u32_le, write_uint7};
 
@@ -25,8 +27,7 @@ pub fn encode(mut flags: Flags, src: &[u8]) -> io::Result<Vec<u8>> {
     let state_count = flags.state_count();
 
     if flags.is_striped() {
-        let buf = stripe::encode(&src)?;
-        dst.extend(&buf);
+        stripe::encode(&src, &mut dst, |chunk| encode(Flags::NO_SIZE, chunk))?;
         return Ok(dst);
     }
 
@@ -70,11 +71,16 @@ pub fn encode(mut flags: Flags, src: &[u8]) -> io::Result<Vec<u8>> {
     } else if flags.order() == 0 {
         let ctx = order_0::build_context(&src);
         order_0::write_context(&mut dst, &ctx)?;
-        order_0::encode(&src, &ctx, state_count, &mut dst)?;
+
+        if flags.contains(Flags::N32) {
+            order_0::encode::<32>(&src, &ctx, &mut dst)?
+        } else {
+            order_0::encode::<4>(&src, &ctx, &mut dst)?
+        }
+    } else if flags.contains(Flags::N32) {
+        order_1::encode::<32>(&src, &mut dst)?;
     } else {
-        let ctx = order_1::build_context(&src, state_count);
-        order_1::write_context(&mut dst, &ctx)?;
-        order_1::encode(&src, &ctx, state_count, &mut dst)?;
+        order_1::encode::<4>(&src, &mut dst)?;
     }
 
     Ok(dst)
@@ -132,23 +138,28 @@ fn write_alphabet(dst: &mut Vec<u8>, alphabet: &[bool; ALPHABET_SIZE]) -> io::Re
     Ok(())
 }
 
-fn state_step(s: u32, f: u32, g: u32, bits: u32) -> u32 {
-    let (q, r) = (s / f, s % f);
-    (q << bits) + r + g
-}
+fn states_renormalize(
+    states: &mut [u32; 4],
+    upper_bounds: [u32; 4],
+    dst: &mut [[u8; 2]; 4],
+) -> usize {
+    let mut i = 4;
 
-fn state_renormalize(mut s: u32, f: u32, bits: u32, dst: &mut Vec<u8>) -> u32 {
-    while s >= (1 << (31 - bits)) * f {
-        write_u16_be(dst, (s & 0xffff) as u16);
-        s >>= 16;
+    for (state, upper_bound) in states.iter_mut().rev().zip(upper_bounds.into_iter().rev()) {
+        dst[i - 1] = (*state as u16).to_le_bytes();
+        let n = usize::from(*state >= upper_bound);
+        *state >>= n * 16;
+        i -= n;
     }
 
-    s
+    4 - i
 }
 
-fn write_u16_be(dst: &mut Vec<u8>, n: u16) {
-    let buf = n.to_be_bytes();
-    dst.extend(buf);
+fn state_renormalize(mut s: u32, upper_bound: u32, dst: &mut [u8; 2]) -> (u32, usize) {
+    *dst = (s as u16).to_le_bytes();
+    let n = usize::from(s >= upper_bound);
+    s >>= n * 16;
+    (s, n)
 }
 
 #[cfg(test)]

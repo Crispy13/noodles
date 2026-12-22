@@ -34,7 +34,7 @@ pub fn decode(mut src: &[u8], dst: &mut [u8]) -> io::Result<()> {
         let dsts = [d0, d1, d2, d3];
 
         for ((state, i), d) in states.iter_mut().zip(&mut context_indices).zip(dsts) {
-            let ctx = &contexts[*i];
+            let ctx = contexts.get(*i).ok_or_else(invalid_context)?;
 
             let c = state_cumulative_frequency(*state);
             let sym = ctx.symbols[usize::from(c)];
@@ -56,7 +56,7 @@ pub fn decode(mut src: &[u8], dst: &mut [u8]) -> io::Result<()> {
     let mut i = context_indices[3];
 
     for d in chunk_4 {
-        let ctx = &contexts[i];
+        let ctx = contexts.get(i).ok_or_else(invalid_context)?;
 
         let c = state_cumulative_frequency(state);
         let sym = ctx.symbols[usize::from(c)];
@@ -91,13 +91,22 @@ fn read_contexts(src: &mut &[u8]) -> io::Result<([u16; ALPHABET_SIZE], Vec<Conte
             break;
         }
 
+        if sym <= prev_sym {
+            return Err(invalid_context());
+        }
+
         if sym - 1 == prev_sym {
             let len = read_u8(src)?;
 
-            for _ in 0..len {
-                read_context(src, sym, &mut context_map, &mut contexts)?;
-                sym += 1;
+            let end = sym
+                .checked_add(len)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid run length"))?;
+
+            for s in sym..end {
+                read_context(src, s, &mut context_map, &mut contexts)?;
             }
+
+            sym = end;
         }
 
         prev_sym = sym;
@@ -150,14 +159,26 @@ fn read_tables(src: &mut &[u8], symbols: &mut Symbols, entries: &mut Entries) ->
             break;
         }
 
+        if sym <= prev_sym {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid frequency table",
+            ));
+        }
+
         if sym - 1 == prev_sym {
             let len = read_u8(src)?;
 
-            for _ in 0..len {
+            let end = sym
+                .checked_add(len)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid run length"))?;
+
+            for s in sym..end {
                 let f = read_itf8_as(src)?;
-                fill_symbol(sym, f, &mut cumulative_frequency, symbols, entries)?;
-                sym += 1;
+                fill_symbol(s, f, &mut cumulative_frequency, symbols, entries)?;
             }
+
+            sym = end;
         }
 
         prev_sym = sym;
@@ -183,17 +204,11 @@ fn fill_symbol(
     symbols: &mut Symbols,
     entries: &mut Entries,
 ) -> io::Result<()> {
-    let start = *cumulative_frequency;
-
-    entries[usize::from(sym)] = Entry {
-        frequency,
-        cumulative_frequency: start as u16,
-    };
-
     if frequency == 0 {
         return Ok(());
     }
 
+    let start = *cumulative_frequency;
     let end = start + usize::from(frequency);
 
     if end > symbols.len() {
@@ -204,6 +219,11 @@ fn fill_symbol(
     }
 
     symbols[start..end].fill(sym);
+
+    entries[usize::from(sym)] = Entry {
+        frequency,
+        cumulative_frequency: start as u16,
+    };
 
     *cumulative_frequency = end;
 
@@ -238,6 +258,10 @@ fn states_renormalize_generic(states: &mut [u32; STATE_COUNT], src: &mut &[u8]) 
     }
 
     Ok(())
+}
+
+fn invalid_context() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid context")
 }
 
 #[cfg(test)]

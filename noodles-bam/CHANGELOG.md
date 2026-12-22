@@ -1,12 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.101.0 - 2026-12-17
 
 ### Fixed
+
+  * bam/io/reader/header/sam_header: Return unexpected EOF on truncation
+    ([#541]).
 
   * bam/record/data: Stop iterating over fields on error ([#515]).
 
 [#515]: https://github.com/zaeleus/noodles/issues/515
+[#541]: https://github.com/zaeleus/noodles/issues/541
 
 ## 0.100.0 - 2026-12-03
 

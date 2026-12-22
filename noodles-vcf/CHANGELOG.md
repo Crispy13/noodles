@@ -1,13 +1,31 @@
 # Changelog
 
-## Unreleased
+## 0.99.0 - 2026-12-17
+
+### Added
+
+  * vcf/header/parser/record/value/map/format/number: Parse VCF 4.5 numbers
+    ([#540]).
+
+    VCF 4.5 adds local allele (`LA`, `LR`, and `LG`) and base modification
+    (`M`) FORMAT `Number` values. See _The Variant Call Format Specification:
+    VCFv4.5 and BCFv2.2_ (2026-02-25) § 1.4.4 "Individual format field format".
+
+[#540]: https://github.com/zaeleus/noodles/issues/540
 
 ### Fixed
 
   * vcf/io/writer/record/info/field/key: Relax validation for VCF < 4.3
     ([#532]).
 
+  * vcf/variant/record: Fix variant end calculation that uses INFO SVLEN for
+    VCF 4.5 ([#539])
+
+    This fixes an off-by-one error, filters for structural variants that span
+    the reference, and handles negative lengths.
+
 [#532]: https://github.com/zaeleus/noodles/issues/532
+[#539]: https://github.com/zaeleus/noodles/issues/539
 
 ## 0.98.0 - 2026-12-03
 

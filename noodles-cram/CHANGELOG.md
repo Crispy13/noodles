@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.105.0 - 2026-12-17
 
 ### Changed
 
@@ -31,6 +31,12 @@
   * cram/codecs/fqzcomp/parameters: Validate run lengths and values in array
     reader ([#504]).
 
+  * cram/codecs/rans_4x8/encode/order_1: Replace usages of `IntoIterator for
+    &Box<[T; N]>` ([#543]).
+
+    This was stabilized in Rust 1.99.0, but noodles' current minimum supported
+    Rust version (MSRV) is 1.91.0.
+
   * cram/codecs/rans_nx16/decode/stripe: Validate decoded chunk sizes.
 
   * cram/codecs/rans_nx16/encode/order_1: Fix interleaving states ([#452]).
@@ -44,12 +50,22 @@
   * cram/io/reader/container/slice: Check if external reference is required for
     multi-reference slices ([#529]).
 
+  * cram/io/writer/builder: Enable CRAM 3.1 when using fqzcomp ([#481]).
+
+  * cram/io/writer/builder: Check default encoder for CRAM 3.1 codecs.
+
+  * cram/record: Return empty quality scores if there are no scores to resolve
+    ([#474]).
+
 [#452]: https://github.com/zaeleus/noodles/issues/452
+[#474]: https://github.com/zaeleus/noodles/issues/474
+[#481]: https://github.com/zaeleus/noodles/issues/481
 [#492]: https://github.com/zaeleus/noodles/issues/492
 [#498]: https://github.com/zaeleus/noodles/issues/498
 [#500]: https://github.com/zaeleus/noodles/issues/500
 [#504]: https://github.com/zaeleus/noodles/issues/504
 [#529]: https://github.com/zaeleus/noodles/issues/529
+[#543]: https://github.com/zaeleus/noodles/issues/543
 
 ## 0.104.0 - 2026-12-03
 

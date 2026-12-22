@@ -1,14 +1,18 @@
-use std::io::{self, Write};
+use std::{
+    io::{self, Write},
+    num::NonZero,
+};
 
-use crate::io::writer::num::write_u8;
+const BUF_SIZE: usize = 64;
 
 #[derive(Debug)]
 pub struct Encoder {
     range: u32,
-    low: u32,
-    carry: bool,
-    cache: u32,
+    low: u64,
+    cache: u8,
     ff_num: u32,
+    buf: [u8; BUF_SIZE],
+    pos: usize,
 }
 
 impl Encoder {
@@ -17,16 +21,13 @@ impl Encoder {
         writer: &mut W,
         sym_low: u32,
         sym_freq: u32,
-        tot_freq: u32,
+        tot_freq: NonZero<u32>,
     ) -> io::Result<()>
     where
         W: Write,
     {
         self.range /= tot_freq;
-
-        let (low, did_overflow) = self.low.overflowing_add(sym_low * self.range);
-        self.low = low;
-        self.carry |= did_overflow;
+        self.low += u64::from(sym_low * self.range);
 
         self.range *= sym_freq;
 
@@ -42,32 +43,28 @@ impl Encoder {
     where
         W: Write,
     {
-        if self.low < 0xff000000 || self.carry {
-            if !self.carry {
-                let b = (self.cache & 0xff) as u8;
-                write_u8(writer, b)?;
+        let low = self.low as u32;
+        let carry = (self.low >> 32) as u8;
+
+        if low < 0xff000000 || carry != 0 {
+            let b = self.cache.wrapping_add(carry);
+            self.write_u8(writer, b)?;
+
+            if self.ff_num > 0 {
+                let b = carry.wrapping_sub(1);
 
                 while self.ff_num > 0 {
-                    write_u8(writer, 0xff)?;
-                    self.ff_num -= 1;
-                }
-            } else {
-                let b = ((self.cache + 1) & 0xff) as u8;
-                write_u8(writer, b)?;
-
-                while self.ff_num > 0 {
-                    write_u8(writer, 0x00)?;
+                    self.write_u8(writer, b)?;
                     self.ff_num -= 1;
                 }
             }
 
-            self.cache = self.low >> 24;
-            self.carry = false;
+            self.cache = (low >> 24) as u8;
         } else {
             self.ff_num += 1;
         }
 
-        self.low <<= 8;
+        self.low = u64::from(low << 8);
 
         Ok(())
     }
@@ -80,6 +77,26 @@ impl Encoder {
             self.shift_low(writer)?;
         }
 
+        if self.pos > 0 {
+            writer.write_all(&self.buf[..self.pos])?;
+            self.pos = 0;
+        }
+
+        Ok(())
+    }
+
+    fn write_u8<W>(&mut self, writer: &mut W, b: u8) -> io::Result<()>
+    where
+        W: Write,
+    {
+        if self.pos == BUF_SIZE {
+            writer.write_all(&self.buf)?;
+            self.pos = 0;
+        }
+
+        self.buf[self.pos] = b;
+        self.pos += 1;
+
         Ok(())
     }
 }
@@ -89,9 +106,10 @@ impl Default for Encoder {
         Self {
             range: u32::MAX,
             low: 0,
-            carry: false,
             cache: 0,
             ff_num: 0,
+            buf: [0; BUF_SIZE],
+            pos: 0,
         }
     }
 }

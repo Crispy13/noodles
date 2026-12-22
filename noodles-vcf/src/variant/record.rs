@@ -60,49 +60,54 @@ pub trait Record {
     /// For VCF < 4.5, this returns the value of the `END` INFO field, if available; otherwise, the
     /// [variant start position] and [number of reference bases].
     ///
-    /// For VCF >= 4.5, the end position is calculated using the [variant start position] and the
-    /// maximum value of one of the following:
+    /// For VCF >= 4.5, the end position is the maximum of the following calculated from
+    /// [variant start position]:
     ///
-    ///  1. the [number of reference bases],
-    ///  2. the maximum `SVLEN` INFO field value,
-    ///  3. the maximum `LEN` samples field value, or
-    ///  4. position 1.
+    ///  1. the last base of the [reference bases] (`POS + len(REF) - 1`),
+    ///  2. the end position from the maximum `SVLEN` INFO field value (`POS + |SVLEN|`) for
+    ///     structural variants that span the reference (`DEL`, `DUP`, `INV`, and `CNV`), or
+    ///  3. the end position from the maximum `LEN` samples field value (`POS + LEN - 1`).
     ///
     /// This position is 1-based, inclusive.
     ///
     /// [variant start position]: `Self::variant_start`
-    /// [number of reference bases]: `ReferenceBases::len`
+    /// [reference bases]: `Self::reference_bases`
     fn variant_end(&self, header: &Header) -> io::Result<Position> {
         const VCF_4_5: FileFormat = FileFormat::new(4, 5);
 
-        let reference_bases = self.reference_bases();
-
-        let len = if header.file_format() < VCF_4_5 {
+        if header.file_format() < VCF_4_5 {
             if let Some(position) = info_end(header, &self.info()).transpose()? {
                 return Ok(position);
-            } else {
-                reference_bases_len(reference_bases.as_ref())?
-            }
-        } else {
-            let mut max_len = reference_bases_len(reference_bases.as_ref())?;
-
-            if let Some(Some(len)) = info_max_sv_len(header, &self.info()).transpose()? {
-                max_len = max_len.max(len);
             }
 
-            let samples = self.samples()?;
-            if let Some(Some(len)) = samples_max_len(header, &samples).transpose()? {
-                max_len = max_len.max(len);
-            }
-
-            max_len
-        };
+            let reference_bases = self.reference_bases();
+            let len = reference_bases_len(reference_bases.as_ref())?;
+            let start = self.variant_start().transpose()?.unwrap_or(Position::MIN);
+            return resolve_end(start, len);
+        }
 
         let start = self.variant_start().transpose()?.unwrap_or(Position::MIN);
+        let reference_bases = self.reference_bases();
+        let len = reference_bases_len(reference_bases.as_ref())?;
+        let mut end = resolve_end(start, len)?;
 
-        start
-            .checked_add(len - 1)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "position overflow"))
+        if let Some(Some(len)) =
+            info_max_sv_len(header, &self.alternate_bases(), &self.info()).transpose()?
+        {
+            let sv_end = start
+                .checked_add(len)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "position overflow"))?;
+
+            end = end.max(sv_end);
+        }
+
+        let samples = self.samples()?;
+
+        if let Some(Some(len)) = samples_max_len(header, &samples).transpose()? {
+            end = end.max(resolve_end(start, len)?);
+        }
+
+        Ok(end)
     }
 }
 
@@ -146,8 +151,13 @@ where
     }
 }
 
-fn info_max_sv_len<I>(header: &Header, info: &I) -> Option<io::Result<Option<usize>>>
+fn info_max_sv_len<A, I>(
+    header: &Header,
+    alternate_bases: &A,
+    info: &I,
+) -> Option<io::Result<Option<usize>>>
 where
+    A: AlternateBases,
     I: Info,
 {
     use self::info::field::{Value, key, value::Array};
@@ -161,24 +171,39 @@ where
 
     match value {
         Value::Array(Array::Integer(values)) => {
-            for result in values.iter() {
-                match result {
-                    Ok(Some(n)) => {
-                        let len = match usize::try_from(n) {
-                            Ok(len) => len,
-                            Err(_) => {
-                                return Some(Err(io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    "invalid INFO SVLEN value",
-                                )));
-                            }
-                        };
-
-                        max_len = max_len.map(|n| n.max(len)).or(Some(len));
-                    }
-                    Ok(None) => {}
+            for (alt_result, sv_len_result) in alternate_bases.iter().zip(values.iter()) {
+                let alt = match alt_result {
+                    Ok(alt) => alt,
                     Err(e) => return Some(Err(e)),
-                }
+                };
+
+                let sv_len = match sv_len_result {
+                    Ok(sv_len) => sv_len,
+                    Err(e) => return Some(Err(e)),
+                };
+
+                let (Some(alt), Some(n)) = (alt, sv_len) else {
+                    continue;
+                };
+
+                let Some("DEL" | "DUP" | "INV" | "CNV") = parse_symbolic_allele_type(alt) else {
+                    continue;
+                };
+
+                // § 3 "INFO keys used for structural variants" (2026-02-25): "For backwards
+                // compatibility, the absolute value of SVLEN should be taken and a negative SVLEN
+                // should be treated as positive values."
+                let len = match usize::try_from(n.unsigned_abs()) {
+                    Ok(len) => len,
+                    Err(_) => {
+                        return Some(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid INFO SVLEN value",
+                        )));
+                    }
+                };
+
+                max_len = max_len.map(|n| n.max(len)).or(Some(len));
             }
         }
         _ => {
@@ -190,6 +215,19 @@ where
     }
 
     Some(Ok(max_len))
+}
+
+fn parse_symbolic_allele_type(s: &str) -> Option<&str> {
+    const PREFIX: char = '<';
+    const SUFFIX: char = '>';
+    const SEPARATOR: char = ':';
+
+    let id = s
+        .strip_prefix(PREFIX)
+        .and_then(|t| t.strip_suffix(SUFFIX))?;
+    let ty = id.split_once(SEPARATOR).map_or(id, |(ty, _)| ty);
+
+    if ty.is_empty() { None } else { Some(ty) }
 }
 
 fn samples_max_len<S>(header: &Header, samples: &S) -> Option<io::Result<Option<usize>>>
@@ -236,6 +274,12 @@ where
     }
 
     Some(Ok(max_len))
+}
+
+fn resolve_end(start: Position, len: usize) -> io::Result<Position> {
+    start
+        .checked_add(len.saturating_sub(1))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "position overflow"))
 }
 
 #[cfg(test)]
@@ -328,6 +372,15 @@ mod tests {
 
         let record = RecordBuf::builder()
             .set_reference_bases("ACGT")
+            .set_alternate_bases(
+                [
+                    Some(String::from("C")),
+                    Some(String::from("<DEL>")),
+                    Some(String::from("<CNV:TR>")),
+                ]
+                .into_iter()
+                .collect(),
+            )
             .set_info(
                 [(
                     String::from(key::SV_LENGTHS),
@@ -345,7 +398,67 @@ mod tests {
 
         assert_eq!(
             Record::variant_end(&record, &Header::builder().set_file_format(VCF_4_5).build())?,
-            Position::try_from(8)?
+            Position::try_from(9)?
+        );
+
+        // § 5.3 "Encoding Structural Variants" (2026-02-25)
+        let record = RecordBuf::builder()
+            .set_variant_start(Position::try_from(2)?)
+            .set_reference_bases("T")
+            .set_alternate_bases([Some(String::from("<DEL>"))].into_iter().collect())
+            .set_info(
+                [(
+                    String::from(key::SV_LENGTHS),
+                    Some(Value::from(vec![Some(2)])),
+                )]
+                .into_iter()
+                .collect(),
+            )
+            .build();
+
+        assert_eq!(
+            Record::variant_end(&record, &Header::builder().set_file_format(VCF_4_5).build())?,
+            Position::try_from(4)?
+        );
+
+        // § 5.3 "Encoding Structural Variants" (2026-02-25)
+        let record = RecordBuf::builder()
+            .set_variant_start(Position::try_from(14)?)
+            .set_reference_bases("T")
+            .set_alternate_bases([Some(String::from("<INS>"))].into_iter().collect())
+            .set_info(
+                [(
+                    String::from(key::SV_LENGTHS),
+                    Some(Value::from(vec![Some(100)])),
+                )]
+                .into_iter()
+                .collect(),
+            )
+            .build();
+
+        assert_eq!(
+            Record::variant_end(&record, &Header::builder().set_file_format(VCF_4_5).build())?,
+            Position::try_from(14)?
+        );
+
+        // negative SVLEN
+        let record = RecordBuf::builder()
+            .set_variant_start(Position::try_from(2)?)
+            .set_reference_bases("T")
+            .set_alternate_bases([Some(String::from("<DEL>"))].into_iter().collect())
+            .set_info(
+                [(
+                    String::from(key::SV_LENGTHS),
+                    Some(Value::from(vec![Some(-2)])),
+                )]
+                .into_iter()
+                .collect(),
+            )
+            .build();
+
+        assert_eq!(
+            Record::variant_end(&record, &Header::builder().set_file_format(VCF_4_5).build())?,
+            Position::try_from(4)?
         );
 
         Ok(())
@@ -377,5 +490,18 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    #[test]
+    fn test_parse_symbolic_allele_type() {
+        assert_eq!(parse_symbolic_allele_type("<DEL>"), Some("DEL"));
+        assert_eq!(parse_symbolic_allele_type("<DEL:ME>"), Some("DEL"));
+        assert_eq!(parse_symbolic_allele_type("<*>"), Some("*"));
+
+        assert!(parse_symbolic_allele_type("").is_none());
+        assert!(parse_symbolic_allele_type("<>").is_none());
+        assert!(parse_symbolic_allele_type("<:ME>").is_none());
+        assert!(parse_symbolic_allele_type("C").is_none());
+        assert!(parse_symbolic_allele_type("C[1:1[").is_none());
     }
 }

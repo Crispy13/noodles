@@ -1,110 +1,169 @@
-use std::io;
+use std::{array, io};
 
-use super::{order_0, state_renormalize, state_step, write_alphabet, write_states};
+use super::{Symbol, order_0, state_renormalize, states_renormalize, write_alphabet, write_states};
 use crate::{
     codecs::rans_nx16::{ALPHABET_SIZE, LOWER_BOUND},
     io::writer::num::{write_u8, write_uint7},
 };
 
 const CONTEXT_SIZE: usize = 2;
-const NORMALIZATION_BITS: u32 = 12;
 const NUL: u8 = 0x00;
 
-type Frequencies = [[u32; ALPHABET_SIZE]; ALPHABET_SIZE];
-
-pub(super) struct Context {
-    alphabet: [bool; ALPHABET_SIZE],
-    frequencies: Frequencies,
-}
-
-pub(super) fn build_context(src: &[u8], state_count: usize) -> Context {
+pub fn encode<const N: usize>(src: &[u8], dst: &mut Vec<u8>) -> io::Result<()> {
     let alphabet = build_alphabet(src);
-    let frequencies = build_frequencies(src, state_count);
-    let normalized_frequencies = normalize_frequencies(&frequencies);
+    let (context_map, symbol_count) = build_context_map(&alphabet);
 
-    Context {
-        alphabet,
-        frequencies: normalized_frequencies,
-    }
-}
+    let stride = symbol_count.next_power_of_two();
+    let shift = stride.trailing_zeros();
 
-pub(super) fn write_context(dst: &mut Vec<u8>, ctx: &Context) -> io::Result<()> {
+    let raw_frequencies = build_raw_frequencies::<N>(src, &context_map, symbol_count, stride);
+    let mut symbols = vec![Symbol::default(); symbol_count * stride];
+
     // bits = 12, no compression (0)
     write_u8(dst, 12 << 4)?;
-    write_alphabet(dst, &ctx.alphabet)?;
-    write_frequencies(dst, &ctx.alphabet, &ctx.frequencies)?;
-    Ok(())
-}
+    write_alphabet(dst, &alphabet)?;
+    write_frequencies(dst, &raw_frequencies, symbol_count, stride, &mut symbols)?;
 
-pub fn encode(src: &[u8], ctx: &Context, state_count: usize, dst: &mut Vec<u8>) -> io::Result<()> {
-    let frequencies = &ctx.frequencies;
-    let cumulative_frequencies = build_cumulative_frequencies(frequencies);
+    let max_len = src.len();
+    let mut buf = vec![[0; 2]; max_len];
+    let mut start = max_len;
 
-    let mut buf = Vec::new();
-    let mut states = vec![LOWER_BOUND; state_count];
+    let mut states = [LOWER_BOUND; N];
 
-    let (chunks, remainder) = split_chunks(src, state_count);
+    let (chunks, remainder) = split_chunks::<N>(src);
 
     if !remainder.is_empty() {
         let state = states.last_mut().unwrap();
 
         for syms in remainder.windows(CONTEXT_SIZE).rev() {
-            let (i, j) = (usize::from(syms[0]), usize::from(syms[1]));
-            let (f, g) = (frequencies[i][j], cumulative_frequencies[i][j]);
-            *state = state_renormalize(*state, f, NORMALIZATION_BITS, &mut buf);
-            *state = state_step(*state, f, g, NORMALIZATION_BITS);
+            let i = usize::from(context_map[usize::from(syms[0])]);
+            let j = usize::from(context_map[usize::from(syms[1])]);
+            let symbol = &symbols[(i << shift) + j];
+            let (s, n) = state_renormalize(*state, symbol.upper_bound(), &mut buf[start - 1]);
+            *state = symbol.step(s);
+            start -= n;
         }
     }
 
-    let chunk_size = src.len() / state_count;
+    let chunk_size = src.len() / N;
 
-    for i in (1..chunk_size).rev() {
-        for (state, chunk) in states.iter_mut().rev().zip(chunks.iter().rev()) {
-            let (j, k) = (usize::from(chunk[i - 1]), usize::from(chunk[i]));
-            let (f, g) = (frequencies[j][k], cumulative_frequencies[j][k]);
-            *state = state_renormalize(*state, f, NORMALIZATION_BITS, &mut buf);
-            *state = state_step(*state, f, g, NORMALIZATION_BITS);
+    // SAFETY: Each chunk is nonempty because `src.len() >= N`.
+    let n = chunk_size - 1;
+    let mut next_syms = chunks.map(|chunk| usize::from(context_map[usize::from(chunk[n])]));
+    let chunks = chunks.map(|chunk| &chunk[..n]);
+
+    let (state_chunks, _) = states.as_chunks_mut::<4>();
+    let (src_chunks, _) = chunks.as_chunks::<4>();
+    let (next_sym_chunks, _) = next_syms.as_chunks_mut::<4>();
+
+    for i in (0..n).rev() {
+        for ((state_chunk, src_chunk), next_sym_chunk) in state_chunks
+            .iter_mut()
+            .zip(src_chunks)
+            .zip(next_sym_chunks.iter_mut())
+            .rev()
+        {
+            let curr_syms = src_chunk.map(|chunk| usize::from(context_map[usize::from(chunk[i])]));
+
+            let syms = [
+                &symbols[(curr_syms[0] << shift) + next_sym_chunk[0]],
+                &symbols[(curr_syms[1] << shift) + next_sym_chunk[1]],
+                &symbols[(curr_syms[2] << shift) + next_sym_chunk[2]],
+                &symbols[(curr_syms[3] << shift) + next_sym_chunk[3]],
+            ];
+
+            // SAFETY: `start >= 4`.
+            let chunk_dst = buf[..start].last_chunk_mut().unwrap();
+            start -= states_renormalize(state_chunk, syms.map(|s| s.upper_bound()), chunk_dst);
+
+            for (state, sym) in state_chunk.iter_mut().zip(syms) {
+                *state = sym.step(*state);
+            }
+
+            *next_sym_chunk = curr_syms;
         }
     }
 
-    for (state, chunk) in states.iter_mut().rev().zip(chunks.iter().rev()) {
-        let (i, j) = (usize::from(NUL), usize::from(chunk[0]));
-        let (f, g) = (frequencies[i][j], cumulative_frequencies[i][j]);
-        *state = state_renormalize(*state, f, NORMALIZATION_BITS, &mut buf);
-        *state = state_step(*state, f, g, NORMALIZATION_BITS);
+    for (state_chunk, next_sym_chunk) in state_chunks.iter_mut().zip(next_sym_chunks.iter()).rev() {
+        let syms = next_sym_chunk.map(|sym| &symbols[sym]);
+
+        // SAFETY: `start >= 4`.
+        let chunk_dst = buf[..start].last_chunk_mut().unwrap();
+        start -= states_renormalize(state_chunk, syms.map(|s| s.upper_bound()), chunk_dst);
+
+        for (state, sym) in state_chunk.iter_mut().zip(syms) {
+            *state = sym.step(*state);
+        }
     }
 
+    let data = buf[start..].as_flattened();
+    dst.reserve(N * size_of::<u32>() + data.len());
     write_states(dst, &states)?;
-    dst.extend(buf.iter().rev());
+    dst.extend(data);
 
     Ok(())
 }
 
+fn build_context_map(alphabet: &[bool; ALPHABET_SIZE]) -> ([u8; ALPHABET_SIZE], usize) {
+    let mut context_map = [0; ALPHABET_SIZE];
+    let mut count = 0;
+
+    for (sym, &a) in alphabet.iter().enumerate() {
+        if a {
+            // SAFETY: `count < ALPHABET_SIZE`.
+            context_map[sym] = count as u8;
+            count += 1;
+        }
+    }
+
+    (context_map, count)
+}
+
 fn write_frequencies(
     dst: &mut Vec<u8>,
-    alphabet: &[bool; ALPHABET_SIZE],
-    frequencies: &Frequencies,
+    raw_frequencies: &[u32],
+    symbol_count: usize,
+    stride: usize,
+    symbols: &mut [Symbol],
 ) -> io::Result<()> {
-    for (_, fs) in alphabet.iter().zip(frequencies).filter(|(a, _)| **a) {
-        let mut iter = alphabet.iter().zip(fs).filter(|(b, _)| **b).peekable();
+    let mut buf = [0; ALPHABET_SIZE];
+    let frequencies = &mut buf[..symbol_count];
 
-        while let Some((_, &f)) = iter.next() {
-            write_uint7(dst, f)?;
+    for (fs, syms) in raw_frequencies
+        .chunks_exact(stride)
+        .zip(symbols.chunks_exact_mut(stride))
+    {
+        order_0::normalize_frequencies_into(&fs[..symbol_count], frequencies);
+        write_context_frequencies(dst, frequencies)?;
+        order_0::build_symbols(frequencies, &mut syms[..symbol_count]);
+    }
 
-            if f == 0 {
-                let mut len = 0;
+    Ok(())
+}
 
-                while let Some((_, g)) = iter.peek()
-                    && **g == 0
-                {
-                    len += 1;
-                    iter.next();
-                }
+fn write_context_frequencies(dst: &mut Vec<u8>, frequencies: &[u16]) -> io::Result<()> {
+    let mut i = 0;
 
-                let n = u8::try_from(len)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-                write_u8(dst, n)?;
-            }
+    while i < frequencies.len() {
+        let f = frequencies[i];
+
+        if f == 0 {
+            let start = i + 1;
+
+            let len = frequencies[start..]
+                .iter()
+                .position(|&g| g != 0)
+                .unwrap_or(frequencies.len() - start);
+
+            write_u8(dst, 0)?;
+
+            // SAFETY: `len < ALPHABET_SIZE`.
+            write_u8(dst, len as u8)?;
+
+            i = start + len;
+        } else {
+            write_uint7(dst, u32::from(f))?;
+            i += 1;
         }
     }
 
@@ -123,52 +182,62 @@ fn build_alphabet(src: &[u8]) -> [bool; ALPHABET_SIZE] {
     alphabet
 }
 
-fn build_frequencies(src: &[u8], state_count: usize) -> [[u32; ALPHABET_SIZE]; ALPHABET_SIZE] {
-    let mut frequencies = [[0; ALPHABET_SIZE]; ALPHABET_SIZE];
+fn build_raw_frequencies<const N: usize>(
+    src: &[u8],
+    context_map: &[u8; ALPHABET_SIZE],
+    symbol_count: usize,
+    stride: usize,
+) -> Vec<u32> {
+    const STRIPE_COUNT: usize = 2;
 
-    let chunk_size = src.len() / state_count;
+    let len = symbol_count * stride;
+    let shift = stride.trailing_zeros();
 
-    for chunk in src.chunks_exact(chunk_size).take(state_count) {
-        let (i, j) = (usize::from(NUL), usize::from(chunk[0]));
-        frequencies[i][j] += 1;
+    let mut frequencies = vec![0; len];
+    let mut frequencies_buf = vec![0; len];
+
+    let chunk_size = src.len() / N;
+
+    for k in 0..N {
+        let j = usize::from(context_map[usize::from(src[k * chunk_size])]);
+        frequencies[j] += 1;
     }
 
-    for syms in src.windows(CONTEXT_SIZE) {
-        let (i, j) = (usize::from(syms[0]), usize::from(syms[1]));
-        frequencies[i][j] += 1;
+    if let Some((&b0, rest)) = src.split_first() {
+        let mut i = usize::from(context_map[usize::from(b0)]);
+        let (pairs, remainder) = rest.as_chunks::<STRIPE_COUNT>();
+
+        for &[b1, b2] in pairs {
+            let j = usize::from(context_map[usize::from(b1)]);
+            let k = usize::from(context_map[usize::from(b2)]);
+
+            frequencies[(i << shift) + j] += 1;
+            frequencies_buf[(j << shift) + k] += 1;
+
+            i = k;
+        }
+
+        if let &[b] = remainder {
+            let j = usize::from(context_map[usize::from(b)]);
+            frequencies[(i << shift) + j] += 1;
+        }
+
+        for (d, s) in frequencies.iter_mut().zip(&frequencies_buf) {
+            *d += *s;
+        }
     }
 
     frequencies
 }
 
-fn normalize_frequencies(raw_frequencies: &[[u32; ALPHABET_SIZE]; ALPHABET_SIZE]) -> Frequencies {
-    let mut frequencies = [[0; ALPHABET_SIZE]; ALPHABET_SIZE];
-
-    for (f, g) in raw_frequencies.iter().zip(&mut frequencies) {
-        *g = order_0::normalize_frequencies(f);
-    }
-
-    frequencies
-}
-
-fn build_cumulative_frequencies(
-    frequencies: &Frequencies,
-) -> [[u32; ALPHABET_SIZE]; ALPHABET_SIZE] {
-    let mut cumulative_frequencies = [[0; ALPHABET_SIZE]; ALPHABET_SIZE];
-
-    for (f, g) in frequencies.iter().zip(&mut cumulative_frequencies) {
-        *g = order_0::build_cumulative_frequencies(f);
-    }
-
-    cumulative_frequencies
-}
-
-fn split_chunks(src: &[u8], state_count: usize) -> (Vec<&[u8]>, &[u8]) {
-    let (q, r) = (src.len() / state_count, src.len() % state_count);
-    let i = q * state_count;
+fn split_chunks<const N: usize>(src: &[u8]) -> ([&[u8]; N], &[u8]) {
+    let (q, r) = (src.len() / N, src.len() % N);
+    let i = q * N;
 
     // SAFETY: `i` <= `src.len()`.
-    let chunks = src[..i].chunks(q).collect();
+    let mut buf = &src[..i];
+
+    let chunks = array::from_fn(|_| buf.split_off(..q).unwrap());
     let remainder = if r > 0 { &src[i - 1..] } else { &[] };
 
     (chunks, remainder)
@@ -179,13 +248,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_build_context_map() {
+        let src = b"abracadabra";
+        let alphabet = build_alphabet(src);
+        let (context_map, symbol_count) = build_context_map(&alphabet);
+
+        assert_eq!(symbol_count, 6);
+        assert_eq!(context_map[usize::from(NUL)], 0);
+        assert_eq!(context_map[usize::from(b'a')], 1);
+        assert_eq!(context_map[usize::from(b'b')], 2);
+        assert_eq!(context_map[usize::from(b'c')], 3);
+        assert_eq!(context_map[usize::from(b'd')], 4);
+        assert_eq!(context_map[usize::from(b'r')], 5);
+    }
+
+    #[test]
     fn test_write_frequencies() -> io::Result<()> {
         let src = b"abra";
-        let frequencies = build_frequencies(src, 4);
         let alphabet = build_alphabet(src);
+        let (context_map, symbol_count) = build_context_map(&alphabet);
+        let stride = symbol_count.next_power_of_two();
+        let frequencies = build_raw_frequencies::<4>(src, &context_map, symbol_count, stride);
 
         let mut dst = Vec::new();
-        write_frequencies(&mut dst, &alphabet, &frequencies)?;
+
+        for fs in frequencies.chunks_exact(stride) {
+            let f: Vec<_> = fs[..symbol_count].iter().map(|&f| f as u16).collect();
+            write_context_frequencies(&mut dst, &f)?;
+        }
 
         let expected = [
             0x00, // frequencies[NUL][NUL] = 0
@@ -229,38 +319,55 @@ mod tests {
     }
 
     #[test]
-    fn test_build_frequencies() {
+    fn test_build_raw_frequencies() {
+        fn frequencies_get_mut<'a>(
+            frequencies: &'a mut [u32],
+            context_map: &[u8; ALPHABET_SIZE],
+            stride: usize,
+            i: u8,
+            j: u8,
+        ) -> &'a mut u32 {
+            &mut frequencies[usize::from(context_map[usize::from(i)]) * stride
+                + usize::from(context_map[usize::from(j)])]
+        }
+
         let src = b"abracadabra";
+        let alphabet = build_alphabet(src);
+        let (context_map, symbol_count) = build_context_map(&alphabet);
+        let stride = symbol_count.next_power_of_two();
 
-        let mut expected = [[0; ALPHABET_SIZE]; ALPHABET_SIZE];
-        expected[usize::from(NUL)][usize::from(b'a')] = 1;
-        expected[usize::from(NUL)][usize::from(b'c')] = 1;
-        expected[usize::from(NUL)][usize::from(b'd')] = 1;
-        expected[usize::from(NUL)][usize::from(b'r')] = 1;
-        expected[usize::from(b'a')][usize::from(b'b')] = 2;
-        expected[usize::from(b'a')][usize::from(b'c')] = 1;
-        expected[usize::from(b'a')][usize::from(b'd')] = 1;
-        expected[usize::from(b'b')][usize::from(b'r')] = 2;
-        expected[usize::from(b'c')][usize::from(b'a')] = 1;
-        expected[usize::from(b'd')][usize::from(b'a')] = 1;
-        expected[usize::from(b'r')][usize::from(b'a')] = 2;
+        let mut expected = vec![0; symbol_count * stride];
+        *frequencies_get_mut(&mut expected, &context_map, stride, NUL, b'a') = 1;
+        *frequencies_get_mut(&mut expected, &context_map, stride, NUL, b'c') = 1;
+        *frequencies_get_mut(&mut expected, &context_map, stride, NUL, b'd') = 1;
+        *frequencies_get_mut(&mut expected, &context_map, stride, NUL, b'r') = 1;
+        *frequencies_get_mut(&mut expected, &context_map, stride, b'a', b'b') = 2;
+        *frequencies_get_mut(&mut expected, &context_map, stride, b'a', b'c') = 1;
+        *frequencies_get_mut(&mut expected, &context_map, stride, b'a', b'd') = 1;
+        *frequencies_get_mut(&mut expected, &context_map, stride, b'b', b'r') = 2;
+        *frequencies_get_mut(&mut expected, &context_map, stride, b'c', b'a') = 1;
+        *frequencies_get_mut(&mut expected, &context_map, stride, b'd', b'a') = 1;
+        *frequencies_get_mut(&mut expected, &context_map, stride, b'r', b'a') = 2;
 
-        assert_eq!(build_frequencies(src, 4), expected);
+        assert_eq!(
+            build_raw_frequencies::<4>(src, &context_map, symbol_count, stride),
+            expected
+        );
     }
 
     #[test]
     fn test_split_chunks() {
         assert_eq!(
-            split_chunks(b"abracadabra", 4),
+            split_chunks::<4>(b"abracadabra"),
             (
-                vec![&b"ab"[..], &b"ra"[..], &b"ca"[..], &b"da"[..]],
+                [&b"ab"[..], &b"ra"[..], &b"ca"[..], &b"da"[..]],
                 &b"abra"[..]
             )
         );
 
         assert_eq!(
-            split_chunks(b"ndls", 2),
-            (vec![&b"nd"[..], &b"ls"[..]], &[][..])
+            split_chunks::<2>(b"ndls"),
+            ([&b"nd"[..], &b"ls"[..]], &[][..])
         );
     }
 }
