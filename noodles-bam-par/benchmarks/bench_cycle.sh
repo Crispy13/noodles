@@ -13,14 +13,14 @@
 #                                                    instructions:u of one row, old against new
 #   bench_cycle.sh list                              the programs and their arguments
 #
-# Every build is made in the same git worktree, target/bench_src, so that code that is the same
+# Every build is made in the same git worktree, tmp/bench/src, so that code that is the same
 # in two builds is compiled to the same machine code at the same place (see cmd_build). Each build
 # also links its timed programs in BENCH_LAYOUTS other function orders (layout<k>/), and every
 # timed run uses its own: round r runs the old build's layout 2g-1 and the new build's layout 2g,
 # g = r + the layout offset (0 for run, 2 for rerun), so each side is averaged over layouts.
-# Builds go to target/bench_bins/<id>/ with build.txt (commit, diff hash, toolchain, flags, lock
+# Builds go to tmp/bench/bins/<id>/ with build.txt (commit, diff hash, toolchain, flags, lock
 # hash); <id> is the short commit, plus `-d<hash>` for uncommitted changes. Runs go to
-# target/bench_runs/<round>/: <name>_<old|new>_<r>.{txt,tsv,perf}, warmup/<name>.{txt,tsv},
+# tmp/bench/runs/<round>/: <name>_<old|new>_<r>.{txt,tsv,perf}, warmup/<name>.{txt,tsv},
 # meta.json, fail.txt, log.txt.
 # A run is skipped when its .tsv already ends with `#exit`, so an interrupted round resumes, with
 # the same builds and settings (rounds, rows, layout offset, BENCH_THREADS; otherwise it stops).
@@ -39,11 +39,12 @@ set -euo pipefail
 
 ROOT="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
 REL="noodles-bam-par/benchmarks"
-BINS="$ROOT/target/bench_bins"
-RUNS="$ROOT/target/bench_runs"
+# What is kept goes to tmp/bench/; target/ holds only what cargo builds and can be deleted.
+BINS="$ROOT/tmp/bench/bins"
+RUNS="$ROOT/tmp/bench/runs"
 BUILD_TARGET="$ROOT/target/bench_build"
-SRC="$ROOT/target/bench_src"
-SRC_TAG="source dir: target/bench_src"
+SRC="$ROOT/tmp/bench/src"
+SRC_TAG="source dir: tmp/bench/src"
 LAYOUTS="${BENCH_LAYOUTS:-12}"
 LAYOUT_ARG="-Wl,--shuffle-sections=.text*="
 RUSTFLAGS_BENCH="-C llvm-args=-align-all-functions=6"

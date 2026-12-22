@@ -52,6 +52,10 @@
     different build, thread count, layout offset, round count or row filter relabelled the
     finished runs). See `BENCHMARKS.md`, How benchmarks are run and compared.
 
+  * bam-par/bench: `bench_cycle.sh` keeps its builds, results and build worktree in `tmp/bench/`
+    and `verify_strict.sh` its logs, coverage profiles and temporary files in `tmp/verify/`, not in
+    `target/`, which holds only what cargo builds and can be deleted at any time.
+
   * bam-par/fuzz: `verify_strict.sh --fuzz` builds and runs the fuzz targets in one target dir
     (with `CARGO_TARGET_DIR` set it had fuzzed binaries from 2026-12-09). `fuzz_unindexed_sync`
     builds a valid BAM from the input (records, BGZF block sizes) and checks that unindexed
@@ -125,6 +129,14 @@
     `bam::io::indexed_reader::Builder` and `bam::io::Writer::new(sink)` compile and give the
     same results. The crate root now also re-exports `Record`, `RecordRef`, `Index`, `bai`,
     `fs`, `index` and `record` from `noodles_bam`.
+
+  * bam-par/io: `io::Reader::from_bgzf(bgzf::Reader)` makes an `io::Reader` with the threads, pool,
+    CRC check and read-ahead of a `bgzf::Builder`. Its region queries stop reading at the end of
+    their chunks, as those of `io::Reader::new` do. The README and the docs recommended
+    `io::Reader::from` for this, which takes any reader and so can't pass the end on: the same
+    300 queries of 1 kb read 556 MiB instead of 188, with 2,662 ms of CPU instead of 599 and 861 ms
+    of wall time instead of 311 (`tmp/r6/r22_probe_after.txt`, 12 threads, median of 7 passes); the
+    records are the same. `io::Reader::from` is unchanged.
 
   * bam-par/bgzf: `bgzf::Reader` is a BGZF reader that implements `Read`, `BufRead`, `Seek`
     (inherent `seek`, `seek_by_uncompressed_position` and the `noodles_bgzf` traits). Its

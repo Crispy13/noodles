@@ -79,7 +79,7 @@ impl Builder {
 ///
 /// This has the methods of [`noodles_bam::io::Reader`] and returns its iterators. [`Reader::new`]
 /// wraps the input in a [`bgzf::Reader`], which inflates the blocks on a thread pool while the
-/// records are parsed. Use [`Reader::from`] with a [`bgzf::Builder`] to choose the threads.
+/// records are parsed. Use [`Reader::from_bgzf`] with a [`bgzf::Builder`] to choose the threads.
 ///
 /// Reading is sequential, in file order, and continues where it stopped, like in `noodles-bam`.
 /// For readers of a [`File`], [`Reader::parallel`] gives the methods that process the records on
@@ -109,7 +109,7 @@ impl Builder {
 /// use noodles_bam_par::{self as bam, bgzf};
 ///
 /// let decoder = bgzf::Builder::default().threads(4).build_from_path("sample.bam")?;
-/// let mut reader = bam::io::Reader::from(decoder);
+/// let mut reader = bam::io::Reader::from_bgzf(decoder);
 /// let header = reader.read_header()?;
 /// # Ok::<_, std::io::Error>(())
 /// ```
@@ -348,7 +348,30 @@ where
     /// let reader = bam::io::Reader::new(&data[..]);
     /// ```
     pub fn new(reader: R) -> Self {
-        let decoder = bgzf::Reader::new(reader);
+        Self::from_bgzf(bgzf::Reader::new(reader))
+    }
+}
+
+impl<R> Reader<bgzf::Reader<R>> {
+    /// Creates a BAM reader over a [`bgzf::Reader`], for example one with its own threads.
+    ///
+    /// This is [`Reader::new`] with the settings of a [`bgzf::Builder`]. Unlike with
+    /// [`Reader::from`], which takes any reader and knows nothing about it, a region query tells
+    /// `decoder` where its chunks end, so it does not read ahead past them (see [`Reader::query`]).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use std::io;
+    /// use noodles_bam_par::{self as bam, bgzf};
+    ///
+    /// let decoder = bgzf::Builder::default()
+    ///     .threads(2)
+    ///     .build_from_reader(io::empty())?;
+    /// let reader = bam::io::Reader::from_bgzf(decoder);
+    /// # Ok::<_, io::Error>(())
+    /// ```
+    pub fn from_bgzf(decoder: bgzf::Reader<R>) -> Self {
         Self {
             hints: Some(decoder.hints()),
             inner: bam::io::Reader::from(decoder),
@@ -367,8 +390,9 @@ where
     /// The chunks come from `index`, which is used as it is, like in `noodles-bam`. A CSI that
     /// `noodles-csi` built can therefore lose reads here, as it does in `noodles-bam`.
     /// [`IndexedReader::query`](super::IndexedReader::query) does not: it plans the chunks of a
-    /// BAI or a CSI itself and repairs them. A [`bgzf::Reader`] reads ahead only as far as the
-    /// chunks reach.
+    /// BAI or a CSI itself and repairs them. A reader made by [`Reader::new`] or
+    /// [`Reader::from_bgzf`] reads ahead only as far as the chunks reach, except for a chunk that
+    /// starts in the block that was read last.
     ///
     /// # Examples
     ///
@@ -478,6 +502,10 @@ impl Reader<bgzf::Reader<File>> {
 }
 
 impl<R> From<R> for Reader<R> {
+    /// Creates a BAM reader over any reader of uncompressed BAM data, like `noodles-bam`'s.
+    ///
+    /// For a [`bgzf::Reader`], use [`Reader::from_bgzf`]: with `from`, each region query reads
+    /// and inflates data after its last chunk too.
     fn from(inner: R) -> Self {
         Self {
             inner: bam::io::Reader::from(inner),

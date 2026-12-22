@@ -25,7 +25,7 @@ use std::{
 const CONTIG_LEN: usize = 2_000_000;
 const LEAF: usize = 16_384;
 
-fn bytes() -> Vec<u8> {
+pub(super) fn bytes() -> Vec<u8> {
     static BYTES: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
     BYTES
         .get_or_init(|| {
@@ -42,7 +42,7 @@ fn bytes() -> Vec<u8> {
         .clone()
 }
 
-fn header() -> sam::Header {
+pub(super) fn header() -> sam::Header {
     noodles_bam::io::Reader::new(&bytes()[..])
         .read_header()
         .unwrap()
@@ -108,7 +108,7 @@ fn scan(r: &Region) -> Vec<Record> {
 }
 
 /// What stock `noodles-bam` returns for `r` over `index`.
-fn stock_query(index: &BamIndex, r: &Region) -> Vec<Record> {
+pub(super) fn stock_query(index: &BamIndex, r: &Region) -> Vec<Record> {
     let mut reader = noodles_bam::io::Reader::new(Cursor::new(bytes()));
     let header = reader.read_header().unwrap();
     reader
@@ -120,13 +120,13 @@ fn stock_query(index: &BamIndex, r: &Region) -> Vec<Record> {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Idx {
+pub(super) enum Idx {
     Bai,
     NoodlesCsi,
     SpecCsi,
 }
 
-fn index_of(idx: Idx) -> BamIndex {
+pub(super) fn index_of(idx: Idx) -> BamIndex {
     let f: &Fixture = fixture();
     match idx {
         Idx::Bai => &f.bai,
@@ -140,7 +140,7 @@ fn index_of(idx: Idx) -> BamIndex {
 const ALL_INDEXES: [Idx; 3] = [Idx::Bai, Idx::NoodlesCsi, Idx::SpecCsi];
 
 /// Random regions from `seed`, and regions that start where a leaf starts.
-fn regions(seed: u64, n: usize) -> Vec<Region> {
+pub(super) fn regions(seed: u64, n: usize) -> Vec<Region> {
     let mut rng = TestRng::new(seed);
     let mut out: Vec<Region> = (0..n)
         .map(|_| {

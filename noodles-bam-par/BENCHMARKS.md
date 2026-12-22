@@ -58,18 +58,18 @@ benchmarks=noodles-bam-par/benchmarks
 $benchmarks/bench_cycle.sh build <old commit>        # prints the build id
 $benchmarks/bench_cycle.sh build .                   # the working tree
 $benchmarks/bench_cycle.sh run <old id> <new id> <round>
-$benchmarks/bench_compare.py compare target/bench_runs/<round>
+$benchmarks/bench_compare.py compare tmp/bench/runs/<round>
 # rows marked `rerun` (compare prints this command with the rows filled in):
 $benchmarks/bench_cycle.sh rerun <old id> <new id> <round>-rerun --rows <name>:<regex> ...
-$benchmarks/bench_compare.py compare target/bench_runs/<round> --with target/bench_runs/<round>-rerun
-$benchmarks/bench_compare.py record target/bench_runs/<round> --round <id>
+$benchmarks/bench_compare.py compare tmp/bench/runs/<round> --with tmp/bench/runs/<round>-rerun
+$benchmarks/bench_compare.py record tmp/bench/runs/<round> --round <id>
 ```
 
-- **Builds.** Both sides are built in one git worktree, `target/bench_src`, checked out at the
+- **Builds.** Both sides are built in one git worktree, `tmp/bench/src`, checked out at the
   side's commit; for `.`, HEAD plus the working tree's uncommitted changes to `noodles-bam-par`
   (with a hash of them in the id; the build stops if files outside `noodles-bam-par` have
   uncommitted changes). Release, `RUSTFLAGS="-C llvm-args=-align-all-functions=6"`, into
-  `target/bench_bins/<id>/`. `build.txt` there records the commit, the source directory, the diff
+  `tmp/bench/bins/<id>/`. `build.txt` there records the commit, the source directory, the diff
   hash, the toolchain, the flags and the hash of `benchmarks/Cargo.lock` (committed, so
   rust-htslib and hts-sys are pinned). One directory for every build matters: `benchmarks/` is
   its own workspace and its path dependencies lie outside it, so cargo hashes their absolute
@@ -169,7 +169,11 @@ $benchmarks/bench_compare.py record target/bench_runs/<round> --round <id>
   `bench_cycle.sh instr <old> <new> <name>:<regex>` gives its count with a fixed sample count
   (a run with the row minus a run without it).
 - **History.** `benchmarks/history.csv` keeps the run medians of every recorded round; the raw
-  outputs stay in `target/bench_runs/`.
+  outputs stay in `tmp/bench/runs/`. Until 2026-12-22 builds and raw outputs were kept in
+  `target/bench_bins/` and `target/bench_runs/`, which were then deleted. The entries below, `TODO.md`
+  and `CHANGELOG.md` still name those paths, to say which run a number is from. `history.csv` has
+  the medians of the recorded full rounds. The numbers of reruns and sweeps are only in the tables
+  here and in the comparison files in `tmp/r6/`.
 
 Numbers in the sections below this one were measured before: same programs, but from the
 gitignored `tmp/fair_12t_bench`, with fixed iteration counts, and compared by one 5% threshold on

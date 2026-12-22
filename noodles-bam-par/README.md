@@ -393,7 +393,7 @@ records and their order, and the iterator types (`Query`, `Records` and `RecordB
 | `Writer::finish` of `sam::alignment::io::Write` | does nothing | seals the file |
 | A writer that failed, then dropped | n/a | never writes the EOF marker |
 | `io::writer::Builder::build_from_path` | wraps the file in a `BufWriter` | `Writer<File>` without one |
-| Threads | no setting in the `io` builders | none either: build a `bgzf::Reader` with `bgzf::Builder` and use `Reader::from`, or call inside `ThreadPool::install` |
+| Threads | no setting in the `io` builders | none either: build a `bgzf::Reader` with `bgzf::Builder` and use `Reader::from_bgzf` (`Reader::from` works too, but its region queries read ahead past the region), or call inside `ThreadPool::install` |
 | Query of a damaged file | fails if a block of its index chunks is damaged | `IndexedReader::query` reads other byte ranges: it ends cleanly, with all records of the region, where stock fails on damage behind it, and it can fail on damage just before the region that stock does not read. A file cut exactly between two records ends cleanly in both |
 | Query over a CSI built by `noodles-csi` | can lose reads | `IndexedReader::query` finds them; `Reader::query` takes any `BinningIndex` and loses them like stock |
 | `parallel()` (new) | none | Unix only; `Unsupported` for an index that is not a BAI, a CSI or a `noodles_bam::Index` |

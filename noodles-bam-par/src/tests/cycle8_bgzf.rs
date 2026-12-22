@@ -1078,27 +1078,27 @@ use std::sync::Mutex;
 
 /// What the reader did to its source.
 #[derive(Clone, Debug, PartialEq)]
-enum Ev {
+pub(super) enum Ev {
     Seek(u64),
     /// The position a `read` started at, and the bytes it returned.
     Read(u64, usize),
 }
 
 #[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<Ev>>>);
+pub(super) struct Log(Arc<Mutex<Vec<Ev>>>);
 
 impl Log {
-    fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         self.0.lock().unwrap().len()
     }
 
-    fn since(&self, mark: usize) -> Vec<Ev> {
+    pub(super) fn since(&self, mark: usize) -> Vec<Ev> {
         self.0.lock().unwrap()[mark..].to_vec()
     }
 }
 
 /// A source that logs every seek and read.
-struct Spy {
+pub(super) struct Spy {
     cur: Cursor<Vec<u8>>,
     log: Log,
 }
@@ -1120,9 +1120,9 @@ impl std::io::Seek for Spy {
     }
 }
 
-type SpyReader = pbgzf::Reader<Spy>;
+pub(super) type SpyReader = pbgzf::Reader<Spy>;
 
-fn spy_reader(bytes: &[u8], b: pbgzf::Builder) -> (SpyReader, Log) {
+pub(super) fn spy_reader(bytes: &[u8], b: pbgzf::Builder) -> (SpyReader, Log) {
     let log = Log::default();
     let spy = Spy {
         cur: Cursor::new(bytes.to_vec()),
@@ -1133,7 +1133,7 @@ fn spy_reader(bytes: &[u8], b: pbgzf::Builder) -> (SpyReader, Log) {
 
 /// A pool of `threads` workers and the number of `inflate_batch` jobs that ran on it. The inline
 /// path does not run one.
-fn counting_pool(threads: usize) -> (Arc<rayon::ThreadPool>, Arc<AtomicUsize>) {
+pub(super) fn counting_pool(threads: usize) -> (Arc<rayon::ThreadPool>, Arc<AtomicUsize>) {
     use crate::stream_reader::test_hooks::arm_inflate_panic;
     let calls = Arc::new(AtomicUsize::new(0));
     let c2 = Arc::clone(&calls);

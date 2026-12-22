@@ -132,13 +132,15 @@ fn run(data: &[u8]) -> Result<()> {
     let mut indexed =
         noodles_bam_par::io::IndexedReader::new(Cursor::new(bytes.clone()), index.clone());
     let mut plain = noodles_bam_par::io::Reader::new(Cursor::new(bytes.clone()));
-    let mut custom = noodles_bam_par::io::Reader::from(
+    let decoder = |bytes| {
         pbgzf::Builder::default()
             .threads(threads)
             .read_ahead_batches(read_ahead)
             .build_from_reader(Cursor::new(bytes))
-            .expect("build the reader"),
-    );
+            .expect("build the reader")
+    };
+    let mut hinted = noodles_bam_par::io::Reader::from_bgzf(decoder(bytes.clone()));
+    let mut custom = noodles_bam_par::io::Reader::from(decoder(bytes));
 
     let want_header = stock.read_header().map_err(|e| e.kind());
     let pos = stock.get_ref().position();
@@ -157,6 +159,10 @@ fn run(data: &[u8]) -> Result<()> {
             indexed.read_header().map_err(|e| e.kind()),
         ),
         ("io::Reader::new", plain.read_header().map_err(|e| e.kind())),
+        (
+            "io::Reader::from_bgzf",
+            hinted.read_header().map_err(|e| e.kind()),
+        ),
         (
             "io::Reader::from",
             custom.read_header().map_err(|e| e.kind()),
@@ -185,6 +191,10 @@ fn run(data: &[u8]) -> Result<()> {
             (
                 "io::Reader::new",
                 outcome(plain.query(header, &index, region).map(|q| q.records())),
+            ),
+            (
+                "io::Reader::from_bgzf",
+                outcome(hinted.query(header, &index, region).map(|q| q.records())),
             ),
             (
                 "io::Reader::from",
@@ -224,6 +234,10 @@ fn run(data: &[u8]) -> Result<()> {
     let got = [
         ("io::IndexedReader", outcome(indexed.query_unmapped())),
         ("io::Reader::new", outcome(plain.query_unmapped(&index))),
+        (
+            "io::Reader::from_bgzf",
+            outcome(hinted.query_unmapped(&index)),
+        ),
         ("io::Reader::from", outcome(custom.query_unmapped(&index))),
     ];
     for (name, got) in got {

@@ -5,8 +5,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CRATE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 ROOT_DIR="$(cd "$CRATE_DIR/.." && pwd)"
 MANIFEST="$ROOT_DIR/Cargo.toml"
-# Scratch target dirs for coverage/sanitizer builds (kept out of the system /tmp).
+# Target dirs of the coverage, sanitizer and Miri builds: cargo's output only.
 WORK_DIR="${CARGO_TARGET_DIR:-$ROOT_DIR/target}/noodles_bam_par_verify"
+# Logs, coverage profiles and temporary files (kept out of target/ and of the system /tmp).
+SCRATCH_DIR="$ROOT_DIR/tmp/verify"
 
 # Run the exhaustive `pileup_admission_windows` matrix (release builds: the full cartesian
 # product of max_depth x threads x chunk size x window cap x halo; debug builds: a 6x larger
@@ -96,7 +98,7 @@ run_coverage() {
         exit 1
     fi
 
-    cov_dir="$WORK_DIR/cov"
+    cov_dir="$SCRATCH_DIR/cov"
     target_dir="$WORK_DIR/cov_target"
     profdata="$cov_dir/merged.profdata"
     rm -rf "$cov_dir"
@@ -183,9 +185,9 @@ run_benches() {
         fi
         cargo clippy --release --manifest-path "$bench_dir/Cargo.toml" --all-targets --locked -- -D warnings
     )
-    mkdir -p "$WORK_DIR/bench_selftest"
-    TMPDIR="$WORK_DIR/bench_selftest" python3 "$bench_dir/bench_compare.py" self-test
-    rm -rf "$WORK_DIR/bench_selftest"
+    mkdir -p "$SCRATCH_DIR/bench_selftest"
+    TMPDIR="$SCRATCH_DIR/bench_selftest" python3 "$bench_dir/bench_compare.py" self-test
+    rm -rf "$SCRATCH_DIR/bench_selftest"
     bash -n "$bench_dir/bench_cycle.sh"
 }
 
@@ -216,9 +218,9 @@ run_fuzz() {
     for t in "${targets[@]}"; do
         local art_dir="$CRATE_DIR/fuzz/artifacts/$t"
         local corp_dir="$CRATE_DIR/fuzz/corpus/$t"
-        local log_file="$WORK_DIR/fuzz/${t}.log"
-        mkdir -p "$art_dir" "$corp_dir" "$WORK_DIR/fuzz/tmp"
-        TMPDIR="$WORK_DIR/fuzz/tmp" "$bin_dir/$t" \
+        local log_file="$SCRATCH_DIR/fuzz/${t}.log"
+        mkdir -p "$art_dir" "$corp_dir" "$SCRATCH_DIR/fuzz/tmp"
+        TMPDIR="$SCRATCH_DIR/fuzz/tmp" "$bin_dir/$t" \
             -artifact_prefix="$art_dir/" \
             -max_total_time="$fuzz_time" \
             "$corp_dir" >"$log_file" 2>&1 &
@@ -242,7 +244,7 @@ run_fuzz() {
         fi
     done
 
-    rm -rf "$WORK_DIR/fuzz"
+    rm -rf "$SCRATCH_DIR/fuzz"
     if [[ "$failed" -ne 0 ]]; then
         return 1
     fi
