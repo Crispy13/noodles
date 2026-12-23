@@ -231,6 +231,11 @@ where
     /// let header = reader.read_header()?;
     /// # Ok::<(), io::Error>(())
     /// ```
+    ///
+    /// # Errors
+    ///
+    /// `UnexpectedEof` if the file ends inside the header, `InvalidData` if it is not a valid BAM
+    /// header, or the error of reading the file.
     pub fn read_header(&mut self) -> io::Result<sam::Header> {
         self.inner.read_header()
     }

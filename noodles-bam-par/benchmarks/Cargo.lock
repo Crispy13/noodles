@@ -633,7 +633,7 @@ dependencies = [
 
 [[package]]
 name = "noodles-bam"
-version = "0.100.0"
+version = "0.101.0"
 dependencies = [
  "bstr",
  "indexmap",
@@ -677,7 +677,7 @@ dependencies = [
 
 [[package]]
 name = "noodles-bgzf"
-version = "0.54.0"
+version = "0.55.0"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -695,7 +695,7 @@ dependencies = [
 
 [[package]]
 name = "noodles-csi"
-version = "0.64.0"
+version = "0.65.0"
 dependencies = [
  "bit-vec",
  "bstr",
@@ -706,7 +706,7 @@ dependencies = [
 
 [[package]]
 name = "noodles-sam"
-version = "0.95.0"
+version = "0.96.0"
 dependencies = [
  "bitflags",
  "bstr",

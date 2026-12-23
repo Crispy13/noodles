@@ -46,6 +46,7 @@ commit `5fe581b32` has them.
   - [`bgzf::Reader` keeps about 256 KiB in flight per pool thread](#bgzfreader-keeps-about-256-kib-in-flight-per-pool-thread)
   - [A query that starts in the loaded block stops at its own end](#a-query-that-starts-in-the-loaded-block-stops-at-its-own-end)
   - [Queries of nearby regions use blocks again](#queries-of-nearby-regions-use-blocks-again)
+  - [Merge of noodles 0.122.0 (`beb1c9640`): no confirmed effect](#merge-of-noodles-01220-beb1c9640-no-confirmed-effect)
 
 ## How benchmarks are run and compared
 
@@ -1783,3 +1784,50 @@ The pass was noisy. Also past the moved test, and not by this change: `batched_p
 controls `depth_cap_bench` `hts-batch-500` A +7.9% and B +3.7%, C `hts-persite` +2.5%,
 `stream_bench` stock File -4.8% and Pipe +5.1%, `write_bench` pipe level 1 rust-htslib +3.5%. The
 other rows did not move; `tmp/r6/r24_compare2.txt` lists the 22 unresolved ones.
+
+### Merge of noodles 0.122.0 (`beb1c9640`): no confirmed effect
+
+The merge brought noodles 0.122.0 (`noodles-bam` 0.101.0, `noodles-bgzf` 0.55.0) into this branch.
+This crate's compiled code did not change. Of the upstream changes two are in code that the
+benchmarks run: the reader of the BAM header, and the worker threads of `noodles-bgzf`, which now
+keep one encoder per compression level (stock's `MultithreadedWriter`).
+
+Before is `7a08817c2` (build `7a08817c2035`), after the merged code (build
+`beb1c964001e-d262d52e5`), both built by `benchmarks/bench_cycle.sh build` with 12 layouts, 12
+threads, input `tmp/bench_data/chr20_slice.bam`. After the build only Markdown files and
+`history.csv` changed. Full run: `tmp/bench/runs/r25` (every program, 2 rounds in ABBA order;
+`history.csv` round `r25-2026-12-23`). Rerun of the 82 flagged rows: `tmp/bench/runs/r25-rerun` (4
+rounds); outcomes in `tmp/r6/r25_compare2.txt`.
+
+12 of the 387 rows are past the moved test after the rerun, 7 faster and 5 slower. For the 10 that
+are not htslib, `bench_cycle.sh instr` counts the same instructions in both builds, within 0.05% (3
+runs each, `tmp/r6/r25_instr.txt` and `tmp/r6/r25_instr2.txt`). So none is counted as an effect of
+the merge, faster or slower: all are left unresolved, and the current-state tables stay as they
+are. The cause of the differences was not looked into. Median ms, the 2 rounds of the full run,
+then the 4 of the rerun, with the change over the 6 rounds:
+
+| Row | before | after | change |
+|---|---:|---:|---:|
+| `write_bench` pipe level 6 `write_raw_record` | 1490.6 / 1447.2 / 1504.3 / 1401.7 / 1443.4 / 1444.9 | 1543.9 / 1494.1 / 1448.8 / 1420.6 / 1487.9 / 1689.3 | +3.9% |
+| `ergo_bench` whole file, heavy, prototype `par_records()` (only in the benchmark) | 271.1 / 283.6 / 285.1 / 280.9 / 276.7 / 281.2 | 313.0 / 289.0 / 330.7 / 279.6 / 281.6 / 286.5 | +5.9% |
+| `io_api_bench` whole file, light, `io::Reader` `read_record()` | 186.4 / 210.6 / 185.8 / 191.8 / 190.8 / 187.8 | 185.1 / 196.3 / 185.0 / 176.5 / 183.1 / 180.1 | -4.0% |
+| `io_api_bench` whole file, light, `io::IndexedReader` `records()` | 265.6 / 296.4 / 268.2 / 285.2 / 265.8 / 298.1 | 267.2 / 263.8 / 267.4 / 253.0 / 263.2 / 265.3 | -5.8% |
+| `io_api_bench` 300 x 200 bp every 2 kbp, light, `io::IndexedReader` `read_record()` | 58.5 / 55.2 / 61.3 / 56.9 / 55.3 / 55.7 | 55.1 / 55.8 / 54.1 / 55.4 / 56.9 / 52.8 | -3.7% |
+| `fast_api_bench` 100 x 100 kbp, light, `query().par_records()` | 158.1 / 154.0 / 154.7 / 153.3 / 165.7 / 151.6 | 153.9 / 150.9 / 152.3 / 152.5 / 153.5 / 152.7 | -2.3% |
+| `csi_bench` 300 x 1 bp, noodles CSI | 270.8 / 247.1 / 254.3 / 254.7 / 257.6 / 277.4 | 254.5 / 250.2 / 254.3 / 251.6 / 257.4 / 246.8 | -3.0% |
+| stock: `ergo_bench` whole file, light, `MultithreadedReader` `records()` | 286.0 / 264.8 / 263.3 / 255.4 / 254.9 / 257.2 | 252.1 / 252.6 / 324.6 / 344.1 / 259.0 / 264.1 | +6.5% |
+| stock: `pull_bench` `MultithreadedReader` + `read_record` | 215.3 / 209.8 / 212.8 / 210.2 / 210.2 / 217.1 | 213.5 / 206.1 / 217.4 / 210.9 / 248.2 / 242.7 | +4.7% |
+| stock: `write_bench` level 6 `write_alignment_record(RecordBuf)` | 121.3 / 118.7 / 120.9 / 130.8 / 118.9 / 113.5 | 113.7 / 115.7 / 123.7 / 145.6 / 140.0 / 120.1 | +4.4% |
+| htslib: `depth_cap_bench` B `hts-batch-500` | 96.1 / 96.9 / 103.5 / 96.3 / 99.3 / 100.4 | 95.1 / 95.2 / 97.2 / 97.2 / 95.4 / 96.7 | -2.6% |
+| htslib: `depth_cap_bench` B `hts-batch-10000` | 87.9 / 85.3 / 85.3 / 85.4 / 87.2 / 91.2 | 84.3 / 84.9 / 85.2 / 85.3 / 84.6 / 85.2 | -2.4% |
+
+The other rows of stock's writer are at noise. Also unresolved by the compare itself:
+`batched_pileup_bench` A `par_pileup_sites` (1-bp sites) -3.9% and B `par_fetch_regions` (1bp,
+gap=64K) +2.3%; `csi_bench` 300 x 1 kbp noodles CSI +3.4%, 100 x 100 kbp BAI +2.4% and noodles CSI
++2.3%, and 1 x 60 Mbp BAI -2.2%; `ergo_bench` whole file, light `bam_records()` `for` loop -6.9%;
+`fast_api_bench` 100 x 100 kbp light `query().read_record()` -2.0% and heavy `query().records()`
+-2.2%; `io_api_bench` 300 x 1 kbp `io::Reader` `records()` -2.6% and `io::IndexedReader`
+`read_record()` -2.5%; `stream_bench` `StreamReader` File -2.6% and Pipe -2.3%; and the controls
+`bam_io_bench` stock FASTQ decode -2.0%, `batched_pileup_bench` B rust-htslib (N=10000 bp) +2.6%,
+`io_api_bench` stock 10 x 5 Mbp with 12 threads +2.4% and 1 x 64 Mbp with 1 thread -2.4%, and
+`stream_bench` stock File -2.4% and Pipe -2.5%. The rest did not move.

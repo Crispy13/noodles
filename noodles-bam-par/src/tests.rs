@@ -9593,16 +9593,10 @@ mod stream_pipeline {
             let err = build_err(&bam_prefix(n));
             assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof, "n={n}: {err}");
         }
-        // Cut inside the SAM text / reference dictionary: an error, never a panic or a hang.
+        // Cut inside the SAM text / reference dictionary.
         for n in [20usize, header_len - 1] {
             let err = build_err(&bam_prefix(n));
-            assert!(
-                matches!(
-                    err.kind(),
-                    io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData
-                ),
-                "n={n}: {err}"
-            );
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof, "n={n}: {err}");
         }
         let mut bad_magic = fx.uncompressed[..header_len].to_vec();
         bad_magic[..4].copy_from_slice(b"SAM\x01");

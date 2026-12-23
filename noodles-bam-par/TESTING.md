@@ -168,6 +168,18 @@ target/release/htslib_admission_diff all --dir tmp/hdiff \
     --bam tmp/bench_data/chr20_slice.bam   # every pileup API, about 13 min
 ```
 
+After a merge of an upstream release:
+
+1. Update the lock file of the benchmarks, which names the versions of the
+   noodles crates, and check that nothing else in it changed:
+   `cargo update --workspace --manifest-path noodles-bam-par/benchmarks/Cargo.toml`.
+   `verify_strict.sh` stops at its first step until this is done.
+2. Read what upstream changed in `noodles-bam`, `-bgzf`, `-csi`, `-core` and
+   `-sam`. Tests that compare with stock follow it, so a change of an error or a
+   result needs a look at this crate's docs too.
+3. Run `verify_strict.sh`, `--benches` and `--fuzz` with `FUZZ_TIME=600`, then
+   the benchmarks, the commit before the merge against the merged code.
+
 `--sanitizers` skips ThreadSanitizer, with a message, if the nightly `rust-src`
 component is missing. Report that as skipped, not passed.
 

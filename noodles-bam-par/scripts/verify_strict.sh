@@ -59,6 +59,22 @@ for arg in "$@"; do
     esac
 done
 
+check_bench_lock() {
+    # benchmarks/ is its own workspace with a tracked lock file, which names the versions of the
+    # noodles crates: after an upstream release it is out of date and the benchmarks, built with
+    # --locked, don't build. (fuzz/Cargo.lock is not tracked: cargo updates it by itself.)
+    local manifest="$CRATE_DIR/benchmarks/Cargo.toml"
+    local host_triple
+    host_triple="$(rustc -vV | awk '/^host:/ { print $2 }')"
+    echo "=== benchmarks/Cargo.lock is up to date ==="
+    if ! cargo metadata --locked --filter-platform "$host_triple" --format-version 1 \
+        --manifest-path "$manifest" >/dev/null; then
+        echo "The check of benchmarks/Cargo.lock failed. If it is out of date, update it with:" >&2
+        echo "    cargo update --workspace --manifest-path $manifest" >&2
+        return 1
+    fi
+}
+
 run_fast_gate() {
     echo "=== [1/5] cargo fmt --check ==="
     cargo fmt --manifest-path "$MANIFEST" --all -- --check
@@ -250,6 +266,9 @@ run_fuzz() {
     fi
 }
 
+if [[ "$RUN_FAST" -eq 1 || "$RUN_BENCHES" -eq 1 ]]; then
+    check_bench_lock
+fi
 if [[ "$RUN_FAST" -eq 1 ]]; then
     run_fast_gate
 fi

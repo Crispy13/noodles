@@ -536,6 +536,15 @@
     again). Only ranges of up to 64 KiB of compressed data per read-ahead batch are kept.
     `Reader::get_mut` drops the kept blocks at the next seek.
 
+  * bam-par: built on the crates of noodles 0.122.0 (`noodles-bam` 0.101.0, `noodles-bgzf`
+    0.55.0). A file that ends inside its BAM header is now `UnexpectedEof` in every reader, as in
+    `noodles-bam` 0.101.0, whose code reads the header; before, a cut inside a header line was
+    usually `InvalidData`. A test pins it for a cut at every byte of a header.
+    No benchmark shows a confirmed effect of the merge (`BENCHMARKS.md`, Merge of noodles 0.122.0).
+    `scripts/verify_strict.sh` first checks that `benchmarks/Cargo.lock` is up to date: a merge of
+    an upstream release leaves it behind, and then the benchmarks don't build (`TESTING.md`, Run
+    the checks).
+
 ### Deprecated
 
   * bam-par: `ParallelReader::bam_records` (use `records`), `ParallelBamRecords::next_into`

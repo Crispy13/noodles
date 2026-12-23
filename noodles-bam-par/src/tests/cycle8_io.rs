@@ -9,7 +9,7 @@
 use super::csi_loffset::{Fixture, fixture};
 use super::*;
 use crate::{
-    bgzf as pbgzf,
+    ParallelReaderBuilder, bgzf as pbgzf,
     io::{IndexedReader, Reader as IoReader, Writer as IoWriter, indexed_reader, reader},
     writer::BGZF_EOF,
 };
@@ -723,6 +723,85 @@ fn indexed_reader_errors_have_the_kinds_stock_gives() {
             (a, b) => panic!("{what}: stock {a:?}, ours {b:?}"),
         }
     }
+}
+
+/// Upstream's rule since `noodles-bam` 0.101.0 (its issue 541): a header that ends before the
+/// length it promises is `UnexpectedEof`, also where the part that is there is a line that parses.
+#[test]
+fn a_bam_header_that_ends_early_is_unexpected_eof_in_every_reader() {
+    // The bytes of a header with text lines, two contigs and, as some writers leave it, NUL
+    // padding after the text.
+    let header: sam::Header =
+        "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:900\n@SQ\tSN:chr2\tLN:70\n@CO\tab\n"
+            .parse()
+            .unwrap();
+    let mut whole = Vec::new();
+    noodles_bam::io::Writer::from(&mut whole)
+        .write_header(&header)
+        .unwrap();
+    let text_len = u32::from_le_bytes(whole[4..8].try_into().unwrap());
+    whole[4..8].copy_from_slice(&(text_len + 3).to_le_bytes());
+    let text_end = 8 + text_len as usize;
+    whole.splice(text_end..text_end, [0; 3]);
+
+    // Complete blocks: only the BAM data is cut.
+    let compress = |data: &[u8]| {
+        let mut writer = bgzf::io::Writer::new(Vec::new());
+        writer.write_all(data).unwrap();
+        writer.finish().unwrap()
+    };
+    let dir = temp_dir();
+    let path = dir.join("cut.bam");
+    let index = || match index_of(Idx::Bai) {
+        BamIndex::Bai(index) => index,
+        BamIndex::Csi(_) => unreachable!(),
+    };
+    let read = |file: Vec<u8>| {
+        fs::write(&path, &file).unwrap();
+        let source: Arc<dyn ReadAt> = Arc::new(file.clone());
+        [
+            (
+                "stock",
+                noodles_bam::io::Reader::new(&file[..]).read_header(),
+            ),
+            ("io::Reader", IoReader::new(&file[..]).read_header()),
+            (
+                "io::IndexedReader",
+                IndexedReader::new(&file[..], index()).read_header(),
+            ),
+            (
+                "StreamReader",
+                StreamReader::new(&file[..]).map(|r| r.header().clone()),
+            ),
+            (
+                "ParallelReader of a source",
+                ParallelReaderBuilder::from_source(source)
+                    .build()
+                    .map(|r| r.header().clone()),
+            ),
+            (
+                "ParallelReader of a path",
+                ParallelReader::builder(&path)
+                    .build()
+                    .map(|r| r.header().clone()),
+            ),
+        ]
+    };
+
+    for (what, got) in read(compress(&whole)) {
+        assert_eq!(got.unwrap(), header, "{what}, whole header");
+    }
+    let mut wrong = Vec::new();
+    for end in 0..whole.len() {
+        for (what, got) in read(compress(&whole[..end])) {
+            let got = got.map(|_| "a header").map_err(|e| e.kind());
+            if got != Err(io::ErrorKind::UnexpectedEof) {
+                wrong.push(format!("{what}, {end} of {} bytes: {got:?}", whole.len()));
+            }
+        }
+    }
+    fs::remove_dir_all(&dir).unwrap();
+    assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
 }
 
 /// What a query gave: its records, then the kind of the error that ended it, if any.
