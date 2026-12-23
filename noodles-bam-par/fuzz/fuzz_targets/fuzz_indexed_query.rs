@@ -1,9 +1,9 @@
-//! Region queries of `io::IndexedReader` and `io::Reader` give what stock
+//! Region queries of `io::IndexedReader`, `io::Reader` and `ParallelReader` give what stock
 //! `noodles_bam::io::IndexedReader` gives.
 //!
 //! The fuzz input describes a coordinate-sorted BAM file (records, BGZF block sizes,
-//! compression level), indexed by the stock BAI indexer, then possibly damaged in one way. It
-//! also gives 1-8 regions: whole contigs, open and closed intervals, ones past a contig's end
+//! compression level), indexed by the stock BAI indexer, then possibly damaged in one way: the
+//! BGZF file, or one record inside its blocks. It also gives 1-8 regions: whole contigs, open and closed intervals, ones past a contig's end
 //! and unknown contigs. Each reader is opened once and queried for every region in turn, so the
 //! range hints of the read-ahead are replaced while blocks of the last query are still in
 //! flight. For each region, the query must fail with the same error kind as stock's, or give the
@@ -14,27 +14,34 @@
 //! and `InvalidData` for ours (`common::bad_header_past_end`); a block that inflates to fewer
 //! bytes than its size field says always fails in ours, but not in stock (`common::for_stock`).
 //!
-//! `io::IndexedReader` reads the byte ranges of this crate's planner, which can end before
-//! stock's and start before them (`IndexedReader::query` docs). So on a damaged file it may meet
-//! damage that stock does not read, or the other way round. Where it differs from stock there,
-//! its records must be a prefix of what stock gives on the undamaged file, and it may end
-//! cleanly only with all of them.
+//! `io::IndexedReader` and `ParallelReader` read the byte ranges of this crate's planner, which
+//! can end before stock's and start before them (`IndexedReader::query` docs). So on a damaged
+//! file they may meet damage that stock does not read, or the other way round. Where one differs
+//! from stock there, its records must be a prefix of what stock gives on the undamaged file, and
+//! it may end cleanly only with all of them. With one broken record (`common::break_record`),
+//! the records around it are still known, so what these two give is checked against the
+//! undamaged file (`Broken::check`): the other records of the region must be there, unless an
+//! error says that they are not.
 
 #![no_main]
 
 #[path = "common.rs"]
 mod common;
 
-use std::io::{self, Cursor};
+use std::{
+    io::{self, Cursor},
+    sync::Arc,
+};
 
 use libfuzzer_sys::{
     arbitrary::{Result, Unstructured},
     fuzz_target,
 };
 use noodles_bam::{self as bam, Record};
-use noodles_bam_par::bgzf as pbgzf;
+use noodles_bam_par::{ParallelReaderBuilder, PlanConfig, bgzf as pbgzf};
+use noodles_bgzf::io::writer::CompressionLevel;
 use noodles_core::{Position, Region};
-use noodles_sam as sam;
+use noodles_sam::{self as sam, alignment::Record as _};
 
 /// What a query gave: the error kind of starting it, or its records and the error kind that
 /// ended them, if any.
@@ -86,6 +93,170 @@ fn region(u: &mut Unstructured<'_>) -> Result<Region> {
     })
 }
 
+/// The contig, start and end of a record, as stock reads them.
+type Place = (Option<usize>, Option<Position>, Option<Position>);
+
+fn place(record: &Record) -> io::Result<Place> {
+    Ok((
+        record.reference_sequence_id().transpose()?,
+        record.alignment_start().transpose()?,
+        record.alignment_end().transpose()?,
+    ))
+}
+
+/// Where a record belongs in a sorted file.
+fn sort_key((id, start, _): &Place) -> (usize, usize) {
+    (id.unwrap_or(usize::MAX), start.map_or(0, usize::from))
+}
+
+/// A file with one record that `common::break_record` changed.
+struct Broken {
+    how: common::BrokenRecord,
+    /// All the records of the undamaged file.
+    all: Vec<Record>,
+    /// The changed record, or `None` if stock refuses to read it.
+    record: Option<Record>,
+    /// Its place, if stock can tell it.
+    place: Option<Place>,
+}
+
+impl Broken {
+    /// `raw` is the uncompressed stream of the undamaged file, `broken` that of the damaged one.
+    fn new(how: common::BrokenRecord, raw: &[u8], broken: &[u8]) -> Self {
+        let mut reader = bam::io::Reader::from(raw);
+        reader.read_header().expect("an undamaged header");
+        let (all, _) = outcome(Ok(reader.records())).expect("it started");
+        let start = common::record_ranges(raw)[how.at].start - 4;
+        let mut record = Record::default();
+        let record = bam::io::Reader::from(&broken[start..])
+            .read_record(&mut record)
+            .is_ok()
+            .then_some(record);
+        let place = record.as_ref().and_then(|r| place(r).ok());
+        Self {
+            how,
+            all,
+            record,
+            place,
+        }
+    }
+
+    /// Checks a query of the damaged file against `clean`, the records of the region in the
+    /// undamaged file. `sorted` is for a reader that, like htslib, relies on the order of the
+    /// file and on its header: it may end at a record that sorts after the region, and it fails
+    /// at a contig number that is not in the header, where stock leaves out the record.
+    fn check(&self, name: &str, got: &Outcome, clean: &[Record], sorted: bool, ctx: &str) {
+        use io::ErrorKind::{InvalidData, UnexpectedEof};
+        let at = self.how.at;
+        let Ok((got, end)) = got else {
+            panic!("{name}: the query did not start: {got:?}, {ctx}");
+        };
+        assert!(
+            matches!(end, None | Some(InvalidData | UnexpectedEof)),
+            "{name}: {end:?}, {ctx}"
+        );
+
+        // `clean` without the changed record, in the parts before and after it. Equal records
+        // have the same place, so all of them are in `clean` or none is.
+        let mut clean = clean.iter().peekable();
+        let (mut before, mut after, mut had) = (Vec::new(), Vec::new(), false);
+        for (i, record) in self.all.iter().enumerate() {
+            if clean.next_if_eq(&record).is_some() {
+                match i.cmp(&at) {
+                    std::cmp::Ordering::Less => before.push(record),
+                    std::cmp::Ordering::Equal => had = true,
+                    std::cmp::Ordering::Greater => after.push(record),
+                }
+            }
+        }
+        assert!(clean.next().is_none(), "the records are in file order");
+
+        let got: Vec<&Record> = got.iter().collect();
+        assert!(
+            got.starts_with(&before),
+            "{name}: records before the broken one are missing: {} of {}, {ctx}",
+            got.len(),
+            before.len()
+        );
+        let rest = &got[before.len()..];
+
+        let known_contig = |place: &Place| place.0.is_none_or(|id| id < common::CONTIGS.len());
+        let readable = self
+            .place
+            .as_ref()
+            .is_some_and(|place| !sorted || known_contig(place));
+        let same_place =
+            readable && self.place == Some(place(&self.all[at]).expect("an undamaged record"));
+        // It sorts after its neighbour now, so what follows it can be out of a reader's sight.
+        let sorts_later = sorted
+            && readable
+            && self.all.get(at + 1).is_some_and(|next| {
+                let next = place(next).expect("an undamaged record");
+                self.place
+                    .is_some_and(|place| sort_key(&place) > sort_key(&next))
+            });
+
+        let fits = |rest: &[&Record]| {
+            if sorts_later {
+                is_subsequence(rest, &after)
+            } else if end.is_some() {
+                after.starts_with(rest)
+            } else {
+                rest == after
+            }
+        };
+        let without = fits(rest);
+        // With the changed record: first, or anywhere if its place changed.
+        let with = (0..rest.len())
+            .take(if same_place { 1 } else { usize::MAX })
+            .filter(|&i| Some(rest[i]) == self.record.as_ref())
+            .any(|i| fits(&[&rest[..i], &rest[i + 1..]].concat()));
+
+        let ok = if same_place {
+            // Nothing that a query looks at changed.
+            end.is_none() && if had { with } else { without }
+        } else if readable {
+            end.is_none() && (with || without)
+        } else if had && end.is_none() {
+            // A record of the region that can't be read must not be left out silently.
+            with
+        } else {
+            with || without
+        };
+        assert!(
+            ok,
+            "{name} gave {} records and then {end:?}; the undamaged file has {} before and {} \
+             after the broken one (in the region: {had}); {:?}, {:?}, {ctx}",
+            got.len(),
+            before.len(),
+            after.len(),
+            self.how,
+            self.place,
+        );
+    }
+}
+
+/// Whether `part` is `all` without some of its elements.
+fn is_subsequence(part: &[&Record], all: &[&Record]) -> bool {
+    let mut all = all.iter();
+    part.iter().all(|p| all.any(|a| a == p))
+}
+
+/// What `ParallelReader::query` promises for `region` where that is not what stock gives: a
+/// reversed interval is an error, and a region that starts past the end of its contig is empty.
+fn documented(region: &Region) -> Option<Outcome> {
+    let (_, len) = *common::CONTIGS.iter().find(|(n, _)| *region.name() == *n)?;
+    let start = region.interval().start().map_or(1, usize::from);
+    let end = region.interval().end().map_or(usize::MAX, usize::from);
+    if start > end {
+        Some(Err(io::ErrorKind::InvalidInput))
+    } else if start > len {
+        Some(Ok((Vec::new(), None)))
+    } else {
+        None
+    }
+}
+
 fn run(data: &[u8]) -> Result<()> {
     let mut u = Unstructured::new(data);
     let (sizes, level) = common::block_plan(&mut u)?;
@@ -102,29 +273,49 @@ fn run(data: &[u8]) -> Result<()> {
     let Some(raw) = common::encode(&header, &records) else {
         return Ok(());
     };
-    let mut bytes = common::bgzf_blocks(&raw, &sizes, level);
-    let Some(index) = common::bai_index(&bytes, &header) else {
-        return Ok(());
-    };
     let filler = rng.filler(256);
     if u.is_empty() {
         u = Unstructured::new(&filler);
     }
+    // Break one record in a quarter of the files, and damage the blocks of another quarter, so
+    // most queries run on whole files.
+    let mut broken_raw = raw.clone();
+    let broken = if u.ratio(1, 4)? {
+        common::break_record(&mut u, &mut broken_raw, false)?
+    } else {
+        None
+    };
+    // Stored blocks have the same sizes with the broken record, so the index stays right.
+    let level = match broken {
+        Some(_) => CompressionLevel::NONE,
+        None => level,
+    };
+    let mut bytes = common::bgzf_blocks(&raw, &sizes, level);
+    let Some(index) = common::bai_index(&bytes, &header) else {
+        return Ok(());
+    };
     let mut undamaged = bam::io::IndexedReader::new(Cursor::new(bytes.clone()), index.clone());
     undamaged
         .read_header()
         .expect("stock reads the undamaged header");
-    // Damage only a quarter of the files, so most queries run on whole files.
-    let damage = if u.ratio(1, 4)? {
+    let damage = if let Some(broken) = broken {
+        let whole = bytes.len();
+        bytes = common::bgzf_blocks(&broken_raw, &sizes, level);
+        assert_eq!(bytes.len(), whole, "the blocks keep their sizes");
+        broken.what
+    } else if u.ratio(1, 4)? {
         common::damage(&mut u, &mut bytes)?
     } else {
         "none"
     };
+    let broken = broken.map(|how| Broken::new(how, &raw, &broken_raw));
+    let target = u.int_in_range(1..=16_384)?;
     let n_regions = u.int_in_range(1..=8)?;
     let regions = (0..n_regions)
         .map(|_| region(&mut u))
         .collect::<Result<Vec<_>>>()?;
-    let ctx = format!("damage {damage}, {threads} threads, read-ahead {read_ahead}");
+    let ctx =
+        format!("damage {damage}, {threads} threads, read-ahead {read_ahead}, target {target}");
     let len = bytes.len();
     let file = bytes.clone();
 
@@ -145,6 +336,13 @@ fn run(data: &[u8]) -> Result<()> {
     };
     let mut hinted = noodles_bam_par::io::Reader::from_bgzf(decoder(bytes.clone()));
     let mut custom = noodles_bam_par::io::Reader::from(decoder(bytes));
+
+    // Small tasks, so that a region is read by several of them.
+    let parallel = ParallelReaderBuilder::from_source(Arc::new(file.clone()))
+        .index(Arc::new(bam::Index::Bai(index.clone())))
+        .threads(threads)
+        .plan_config(PlanConfig::default().with_target_chunk_bytes(target))
+        .build();
 
     let want_header = stock.read_header().map_err(|e| e.kind());
     let pos = stock.get_ref().position();
@@ -175,7 +373,13 @@ fn run(data: &[u8]) -> Result<()> {
     for (name, got) in headers {
         assert_eq!(got, want_header, "{name} header, {ctx}");
     }
-    let Ok(_) = want_header else {
+    assert_eq!(
+        parallel.is_ok(),
+        want_header.is_ok(),
+        "ParallelReader opens when stock reads the header, {ctx}: {:?}",
+        parallel.as_ref().err()
+    );
+    let (Ok(_), Ok(parallel)) = (want_header, parallel) else {
         return Ok(());
     };
     let header: &sam::Header = &header;
@@ -205,27 +409,35 @@ fn run(data: &[u8]) -> Result<()> {
                 outcome(custom.query(header, &index, region).map(|q| q.records())),
             ),
         ];
-        let all = if damage == "none" {
+        let clean = if damage == "none" {
             None
         } else {
-            let all = undamaged.query(header, region).map(|q| q.records());
-            outcome(all).ok().map(|(records, _)| records)
+            let clean = undamaged.query(header, region).map(|q| q.records());
+            outcome(clean).ok().map(|(records, _)| records)
+        };
+        let ctx = format!("region {i} ({region}), {ctx}");
+        // Whether a reader with byte ranges of its own gave an allowed answer on a damaged file.
+        let checked = |name: &str, got: &Outcome, sorted: bool| match (&broken, &clean) {
+            (Some(broken), Some(clean)) => {
+                broken.check(name, got, clean, sorted, &ctx);
+                true
+            }
+            (None, Some(clean)) => complete_or_failed(got, clean),
+            _ => false,
         };
         for (name, got) in got {
-            if name == "io::IndexedReader"
-                && let Some(all) = &all
-                && complete_or_failed(&got, all)
-            {
+            if name == "io::IndexedReader" && checked(name, &got, false) {
                 continue;
             }
-            check(
-                name,
-                &got,
-                &want,
-                cut,
-                bad,
-                &format!("region {i} ({region}), {ctx}"),
-            );
+            check(name, &got, &want, cut, bad, &ctx);
+        }
+
+        let name = "ParallelReader";
+        let got = outcome(parallel.query(region).map(|q| q.records()));
+        if let Some(want) = documented(region) {
+            assert_eq!(got, want, "{name}, {ctx}");
+        } else if !checked(name, &got, true) {
+            check(name, &got, &want, cut, bad, &ctx);
         }
     }
 

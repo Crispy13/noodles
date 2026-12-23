@@ -795,6 +795,8 @@ pub struct BlockStream {
     file_len: u64,
     verify_crc: bool,
     filter: RecordFilter,
+    /// The number of contigs in the header, `usize::MAX` if this stream was made without one.
+    reference_count: usize,
     cancel: Option<CancelToken>,
     call_cancel: Option<CancelToken>,
     /// The last record scan ended because of cancellation (see [`Self::last_scan_cancelled`]).
@@ -1015,6 +1017,7 @@ impl BlockStream {
             file_len,
             verify_crc,
             filter,
+            reference_count: usize::MAX,
             cancel,
             call_cancel,
             last_scan_cancelled: false,
@@ -1050,6 +1053,7 @@ impl BlockStream {
         source: BlockSource,
         verify_crc: bool,
         filter: RecordFilter,
+        reference_count: usize,
         cancel: Option<CancelToken>,
         call_cancel: Option<CancelToken>,
         progress: Option<Arc<Progress>>,
@@ -1098,6 +1102,7 @@ impl BlockStream {
             file_len,
             verify_crc,
             filter,
+            reference_count,
             cancel,
             call_cancel,
             last_scan_cancelled: false,
@@ -1280,6 +1285,12 @@ impl BlockStream {
     #[inline(always)]
     pub(crate) fn last_scan_cancelled(&self) -> bool {
         self.last_scan_cancelled
+    }
+
+    /// The number of contigs in the header, for [`crate::reader::check_later_contig`].
+    #[inline(always)]
+    pub(crate) fn reference_count(&self) -> usize {
+        self.reference_count
     }
 
     #[inline(always)]

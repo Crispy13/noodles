@@ -2189,6 +2189,7 @@ impl SampleState {
             return Ok(());
         };
 
+        let reference_count = stream.reference_count();
         while cursor.chunk_idx < chunks.len() {
             let chunk = chunks[cursor.chunk_idx];
             if !cursor.chunk_started {
@@ -2219,6 +2220,7 @@ impl SampleState {
                         return Ok(ControlFlow::Continue(()));
                     }
                     if rec_ref > tid {
+                        crate::reader::check_later_contig(rec_ref, reference_count)?;
                         *exhausted = true;
                         found_stop = true;
                         return Ok(ControlFlow::Break(()));

@@ -47,6 +47,7 @@ commit `5fe581b32` has them.
   - [A query that starts in the loaded block stops at its own end](#a-query-that-starts-in-the-loaded-block-stops-at-its-own-end)
   - [Queries of nearby regions use blocks again](#queries-of-nearby-regions-use-blocks-again)
   - [Merge of noodles 0.122.0 (`beb1c9640`): no confirmed effect](#merge-of-noodles-01220-beb1c9640-no-confirmed-effect)
+  - [Region scans fail at a contig number that is not in the header: no confirmed effect](#region-scans-fail-at-a-contig-number-that-is-not-in-the-header-no-confirmed-effect)
 
 ## How benchmarks are run and compared
 
@@ -1831,3 +1832,55 @@ gap=64K) +2.3%; `csi_bench` 300 x 1 kbp noodles CSI +3.4%, 100 x 100 kbp BAI +2.
 `bam_io_bench` stock FASTQ decode -2.0%, `batched_pileup_bench` B rust-htslib (N=10000 bp) +2.6%,
 `io_api_bench` stock 10 x 5 Mbp with 12 threads +2.4% and 1 x 64 Mbp with 1 thread -2.4%, and
 `stream_bench` stock File -2.4% and Pipe -2.5%. The rest did not move.
+
+### Region scans fail at a contig number that is not in the header: no confirmed effect
+
+A region scan ends at the first record that sorts after its contig. It now checks there that the
+header has that record's contig, and fails if not (`check_later_contig`). The check runs once per
+scan at most, not once per record.
+
+Before is `693407099` (build `69340709944a`), after the changed code (build
+`69340709944a-dc86e4e21`), both built by `benchmarks/bench_cycle.sh build` with 12 layouts, 12
+threads, input `tmp/bench_data/chr20_slice.bam`. After the build only Markdown files and
+`history.csv` changed. Full run: `tmp/bench/runs/r26` (every program, 2 rounds in ABBA order;
+`history.csv` round `r26-2026-12-23`). Rerun of the 89 flagged rows: `tmp/bench/runs/r26-rerun` (4
+rounds); outcomes in `tmp/r6/r26_compare2.txt`.
+
+10 of the 387 rows are past the moved test after the rerun, 4 faster and 6 slower. Of this crate's 4,
+one is slower: pileup over tiled regions, +3.9%. `bench_cycle.sh instr` counts the same instructions
+for it in both builds (-0.03%), and for the other 3 no more than before (-0.18% to 0.00%; 3 runs
+each, `tmp/r6/r26_instr.txt`). The 4 stock rows are within 0.02%, except the level 1 writer row
+(+0.31%, where the runs of one build differ by 0.4%; `tmp/r6/r26_instr2.txt`). So none is counted as
+an effect of the change, faster or slower: all are left unresolved, and the current-state tables stay
+as they are. The cause of the differences was not looked into. Median ms, the 2 rounds of the full
+run, then the 4 of the rerun, with the change over the 6 rounds:
+
+| Row | before | after | change |
+|---|---:|---:|---:|
+| `depth_cap_bench` TILED `par-pileup-regions` | 325.7 / 335.5 / 326.2 / 325.9 / 369.4 / 342.0 | 368.0 / 341.9 / 341.6 / 350.4 / 343.1 / 357.2 | +3.9% |
+| `depth_cap_bench` C `par-windows-500` | 24.2 / 24.4 / 25.4 / 24.2 / 22.5 / 22.7 | 22.7 / 22.9 / 22.7 / 22.7 / 23.6 / 23.3 | -3.8% |
+| `chunk_sweep` 10 x 5 Mbp, 1024 KiB, `par_depth` | 112.8 / 121.7 / 111.2 / 111.2 / 117.9 / 114.7 | 115.1 / 107.5 / 110.9 / 110.5 / 110.8 / 109.3 | -3.7% |
+| `write_bench` pipe level 6 `write_raw_record` | 1557.8 / 1542.9 / 1484.1 / 1401.9 / 1550.6 / 1458.8 | 1459.0 / 1448.9 / 1460.3 / 1413.4 / 1424.7 / 1420.1 | -4.1% |
+| stock: `fast_api_bench` 300 x 1 kbp, light, 12 threads, `query().records()` | 3379.2 / 3405.0 / 3332.1 / 3276.1 / 3297.9 / 3392.8 | 3402.5 / 3427.7 / 3479.4 / 3405.1 / 3399.0 / 3401.2 | +2.2% |
+| stock: `io_api_bench` whole file, light, 1 thread, `records()` | 1137.9 / 1115.0 / 1111.9 / 1111.5 / 1083.2 / 1066.4 | 1131.1 / 1124.3 / 1147.7 / 1120.0 / 1119.5 / 1117.3 | +2.0% |
+| stock: `write_bench` level 1 `write_alignment_record(RecordBuf)` | 101.0 / 101.1 / 101.8 / 96.4 / 97.3 / 99.4 | 101.8 / 100.7 / 101.0 / 104.2 / 109.9 / 100.8 | +3.6% |
+| stock: `write_bench` level 6 `write_record(bam::Record)` | 95.0 / 96.2 / 88.0 / 91.6 / 88.5 / 88.1 | 99.3 / 89.2 / 89.6 / 95.5 / 100.8 / 91.5 | +3.3% |
+| htslib: `depth_cap_bench` C `hts-batch-500` | 56.4 / 55.3 / 57.8 / 54.7 / 55.4 / 57.7 | 55.4 / 60.9 / 54.6 / 61.8 / 60.4 / 54.6 | +3.0% |
+| htslib: `write_bench` subset level 6 keep-all, read + write | 2331.0 / 2424.6 / 2320.1 / 2290.5 / 2451.7 / 2299.2 | 2311.2 / 2256.6 / 2274.4 / 2291.1 / 2244.2 / 2239.6 | -3.5% |
+
+Also unresolved by the compare itself: `chunk_sweep` 30 x 1 Mbp, 1024 KiB `par_depth` +2.4%,
+`pileup().for_each` +2.8% and `par_query_fold` +2.6%, and 128 KiB `par_query_fold` -2.3%; 10 x 5 Mbp,
+4096 KiB `par_depth` -4.2%, `pileup().for_each` -3.0% and `par_query_fold` -2.5%, and 1024 KiB
+`pileup().for_each` -2.3%; 1 x 64 Mbp, 4096 KiB `par_query_fold` -2.5%, 1024 KiB `par_depth` -2.2%,
+512 KiB `par_query_fold` +2.4% and 256 KiB `pileup().for_each` +2.4%; `depth_cap_bench` B `par-sites`
++2.1%, TILED `par-windows` +3.1% (-0.03% instructions) and WHOLE `par-pileup` -2.5%; `ergo_bench` 10 x
+5 Mbp prototype `query().read_record()` -10.8% (269-278 ms in the full run and 180-204 ms in the rerun
+for the same old build) and whole file, light `bam_records().par_bridge()` -2.4%; `fast_api_bench` 300
+x 1 kbp light `query().records()` +2.1%; `multi_mid_bench` 28 BAMs with 100 kbp regions +2.2%;
+`one_mbp_bench` `par_query_to_writer` with 10 regions +5.4% (explicit 4 MiB + 1) and +4.6%
+(adaptive), each from one slow run of the 6; `write_bench` subset level 6 whole contig
+`par_query_to_writer` (`recompress(true)`) -2.0%; and the controls `batched_pileup_bench` C
+rust-htslib (N=500 bp) -2.0%, `depth_cap_bench` on the deep sites, uncapped, `hts-batch-2000` +4.8% and B
+`hts-batch-2000` +3.2%, `hts-batch-10000` +2.8% and `hts-persite` +2.2%, `fast_api_bench` stock whole
+file with 12 threads -3.7%, `stream_bench` stock Pipe +2.1%, `write_bench` stock level 1
+`write_record(bam::Record)` +4.4% and rust-htslib subset level 1 keep-all -2.2%. The rest did not move.

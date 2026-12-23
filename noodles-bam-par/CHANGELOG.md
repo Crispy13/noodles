@@ -64,6 +64,13 @@
     had never reached the sync. `fuzz_bgzf_and_record` also streams records through valid BGZF
     blocks.
 
+  * bam-par/fuzz: `fuzz_stream_reader` and `fuzz_indexed_query` also break one BAM record inside
+    undamaged blocks (its size, name length, CIGAR count, sequence length, contig number,
+    position, a CIGAR operation, or any byte), and `fuzz_indexed_query` also checks
+    `ParallelReader::query`, with tasks of 1 byte to 16 KiB. The differences of
+    `ParallelReader::query` from `noodles-bam` on such records are documented and pinned
+    (`src/tests/malformed_records.rs`); its docs promised the same errors.
+
   * bam-par/fuzz: three differential targets compare the drop-in readers with stock noodles on
     valid and damaged files built from the input: `fuzz_bgzf_reader` (`bgzf::Reader`: reads,
     `fill_buf`, seeks, positions, error kinds), `fuzz_stream_reader` (`StreamReader` and
@@ -553,6 +560,15 @@
     (use `read_raw_record`). They forward to the new names, and return `bool` as before.
 
 ### Fixed
+
+  * bam-par: a region call lost reads without an error if a record in the middle of the region had
+    a contig number that is not in the header. The scan took it for the first record after the
+    region and ended there. `ParallelReader::query`, `par_fetch_regions*`, the window, depth and
+    pileup calls, `par_query_to_writer` and `MultiBamReader` were affected; only a broken file
+    has such a record. It is now `InvalidData`, as in htslib, after the records before it.
+    `noodles-bam`, and so `io::Reader` and `io::IndexedReader`, leaves the record out and goes on.
+    No confirmed effect on speed (`BENCHMARKS.md`, Region scans fail at a contig number that is not in
+    the header).
 
   * bam-par/bgzf: a region query that starts in the block that `bgzf::Reader` has loaded, as
     queries of sorted, nearby regions often do, kept the read-ahead limit of the query before, or

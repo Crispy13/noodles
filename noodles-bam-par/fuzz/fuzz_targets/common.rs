@@ -4,7 +4,8 @@
 //! fuzz input as a BGZF file stops at the first block. These helpers build real files from the
 //! fuzz input instead, with stock `noodles-bam` and `noodles-bgzf`: BAM records with fuzz-chosen
 //! fields (the rest drawn from a generator seeded by the input), BGZF blocks of fuzz-chosen
-//! sizes, a BAI from the stock indexer, and one fuzz-chosen kind of damage.
+//! sizes, a BAI from the stock indexer, and one fuzz-chosen kind of damage: to the BGZF file
+//! ([`damage`]), or to one BAM record before it is compressed ([`break_record`]).
 
 // Each target includes this file with `#[path]` and uses only some of it.
 #![allow(dead_code)]
@@ -12,6 +13,7 @@
 use std::{
     io::{Cursor, Write},
     num::NonZero,
+    ops::Range,
 };
 
 use libdeflater::Decompressor;
@@ -398,9 +400,10 @@ pub fn encode(header: &sam::Header, records: &[RecordBuf]) -> Option<Vec<u8>> {
     Some(writer.into_inner())
 }
 
-/// The record payloads (the bytes after each `block_size`) of an uncompressed BAM stream, by
-/// the spec's framing of the header and records.
-pub fn spec_payloads(bam: &[u8]) -> Vec<&[u8]> {
+/// Where the record payloads (the bytes after each `block_size`) of an uncompressed BAM stream
+/// are, by the spec's framing of the header and records. Ends at a record that the stream does
+/// not hold whole (after [`break_record`] changed a `block_size`).
+pub fn record_ranges(bam: &[u8]) -> Vec<Range<usize>> {
     let u32_at = |i: usize| u32::from_le_bytes(bam[i..i + 4].try_into().expect("4 bytes")) as usize;
     assert_eq!(&bam[..4], b"BAM\x01", "BAM magic");
     let mut i = 8 + u32_at(4); // magic, l_text, text
@@ -409,13 +412,143 @@ pub fn spec_payloads(bam: &[u8]) -> Vec<&[u8]> {
     for _ in 0..n_ref {
         i += 4 + u32_at(i) + 4; // l_name, name, l_ref
     }
-    let mut payloads = Vec::new();
-    while i < bam.len() {
-        let block_size = u32_at(i);
-        payloads.push(&bam[i + 4..i + 4 + block_size]);
-        i += 4 + block_size;
+    let mut ranges = Vec::new();
+    while i + 4 <= bam.len() {
+        let (start, end) = (i + 4, i + 4 + u32_at(i));
+        if end > bam.len() {
+            break;
+        }
+        ranges.push(start..end);
+        i = end;
     }
-    payloads
+    ranges
+}
+
+/// The record payloads of an uncompressed BAM stream ([`record_ranges`]).
+pub fn spec_payloads(bam: &[u8]) -> Vec<&[u8]> {
+    record_ranges(bam).into_iter().map(|r| &bam[r]).collect()
+}
+
+/// A record that [`break_record`] changed.
+#[derive(Clone, Copy, Debug)]
+pub struct BrokenRecord {
+    /// Which of its fields.
+    pub what: &'static str,
+    /// Its index in the file.
+    pub at: usize,
+}
+
+/// The largest `block_size` that the fuzz targets give stock to read: it allocates what the field
+/// says (up to 4 GiB) before it reads the record. More than any file here has.
+const MAX_BLOCK_SIZE: usize = 1 << 22;
+
+/// Changes one field of one record of the uncompressed BAM stream `bam` in place, mostly to a
+/// value that is wrong or just past a limit. `None` if the stream has no records.
+///
+/// The length of the stream stays the same, so with stored blocks (`CompressionLevel::NONE`) an
+/// index of the unchanged file is still right.
+///
+/// With `reframe`, a wrong `block_size` can also be one that a reader accepts, so that it takes
+/// the bytes after the record for the wrong fields. That is only for readers of the whole
+/// stream: a query goes on in its next chunk instead, where the sizes that stock would read
+/// (and allocate) can't be told here.
+pub fn break_record(
+    u: &mut Unstructured<'_>,
+    bam: &mut [u8],
+    reframe: bool,
+) -> Result<Option<BrokenRecord>> {
+    // Offsets in a payload (SAM spec, section 4.2).
+    const REF_ID: usize = 0;
+    const POS: usize = 4;
+    const L_READ_NAME: usize = 8;
+    const N_CIGAR_OP: usize = 12;
+    const L_SEQ: usize = 16;
+    const READ_NAME: usize = 32;
+
+    let ranges = record_ranges(bam);
+    if ranges.is_empty() {
+        return Ok(None);
+    }
+    let at = u.choose_index(ranges.len())?;
+    let (start, len) = (ranges[at].start, ranges[at].len());
+    let small = u.int_in_range(-4..=4)?;
+    let n_ref = CONTIGS.len() as i32;
+    let near = |old: i32| old.wrapping_add(small);
+    let i32_at = |i: usize| i32::from_le_bytes(bam[i..i + 4].try_into().expect("4 bytes"));
+
+    let what = match u.int_in_range(0..=7)? {
+        0 => {
+            let mut size = *u.choose(&[0, 31, MAX_BLOCK_SIZE as i32])?;
+            if reframe && u.ratio(2, 3)? {
+                size = *u.choose(&[32, 33, near(len as i32).max(0)])?;
+            }
+            bam[start - 4..start].copy_from_slice(&size.to_le_bytes());
+            if !sizes_are_small(bam, start - 4) {
+                bam[start - 4..start].fill(0);
+            }
+            "block_size"
+        }
+        1 => {
+            bam[start + L_READ_NAME] = u.arbitrary()?;
+            "l_read_name"
+        }
+        2 => {
+            let old = u16::from_le_bytes([bam[start + N_CIGAR_OP], bam[start + N_CIGAR_OP + 1]]);
+            let n = *u.choose(&[0, old.wrapping_add_signed(small as i16), u16::MAX])?;
+            bam[start + N_CIGAR_OP..][..2].copy_from_slice(&n.to_le_bytes());
+            "n_cigar_op"
+        }
+        3 => {
+            let old = i32_at(start + L_SEQ);
+            let n = *u.choose(&[0, near(old), -1, i32::MIN, i32::MAX])?;
+            bam[start + L_SEQ..][..4].copy_from_slice(&n.to_le_bytes());
+            "l_seq"
+        }
+        4 => {
+            let id = *u.choose(&[n_ref, n_ref + 5, i32::MAX, -2, i32::MIN, -1, 0, n_ref - 1])?;
+            bam[start + REF_ID..][..4].copy_from_slice(&id.to_le_bytes());
+            "ref_id"
+        }
+        5 => {
+            let old = i32_at(start + POS);
+            let any = u.int_in_range(0..=POSITIONS as i32)?;
+            let pos = *u.choose(&[near(old), any, -1, -2, i32::MIN, i32::MAX])?;
+            bam[start + POS..][..4].copy_from_slice(&pos.to_le_bytes());
+            "pos"
+        }
+        6 => {
+            let ops = usize::from(bam[start + N_CIGAR_OP])
+                + 256 * usize::from(bam[start + N_CIGAR_OP + 1]);
+            if ops == 0 {
+                return Ok(None);
+            }
+            let op = start + READ_NAME + usize::from(bam[start + L_READ_NAME]);
+            // The operation's kind and the low bits of its length.
+            bam[op + 4 * u.choose_index(ops)?] = u.arbitrary()?;
+            "CIGAR operation"
+        }
+        _ => {
+            bam[start + u.choose_index(len)?] ^= u.int_in_range(1..=255)?;
+            "one byte"
+        }
+    };
+    Ok(Some(BrokenRecord { what, at }))
+}
+
+/// Whether a reader that goes on from the `block_size` at `i` meets none above
+/// [`MAX_BLOCK_SIZE`] before one that it refuses.
+fn sizes_are_small(bam: &[u8], mut i: usize) -> bool {
+    while let Some(size) = bam.get(i..i + 4) {
+        let size = u32::from_le_bytes(size.try_into().expect("4 bytes")) as usize;
+        if size < 32 {
+            return true;
+        }
+        if size > MAX_BLOCK_SIZE {
+            return false;
+        }
+        i += 4 + size;
+    }
+    true
 }
 
 /// The BAI of a sorted BAM file, from the stock indexer, or `None` if it refuses the file.

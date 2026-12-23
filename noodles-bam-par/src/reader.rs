@@ -874,6 +874,7 @@ impl ParallelReader {
             self.source.clone(),
             self.verify_crc,
             self.filter,
+            self.header.reference_sequences().len(),
             Some(self.cancel_token.clone()),
             call_cancel.cloned(),
             self.progress.clone(),
@@ -3056,8 +3057,8 @@ impl ParallelReader {
         ParRecords::whole_file(self)
     }
 
-    /// Returns the records that intersect `region`, in file order, with the records, order and
-    /// errors of [`noodles_bam::io::Reader::query`], limited by the reader's filter.
+    /// Returns the records that intersect `region`, in file order, with the records and order of
+    /// [`noodles_bam::io::Reader::query`], limited by the reader's filter.
     ///
     /// The reader is only borrowed, so queries can run at the same time. A region that is one
     /// small task is read on the calling thread, so a tiny query does not wait for the pool.
@@ -3082,6 +3083,15 @@ impl ParallelReader {
     /// `NotFound` if the reader has no index, `InvalidInput` if `region` names a reference
     /// sequence that is not in the header or its interval is reversed. A region that starts
     /// beyond the end of its reference sequence selects nothing.
+    ///
+    /// Reading the records gives the errors described at [`ParallelRawRecords`]. For a broken
+    /// record in an undamaged BGZF block they differ from those of `noodles-bam`:
+    ///
+    /// - A record that is too short for its own fields is `InvalidData`, not `UnexpectedEof`.
+    /// - A record whose reference sequence ID is not in the header is `InvalidData`, as in
+    ///   htslib. `noodles-bam` leaves it out and goes on.
+    /// - A record that starts in the region can be returned with an invalid CIGAR operation in
+    ///   it. For a region with bounds, `noodles-bam` fails.
     pub fn query(&self, region: &Region) -> io::Result<Query<'_>> {
         Query::new(self, region)
     }
@@ -3929,6 +3939,7 @@ impl RegionRecordStream<'_> {
         let mut cursor_idx = 0usize;
         let mut active_targets: Vec<usize> = Vec::new();
         let mut next_target = 0usize;
+        let reference_count = self.stream.reference_count();
 
         for (chunk_idx, bgzf_chunk) in task.bgzf_chunks.iter().enumerate() {
             let chunk_hint_c = chunk_readahead_hint(&task.bgzf_chunks, chunk_idx);
@@ -3951,6 +3962,7 @@ impl RegionRecordStream<'_> {
                         return Ok(true);
                     }
                     if rec_ref > task.reference_sequence_id {
+                        check_later_contig(rec_ref, reference_count)?;
                         return Ok(false);
                     }
 
@@ -4185,6 +4197,27 @@ pub(crate) fn parse_raw_ref_and_pos(raw: &[u8]) -> io::Result<(Option<usize>, Op
     Ok((ref_id, align_start_bp))
 }
 
+/// Checks the contig number of a record that sorts after the contig of a region scan, and so ends
+/// the scan.
+///
+/// A number that the header does not have says nothing about the order of the file: more records
+/// of the region may follow, so ending there would lose them. It is an error, as in htslib
+/// (`sam_read1_bam`, which its region iterator uses).
+#[cold]
+#[inline(never)]
+pub(crate) fn check_later_contig(rec_ref: usize, reference_count: usize) -> io::Result<()> {
+    if rec_ref < reference_count {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "invalid BAM reference sequence ID {rec_ref}: the header has {reference_count} \
+             reference sequences"
+        ),
+    ))
+}
+
 #[inline]
 pub(crate) fn chunk_readahead_hint(bgzf_chunks: &[Chunk], idx: usize) -> u64 {
     let start_c = bgzf_chunks[idx].start().compressed();
@@ -4215,6 +4248,7 @@ pub(crate) fn stream_task_raw_bytes<F>(
 where
     F: FnMut(&[u8], usize) -> io::Result<bool>,
 {
+    let reference_count = stream.reference_count();
     for (idx, bgzf_chunk) in bgzf_chunks.iter().enumerate() {
         let hint_c = chunk_readahead_hint(bgzf_chunks, idx);
         let keep_going = stream.stream_raw_bytes_while_with_hint(
@@ -4230,6 +4264,7 @@ where
                     return Ok(true);
                 }
                 if rec_ref > ref_id {
+                    check_later_contig(rec_ref, reference_count)?;
                     return Ok(false);
                 }
 
@@ -5040,6 +5075,8 @@ pub(crate) struct PullFactory {
     source: BlockSource,
     verify_crc: bool,
     filter: RecordFilter,
+    /// The number of contigs in the header.
+    reference_count: usize,
     cancel: CancelToken,
     call_cancel: CancelToken,
     progress: Option<Arc<Progress>>,
@@ -5074,6 +5111,7 @@ impl PullFactory {
             source: reader.source.clone(),
             verify_crc: reader.verify_crc,
             filter,
+            reference_count: reader.header.reference_sequences().len(),
             cancel: reader.cancel_token.clone(),
             call_cancel,
             progress: reader.progress.clone(),
@@ -5087,6 +5125,7 @@ impl PullFactory {
             self.source.clone(),
             self.verify_crc,
             self.filter,
+            self.reference_count,
             Some(self.cancel.clone()),
             Some(self.call_cancel.clone()),
             self.progress.clone(),

@@ -2,7 +2,8 @@
 //! on damaged files.
 //!
 //! The fuzz input describes a BAM file (records, BGZF block sizes, compression level, sorted or
-//! not), one kind of damage, and the `StreamReader` settings (threads, batch size, read-ahead).
+//! not), one kind of damage (to the BGZF file, or to one record inside its blocks), and the
+//! `StreamReader` settings (threads, batch size, read-ahead).
 //! The stock reader gives the header, the records up to its first error, and that error. Then:
 //!
 //! - `StreamReader` must open when stock reads the header, with an equal header, give the same
@@ -95,16 +96,25 @@ fn run(data: &[u8]) -> Result<()> {
     };
     let header = common::header(shape.sorted);
     let records = common::records(&mut u, &mut rng, 200, shape)?;
-    let Some(raw) = common::encode(&header, &records) else {
+    let Some(mut raw) = common::encode(&header, &records) else {
         return Ok(());
     };
-    let payloads = common::spec_payloads(&raw);
-    let mut bytes = common::bgzf_blocks(&raw, &sizes, level);
     let filler = rng.filler(256);
     if u.is_empty() {
         u = Unstructured::new(&filler);
     }
-    let damage = common::damage(&mut u, &mut bytes)?;
+    // One kind of damage: a broken record in a quarter of the files, else maybe a broken block.
+    let broken = if u.ratio(1, 4)? {
+        common::break_record(&mut u, &mut raw, true)?
+    } else {
+        None
+    };
+    let payloads = common::spec_payloads(&raw);
+    let mut bytes = common::bgzf_blocks(&raw, &sizes, level);
+    let damage = match broken {
+        Some(broken) => broken.what,
+        None => common::damage(&mut u, &mut bytes)?,
+    };
     let ctx = format!(
         "damage {damage}, {threads} threads, batch_blocks {batch_blocks}, read-ahead {read_ahead}"
     );

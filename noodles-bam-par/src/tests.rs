@@ -21487,6 +21487,7 @@ mod cycle8_par_records;
 mod cycle8_query;
 mod cycle8_stream_cancel;
 mod depth_per_region;
+mod malformed_records;
 mod multi_sites_plan;
 mod reader_from_bgzf;
 mod record_decoder;
