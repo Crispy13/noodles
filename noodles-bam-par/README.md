@@ -405,9 +405,9 @@ records and their order, and the iterator types (`Query`, `Records` and `RecordB
 | | `noodles-bam` | `noodles-bam-par` |
 |---|---|---|
 | `records()` | continues from the current position | always starts at the first record |
-| `query_unmapped()` | records flagged unmapped from the last index position | the same records (`ParallelReader::query_unmapped`) |
+| `query_unmapped()` | records flagged unmapped from the last index position | the same records (`ParallelReader::query_unmapped`); `UnexpectedEof` if the file ends before that position |
 | `par_unmapped*` | n/a | only records with no reference sequence |
-| Broken record in an undamaged block | too short for its own fields: `UnexpectedEof`; contig number not in the header: `query` leaves it out; invalid CIGAR operation: `query` of a region with bounds fails | too short: `InvalidData`; contig number not in the header: `InvalidData` in `query` and every other region call, as in htslib; invalid CIGAR operation: `query` can return the record if it starts in the region |
+| Broken record in an undamaged block | too short for its own fields: `UnexpectedEof`; contig number not in the header: `query` leaves it out; invalid CIGAR operation: `query` of a region with bounds fails | too short: `InvalidData`, unless the reader's filter or `query_unmapped` leaves the record out; contig number not in the header: `InvalidData` in `query` and every other region call, as in htslib; invalid CIGAR operation: `query` can return the record if it starts in the region |
 | Open without an index | `IndexedReader` needs one | opens; calls that need an index return `NotFound` |
 | Cancelled run | n/a | `Interrupted` |
 | `RecordFilter` of the reader | n/a | limits `records`, `query`, `par_records` and every `par_*` |
@@ -424,12 +424,29 @@ Old names still work (they are deprecated, and forward to the new ones):
 
 ## Errors and cancellation
 
-Every call returns `io::Result`. A damaged BGZF block or a bad CRC32 is `InvalidData`, a cut file
-is `UnexpectedEof`, a missing index is `NotFound`. A record that is too short for its own fields is
-`InvalidData`. So is, in the region calls, a record whose contig number the header does not have,
-unless the reader's filter drops it: the rest of the region may follow it. A region with an unknown
-contig name, or with start after end, is `InvalidInput`; a region that starts past the end of its
-contig selects nothing (as in `noodles-bam` and htslib), and an end past the contig is clamped.
+Every call returns `io::Result`. A damaged BGZF block or a bad CRC32 is `InvalidData`, a missing
+index is `NotFound`. A region with an unknown contig name, or with start after end, is
+`InvalidInput`; a region that starts past the end of its contig selects nothing (as in
+`noodles-bam` and htslib), and an end past the contig is clamped.
+
+A file that was cut inside a block is `UnexpectedEof`. So is one that ends before a position that
+the index gives for a region or for the unmapped reads (`query_unmapped`, `par_unmapped*`). A read
+of the whole file can't tell that a file was cut exactly between two blocks, as in `noodles-bam`.
+
+These broken records are `InvalidData`:
+
+- A record that is too short for its own fields.
+- In the region calls, a record whose contig number the header does not have: the rest of the
+  region may follow it.
+- In the calls that read the whole file or the unmapped reads, a record that runs past the start
+  of the next chunk, because its size field is too large: the reads that it covers would be lost.
+  Without an index, and inside long parts of the file that the index does not divide, the chunk
+  starts are found by looking for records that follow each other. If a read carries whole BAM
+  records in an array, such a start can be wrong, and the call fails with this error on a valid
+  file: use `StreamReader`, which reads in file order.
+
+The first two are not checked in records that the reader's filter drops, nor in the mapped records
+that `query_unmapped` passes over.
 
 The iterators (`records`, `query(..).records()`, `raw_records`) deliver every record before a
 failure, then the error once, then end. `ParallelReader::par_records` cannot fail up front:

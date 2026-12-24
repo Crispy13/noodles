@@ -3087,7 +3087,8 @@ impl ParallelReader {
     /// Reading the records gives the errors described at [`ParallelRawRecords`]. For a broken
     /// record in an undamaged BGZF block they differ from those of `noodles-bam`:
     ///
-    /// - A record that is too short for its own fields is `InvalidData`, not `UnexpectedEof`.
+    /// - A record that is too short for its own fields is `InvalidData`, not `UnexpectedEof`. It
+    ///   is not checked if the reader's filter drops it.
     /// - A record whose reference sequence ID is not in the header is `InvalidData`, as in
     ///   htslib. `noodles-bam` leaves it out and goes on.
     /// - A record that starts in the region can be returned with an invalid CIGAR operation in
@@ -3120,8 +3121,14 @@ impl ParallelReader {
     ///
     /// # Errors
     ///
-    /// `NotFound` if the reader has no index, and the errors of planning the read of the tail of
-    /// the file. The iterator yields the errors described at [`ParallelRawRecords`].
+    /// `NotFound` if the reader has no index, `UnexpectedEof` if the file ends before the last
+    /// position of the index (it was cut, or the index is of another file), and the errors of
+    /// planning the read of the tail of the file. For such a cut file, `noodles-bam` gives
+    /// `InvalidInput` or no records and no error, depending on the position.
+    ///
+    /// The iterator yields the errors described at [`ParallelRawRecords`]. A mapped record is
+    /// passed over by its flag: if it is too short for its own fields, that is not an error, where
+    /// `noodles-bam` fails.
     pub fn query_unmapped(&self) -> io::Result<ParallelBamRecords<'_>> {
         let index = self.require_index()?;
         let mut filter = self.filter;
@@ -3543,6 +3550,12 @@ impl ParallelReader {
     /// # let _ = unmapped;
     /// # Ok::<_, std::io::Error>(())
     /// ```
+    ///
+    /// # Errors
+    ///
+    /// `NotFound` if the reader has no index, `UnexpectedEof` if the file ends before the position
+    /// where the index has the end of the placed records (the file was cut, or the index is of
+    /// another file), the errors of reading the records, and those of `f`.
     pub fn par_unmapped<T, F>(&self, f: F) -> io::Result<Vec<T>>
     where
         T: Send,
@@ -3551,7 +3564,8 @@ impl ParallelReader {
         self.par_unmapped_with(|| (), |_, idx, cs| f(idx, cs))
     }
 
-    /// Like [`Self::par_unmapped`], keeping reusable per-worker state `S`.
+    /// Like [`Self::par_unmapped`] (see there for the errors), keeping reusable per-worker state
+    /// `S`.
     ///
     /// # Examples
     ///
@@ -3583,10 +3597,9 @@ impl ParallelReader {
         let index = self.require_index()?;
         self.source.advise_sequential();
 
-        let eof_c = self.file_len.min((1u64 << 48) - 1);
-        let eof_vpos = VirtualPosition::new(eof_c, 0).unwrap_or(VirtualPosition::MAX);
         let start_vpos = find_unmapped_start_vpos(self.header_end, index);
-        if start_vpos >= eof_vpos {
+        let eof_vpos = tail_end(self.file_len, start_vpos)?;
+        if start_vpos == eof_vpos {
             return Ok(Vec::new());
         }
 
@@ -3796,8 +3809,8 @@ impl ChunkStream<'_> {
             .stream_raw_while(self.chunk.start, self.chunk.end, |raw, rec| {
                 f(raw, rec)?;
                 Ok(true)
-            })
-            .map(|_| ())
+            })?;
+        self.stream.check_chunk_end(self.chunk.end)
     }
 
     /// [`Self::for_each_raw_record`] that also passes each record's block-level extent.
@@ -3806,23 +3819,22 @@ impl ChunkStream<'_> {
         F: FnMut(&[u8], RecordRef<'_>, &RecExt<'_>) -> io::Result<()>,
     {
         let chunk = self.chunk;
-        self.stream
-            .stream_raw_ext_while::<true, _>(
-                chunk.start,
-                chunk.end,
-                chunk.end.compressed(),
-                |raw, ext| {
-                    let rec = RecordRef::new(raw).ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "BAM record shorter than 32 bytes",
-                        )
-                    })?;
-                    f(raw, rec, ext)?;
-                    Ok(true)
-                },
-            )
-            .map(|_| ())
+        self.stream.stream_raw_ext_while::<true, _>(
+            chunk.start,
+            chunk.end,
+            chunk.end.compressed(),
+            |raw, ext| {
+                let rec = RecordRef::new(raw).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "BAM record shorter than 32 bytes",
+                    )
+                })?;
+                f(raw, rec, ext)?;
+                Ok(true)
+            },
+        )?;
+        self.stream.check_chunk_end(chunk.end)
     }
 }
 
@@ -5051,6 +5063,7 @@ where
                     Ok(go)
                 },
             )?;
+            stream.check_chunk_end(chunk.end)?;
         }
         PullJob::Region(task) => {
             let mut region = RegionRecordStream { stream, task };
@@ -5300,16 +5313,36 @@ pub(crate) fn plan_pull_chunks(
     Ok(chunks)
 }
 
+/// The end of the file, for a read from `start` to there.
+///
+/// Fails with `UnexpectedEof` if `start`, a position of the index, lies past it: the file was cut
+/// before the records that the read is for. A `start` at the end is valid: a file that has no
+/// such records and no BGZF end marker.
+fn tail_end(file_len: u64, start: VirtualPosition) -> io::Result<VirtualPosition> {
+    let eof_c = file_len.min((1u64 << 48) - 1);
+    let end = VirtualPosition::new(eof_c, 0).unwrap_or(VirtualPosition::MAX);
+    if start > end {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!(
+                "the unmapped reads start at compressed offset {}, beyond the {file_len}-byte file \
+                 (truncated BAM or stale index?)",
+                start.compressed()
+            ),
+        ));
+    }
+    Ok(end)
+}
+
 /// Plans the tail of the file, from `start` to the end, as chunks of about `target` compressed
-/// bytes.
+/// bytes. Fails if `start` lies past the end ([`tail_end`]).
 pub(crate) fn plan_pull_tail(
     reader: &ParallelReader,
     start: VirtualPosition,
     target: u64,
     call_cancel: &CancelToken,
 ) -> io::Result<Vec<ByteChunk>> {
-    let eof_c = reader.file_len.min((1u64 << 48) - 1);
-    let eof_vpos = VirtualPosition::new(eof_c, 0).unwrap_or(VirtualPosition::MAX);
+    let eof_vpos = tail_end(reader.file_len, start)?;
     let cfg = PlanConfig {
         target_chunk_bytes: reader.plan_config.target_chunk_bytes.min(target),
         ..reader.plan_config
@@ -5374,6 +5407,11 @@ pub(crate) fn plan_pull_tail(
 /// Cancelling after the last record was delivered is a clean end of iteration; a cancel before
 /// that, also one that arrives while the first jobs are dispatched, is never a clean end. A new
 /// iterator created after [`CancelToken::reset`] starts from the beginning.
+///
+/// A record that runs past the start of the next chunk of the file is [`io::ErrorKind::InvalidData`]
+/// after the records up to and including it: its size field or the index is wrong, or the chunk
+/// start was found by a search and is wrong ([crate docs](crate#errors-and-cancellation)). Region
+/// iterators ([`Query`]) don't check this.
 ///
 /// # Examples
 ///

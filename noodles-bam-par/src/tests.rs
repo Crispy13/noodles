@@ -21476,6 +21476,7 @@ mod audit_c8;
 mod audit_pileup;
 mod bgzf_defaults;
 mod csi_loffset;
+mod cut_tail;
 mod cycle7_batch_b;
 mod cycle7_batch_c;
 mod cycle8_batch_a;

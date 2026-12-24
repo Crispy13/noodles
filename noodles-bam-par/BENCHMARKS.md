@@ -48,6 +48,7 @@ commit `5fe581b32` has them.
   - [Queries of nearby regions use blocks again](#queries-of-nearby-regions-use-blocks-again)
   - [Merge of noodles 0.122.0 (`beb1c9640`): no confirmed effect](#merge-of-noodles-01220-beb1c9640-no-confirmed-effect)
   - [Region scans fail at a contig number that is not in the header: no confirmed effect](#region-scans-fail-at-a-contig-number-that-is-not-in-the-header-no-confirmed-effect)
+  - [A chunk of a whole-file read must end where the next one starts: no confirmed effect](#a-chunk-of-a-whole-file-read-must-end-where-the-next-one-starts-no-confirmed-effect)
 
 ## How benchmarks are run and compared
 
@@ -1884,3 +1885,92 @@ rust-htslib (N=500 bp) -2.0%, `depth_cap_bench` on the deep sites, uncapped, `ht
 `hts-batch-2000` +3.2%, `hts-batch-10000` +2.8% and `hts-persite` +2.2%, `fast_api_bench` stock whole
 file with 12 threads -3.7%, `stream_bench` stock Pipe +2.1%, `write_bench` stock level 1
 `write_record(bam::Record)` +4.4% and rust-htslib subset level 1 keep-all -2.2%. The rest did not move.
+
+### A chunk of a whole-file read must end where the next one starts: no confirmed effect
+
+The calls that read the whole file or the unmapped reads now check after each chunk that its last
+record did not run past the start of the next chunk (`BlockStream::check_chunk_end`). The check runs
+once per chunk, not once per record.
+
+Before is `53d248e3a` (build `53d248e3a014`), after the changed code (build
+`53d248e3a014-df6ab1888`), both built by `benchmarks/bench_cycle.sh build` with 12 layouts, 12
+threads, input `tmp/bench_data/chr20_slice.bam`. After the build only Markdown files and
+`history.csv` changed. Full run: `tmp/bench/runs/r27` (every program, 2 rounds in ABBA order;
+`history.csv` round `r27-2026-12-23`). Rerun of the 136 flagged rows: `tmp/bench/runs/r27-rerun` (4
+rounds).
+
+The rerun was halted after 94 of its 145 program runs, and continued the next morning after a
+restart of the machine. The halt fell between the two halves of round 2 of `depth_cap_bench`: the
+new build ran before it and the old one after it, when the same build was faster. That rerun had 9
+rows of the program past the moved test, 7 of them htslib rows (+3.5% to +10.2%), and `par-sites` on
+B at +10.1% (`tmp/r6/r27_compare2.txt`). So the flagged rows of this program were run again without
+a break (`tmp/bench/runs/r27-rerun-depthcap`, 4 rounds), and the outcomes below use those runs
+instead (`tmp/r6/r27_compare3.txt`).
+
+29 of the 387 rows are past the moved test, 18 faster and 11 slower. 11 of the 29 do not use this
+crate. Of the 18 that do, 8 are slower and 10 faster. `bench_cycle.sh instr` counts the same
+instructions in both builds for these 18, within 0.05% (3 runs each; the faster rows of one program
+in one count; `tmp/r6/r27_instr.txt` and `tmp/r6/r27_instr2.txt`). So none is counted as an effect
+of the change, faster or slower: all are left unresolved, and the current-state tables stay as they
+are. The machine was noisier than in earlier rounds: most rows of the rerun took longer than in the
+full run in both builds, some twice as long. The cause was not looked into. Median ms, the 2 rounds
+of the full run, then the 4 of the rerun, with the change over the 6 rounds:
+
+| Row | before | after | change |
+|---|---:|---:|---:|
+| `chunk_sweep` 10 x 5 Mbp, 256 KiB, `par_depth` | 100.4 / 97.3 / 134.3 / 133.2 / 129.1 / 142.9 | 97.3 / 108.1 / 133.4 / 137.4 / 142.6 / 141.2 | +3.1% |
+| `chunk_sweep` 1 x 64 Mbp, 1024 KiB, `pileup().for_each` | 401.4 / 405.6 / 531.3 / 526.9 / 514.8 / 566.3 | 451.2 / 403.6 / 567.3 / 553.7 / 544.5 / 521.7 | +3.4% |
+| `fast_api_bench` whole file, heavy, `bam_records()` | 2357.9 / 2375.7 / 2483.8 / 2457.4 / 2412.0 / 2580.9 | 2493.4 / 2505.3 / 2523.1 / 2502.4 / 2507.2 / 2754.6 | +4.2% |
+| `fast_api_bench` 300 x 1 kbp, light, `query().read_record()` | 82.8 / 85.7 / 88.2 / 91.4 / 84.2 / 85.3 | 86.9 / 87.0 / 87.9 / 87.0 / 83.6 / 101.0 | +2.9% |
+| `io_api_bench` 1 x 64 Mbp, light, `io::IndexedReader` `query().records()` | 487.3 / 471.3 / 428.9 / 627.2 / 683.2 / 728.9 | 517.2 / 498.5 / 443.3 / 534.3 / 1050.7 / 750.7 | +7.8% |
+| `longread_bench` `raw_records().next_into` | 200.7 / 201.0 / 222.2 / 219.6 / 216.0 / 208.6 | 208.7 / 206.3 / 253.1 / 232.9 / 209.8 / 210.8 | +4.0% |
+| `pull_bench` `raw_records().next_into` | 138.7 / 159.7 / 244.1 / 246.4 / 240.0 / 244.2 | 137.9 / 181.6 / 248.6 / 260.3 / 249.4 / 242.1 | +3.8% |
+| `write_bench` subset level 1, 1000 regions, `par_query_to_writer` (`recompress(true)`) | 358.0 / 369.8 / 349.7 / 347.1 / 351.9 / 353.7 | 402.4 / 383.0 / 377.1 / 418.7 / 341.1 / 358.4 | +6.8% |
+| `batched_pileup_bench` B `par_pileup_windows` (N=2000 bp) | 59.1 / 52.6 / 75.5 / 70.2 / 71.2 / 75.3 | 54.1 / 49.7 / 74.5 / 69.6 / 72.0 / 65.9 | -4.7% |
+| `batched_pileup_bench` B `par_fetch_regions` (1bp, gap=512K) | 22.3 / 18.6 / 26.2 / 26.3 / 25.0 / 28.6 | 18.5 / 19.8 / 27.6 / 25.0 / 25.8 / 24.3 | -4.2% |
+| `batched_pileup_bench` B `par_fetch_regions` (N=2000bp, gap=64K) | 20.2 / 17.0 / 24.5 / 24.8 / 24.8 / 25.0 | 17.0 / 18.3 / 26.5 / 23.3 / 23.9 / 22.9 | -3.4% |
+| `batched_pileup_bench` B `par_fetch_regions` (N=2000bp, gap=256K) | 20.4 / 17.0 / 23.9 / 25.4 / 25.0 / 26.1 | 17.3 / 18.1 / 23.5 / 24.3 / 23.1 / 22.0 | -6.6% |
+| `batched_pileup_bench` B `par_fetch_regions` (N=10000bp, gap=64K) | 19.9 / 16.7 / 23.6 / 24.7 / 23.6 / 24.0 | 16.7 / 17.9 / 23.2 / 23.5 / 22.2 / 22.3 | -5.0% |
+| `batched_pileup_bench` B `par_fetch_regions` (N=10000bp, gap=256K) | 19.7 / 16.7 / 23.5 / 24.4 / 22.2 / 26.4 | 16.8 / 17.8 / 23.0 / 23.6 / 21.9 / 21.9 | -5.7% |
+| `batched_pileup_bench` C `par_pileup_windows` (N=10000 bp) | 24.4 / 24.1 / 34.6 / 33.5 / 32.4 / 37.6 | 23.3 / 23.3 / 33.7 / 35.8 / 32.1 / 32.9 | -3.0% |
+| `chunk_sweep` 1 x 64 Mbp, 128 KiB, `par_depth` | 152.7 / 149.1 / 201.5 / 188.0 / 223.4 / 224.2 | 145.4 / 149.9 / 209.7 / 202.4 / 199.3 / 198.9 | -2.7% |
+| `depth_cap_bench` on the deep sites, uncapped, `par-windows-500` | 441.1 / 489.5 / 699.1 / 706.5 / 589.9 / 573.0 | 435.1 / 435.0 / 566.7 / 548.3 / 496.7 / 551.8 | -12.6% |
+| `write_bench` subset level 6 keep-all, `par_filter_to_writer` (`recompress(true)`) | 1532.1 / 1549.6 / 1570.9 / 1517.9 / 1503.5 / 1461.4 | 1479.4 / 1483.0 / 1545.2 / 1519.6 / 1427.5 / 1418.2 | -2.9% |
+| stock: `trait_route` whole file, light, `noodles_bam` reader on inflated memory, `read_record()` | 102.6 / 104.5 / 164.5 / 143.4 / 131.9 / 136.0 | 97.8 / 100.6 / 139.7 / 143.8 / 124.2 / 133.9 | -5.2% |
+| htslib: `depth_cap_bench` A `hts-persite` | 82.7 / 81.3 / 83.5 / 81.1 / 80.2 / 81.5 | 83.2 / 81.2 / 99.9 / 80.3 / 82.7 / 82.7 | +3.7% |
+| stock: `ergo_bench` 1 x 64 Mbp, light, `MultithreadedReader` `query().records()` | 450.7 / 446.2 / 605.2 / 711.9 / 678.9 / 690.0 | 483.5 / 468.4 / 813.2 / 744.5 / 680.8 / 664.5 | +7.3% |
+| stock: `io_api_bench` 300 x 200 bp every 2 kbp, light, 12 threads, `query().records()` | 3594.7 / 3494.8 / 3762.6 / 4487.4 / 5085.0 / 5377.8 | 3593.5 / 3563.8 / 3601.6 / 4726.6 / 5519.2 / 5519.6 | +2.3% |
+| htslib: `batched_pileup_bench` A rust-htslib (N=500 bp) | 19.1 / 18.5 / 24.2 / 25.1 / 25.5 / 25.3 | 17.6 / 17.9 / 23.2 / 25.1 / 23.4 / 23.7 | -5.0% |
+| htslib: `batched_pileup_bench` A rust-htslib (N=2000 bp) | 19.2 / 18.5 / 24.2 / 25.6 / 25.0 / 24.4 | 19.2 / 18.1 / 23.7 / 23.5 / 23.2 / 24.1 | -3.5% |
+| htslib: `batched_pileup_bench` C rust-htslib (N=500 bp) | 65.0 / 54.9 / 75.5 / 79.9 / 79.5 / 86.8 | 54.9 / 58.9 / 74.2 / 74.6 / 70.8 / 70.9 | -8.0% |
+| htslib: `batched_pileup_bench` C rust-htslib (N=2000 bp) | 54.2 / 48.2 / 60.7 / 63.2 / 65.4 / 66.8 | 48.2 / 49.3 / 60.5 / 60.7 / 56.1 / 57.5 | -7.1% |
+| htslib: `depth_cap_bench` on the deep sites, uncapped, `hts-batch-500` | 1368.5 / 1363.4 / 2194.7 / 1794.6 / 1795.0 / 2391.0 | 1435.0 / 1379.6 / 1962.2 / 1748.7 / 1707.2 / 1788.6 | -6.7% |
+| htslib: `depth_cap_bench` on the deep sites, uncapped, `hts-batch-2000` | 1324.4 / 1469.0 / 2248.2 / 2689.4 / 2193.3 / 2210.0 | 1386.5 / 1411.8 / 2004.1 / 1735.6 / 1715.3 / 1995.9 | -13.9% |
+| htslib: `depth_cap_bench` on the deep sites, uncapped, `hts-batch-10000` | 1392.0 / 1375.7 / 2083.1 / 2004.0 / 2108.2 / 1995.7 | 1443.7 / 1421.9 / 2029.3 / 2003.5 / 1670.1 / 1816.2 | -4.6% |
+
+Also unresolved by the compare itself: `batched_pileup_bench` A `par_fetch_regions` (N=10000bp,
+gap=256K) -2.3%; `batched_pileup_bench` C `par_pileup_windows` (N=500 bp) -7.9%;
+`batched_pileup_bench` C `par_pileup_windows` (N=2000 bp) -3.9%; `chunk_sweep` 30 x 1 Mbp, 512 KiB,
+`par_query_fold` -2.2%; `chunk_sweep` 30 x 1 Mbp, 256 KiB, `par_query_fold` -2.4%; `chunk_sweep` 30
+x 1 Mbp, 128 KiB, `par_depth` -2.9%; `chunk_sweep` 10 x 5 Mbp, 128 KiB, `pileup().for_each` -2.2%;
+`chunk_sweep` 1 x 64 Mbp, 128 KiB, `par_query_fold` -2.5%; `depth_cap_bench` A `par-windows-500`
++2.9%; `depth_cap_bench` B `par-sites` +2.9%; `fast_api_bench` whole file, heavy, `par_records()`
++2.8%; `fast_api_bench` 300 x 1 kbp, light, `io::IndexedReader` `query().records()` +2.5%;
+`fast_api_bench` 300 x 1 kbp, light, `query().par_records()` +2.3%; `fast_api_bench` 100 x 100 kbp,
+light, `query().records()` -2.5%; `fast_api_bench` 100 x 100 kbp, heavy, `query().read_record()`
+-2.1%; `fast_api_bench` 100 x 100 kbp, heavy, `query().par_records()` -2.4%; `io_api_bench` 100 x
+100 kbp, light, `io::IndexedReader` `query().read_record()` +3.5%; `multi_mid_bench` 8 BAMs, 300 kbp
+regions -3.1%; `multi_mid_bench` 8 BAMs, 1 Mbp regions -2.5%; `multi_mid_bench` 28 BAMs, 300 kbp
+regions -2.5%; `one_mbp_bench` 30 x 1 Mbp, explicit 4 MiB + 1, `par_query_fold` +2.5%;
+`one_mbp_bench` 30 x 1 Mbp, adaptive, `par_query_fold` -3.0%; `one_mbp_bench` 30 x 1 Mbp, adaptive,
+`par_query_to_writer` with 10 regions -3.2%; `trait_route` whole file, light, `next_into()` -4.7%;
+`trait_route` 300 x 1 kbp, stock reader on this crate's BGZF layer and index -2.4%; `write_bench`
+level 1 `write_raw_record` -4.1%; `write_bench` subset level 1 keep-all, `par_filter_to_writer`
+(`recompress(true)`) +4.1%; and the controls `batched_pileup_bench` A rust-htslib (N=10000 bp)
+-2.2%; `batched_pileup_bench` C rust-htslib (N=10000 bp) -4.5%; `depth_cap_bench` B `hts-batch-500`
++2.2%; `io_api_bench` 100 x 100 kbp, light, 1 thread, `query().records()` -3.2%; `io_api_bench` 1 x
+64 Mbp, light, 1 thread, `query().records()` -2.9%; `trait_route` whole file, light,
+`MultithreadedReader` `read_record()` +7.7%; `trait_route` 300 x 1 kbp, stock reader, 1 thread,
+`query().records()` -2.6%; `write_bench` level 1 stock writer (`write_all`) -4.3%; `write_bench`
+level 1 rust-htslib writer -2.8%. The 8 slower ones of this crate execute the same instructions in
+both builds as well, within 0.05%. The rest did not move.

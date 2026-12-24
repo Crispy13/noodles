@@ -801,6 +801,8 @@ pub struct BlockStream {
     call_cancel: Option<CancelToken>,
     /// The last record scan ended because of cancellation (see [`Self::last_scan_cancelled`]).
     last_scan_cancelled: bool,
+    /// The last record scan reached its end inside a record (see [`Self::check_chunk_end`]).
+    last_scan_overran: bool,
     progress: Option<Arc<Progress>>,
     pending_comp_bytes: u64,
     pending_uncomp_bytes: u64,
@@ -1021,6 +1023,7 @@ impl BlockStream {
             cancel,
             call_cancel,
             last_scan_cancelled: false,
+            last_scan_overran: false,
             progress,
             pending_comp_bytes: 0,
             pending_uncomp_bytes: 0,
@@ -1106,6 +1109,7 @@ impl BlockStream {
             cancel,
             call_cancel,
             last_scan_cancelled: false,
+            last_scan_overran: false,
             progress,
             pending_comp_bytes: 0,
             pending_uncomp_bytes: 0,
@@ -1285,6 +1289,36 @@ impl BlockStream {
     #[inline(always)]
     pub(crate) fn last_scan_cancelled(&self) -> bool {
         self.last_scan_cancelled
+    }
+
+    /// Fails with `InvalidData` if the last record scan went past `end`, its end, because a
+    /// record started before `end` and ended after it.
+    ///
+    /// This is for the chunks of a whole-file read, where the next chunk starts at `end`, so a
+    /// record must start there. If not, the records in between are lost, or the next chunk reads
+    /// the inside of a record. A scan that was stopped or cancelled before its end passes.
+    ///
+    /// Region scans don't check it, as in htslib: their ends come from the chunks of the index.
+    pub(crate) fn check_chunk_end(&self, end: VirtualPosition) -> io::Result<()> {
+        if !self.last_scan_overran {
+            return Ok(());
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "a BAM record runs past the start of the next chunk (compressed offset {}, \
+                 uncompressed offset {}): the size of a record or the index is wrong, or the \
+                 chunk start was found by a search and is wrong (`StreamReader` needs no search)",
+                end.compressed(),
+                end.uncompressed()
+            ),
+        ))
+    }
+
+    /// Whether the read position is after `(end_c, end_u)`.
+    fn is_past(&self, end_c: u64, end_u: usize) -> bool {
+        let cur_c = self.active_coffset();
+        cur_c > end_c || (cur_c == end_c && self.uoffset > end_u)
     }
 
     /// The number of contigs in the header, for [`crate::reader::check_later_contig`].
@@ -1475,6 +1509,7 @@ impl BlockStream {
         F: FnMut(&[u8], &RecExt<'_>) -> io::Result<ControlFlow<()>>,
     {
         self.track_straddle = EXT;
+        self.last_scan_overran = false;
         let end_hint_c = end_hint_c.max(end.compressed()).min(self.file_len);
         if !*started {
             *started = true;
@@ -1564,6 +1599,7 @@ impl BlockStream {
                 }
                 let next_c = self.active_next_coffset();
                 if (next_c > end_c || (next_c == end_c && end_u == 0)) || next_c >= self.file_len {
+                    self.last_scan_overran = self.is_past(end_c, end_u);
                     self.flush_progress();
                     return Ok(ScanStop::ReachedEnd);
                 }
@@ -1587,6 +1623,7 @@ impl BlockStream {
             let cur_coffset = self.active_coffset();
             let uncomp_len = self.active_uncomp_len();
             if cur_coffset > end_c || (cur_coffset == end_c && self.uoffset >= end_u) {
+                self.last_scan_overran = self.is_past(end_c, end_u);
                 self.flush_progress();
                 return Ok(ScanStop::ReachedEnd);
             }

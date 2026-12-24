@@ -1,5 +1,5 @@
-//! `StreamReader` and `io::Reader` give the records stock `noodles_bam::io::Reader` gives, also
-//! on damaged files.
+//! `StreamReader`, `io::Reader` and `ParallelReader::records` give the records stock
+//! `noodles_bam::io::Reader` gives, also on damaged files.
 //!
 //! The fuzz input describes a BAM file (records, BGZF block sizes, compression level, sorted or
 //! not), one kind of damage (to the BGZF file, or to one record inside its blocks), and the
@@ -12,6 +12,9 @@
 //!   promise stock's error kinds, so only that an error happens is compared.
 //! - `io::Reader` is a drop-in for the stock reader: the same header, records and error kinds,
 //!   with the default `bgzf::Reader` and with one of fuzz-chosen threads and read-ahead.
+//! - `ParallelReader::records`, without an index and in small chunks, so that most of them start
+//!   at a record start that it had to find, gives the same records, and fails where stock fails
+//!   (`common::check_sequential`).
 //!
 //! The three documented differences of this crate's BGZF reading are allowed: where the file ends
 //! inside a block header, stock reports a clean end and both readers here an error
@@ -25,14 +28,17 @@
 #[path = "common.rs"]
 mod common;
 
-use std::io::{self, Cursor};
+use std::{
+    io::{self, Cursor},
+    sync::Arc,
+};
 
 use libfuzzer_sys::{
     arbitrary::{Result, Unstructured},
     fuzz_target,
 };
 use noodles_bam::{self as bam, Record};
-use noodles_bam_par::{RawRecord, StreamReader, bgzf as pbgzf};
+use noodles_bam_par::{ParallelReaderBuilder, PlanConfig, RawRecord, StreamReader, bgzf as pbgzf};
 use noodles_sam as sam;
 
 /// What a reader gave: the header (or the error kind of reading it), the records, and the error
@@ -109,6 +115,7 @@ fn run(data: &[u8]) -> Result<()> {
     } else {
         None
     };
+    let target = u.int_in_range(1..=16_384)?;
     let payloads = common::spec_payloads(&raw);
     let mut bytes = common::bgzf_blocks(&raw, &sizes, level);
     let damage = match broken {
@@ -116,7 +123,8 @@ fn run(data: &[u8]) -> Result<()> {
         None => common::damage(&mut u, &mut bytes)?,
     };
     let ctx = format!(
-        "damage {damage}, {threads} threads, batch_blocks {batch_blocks}, read-ahead {read_ahead}"
+        "damage {damage}, {threads} threads, batch_blocks {batch_blocks}, read-ahead \
+         {read_ahead}, target {target}"
     );
 
     let (want, stock_pos) = {
@@ -187,6 +195,30 @@ fn run(data: &[u8]) -> Result<()> {
             );
         }
         assert_eq!(got.end, want_end, "io::Reader (custom {custom}) end, {ctx}");
+    }
+
+    // `ParallelReader::records`, unindexed: the same records; an error where stock has one.
+    let opened = ParallelReaderBuilder::from_source(Arc::new(bytes.clone()))
+        .threads(threads)
+        .plan_config(PlanConfig::default().with_target_chunk_bytes(target))
+        .build();
+    assert_eq!(
+        opened.is_ok(),
+        want.header.is_ok(),
+        "ParallelReader opens when stock reads the header, {ctx}: {:?}",
+        opened.as_ref().err()
+    );
+    if let Ok(parallel) = opened {
+        let mut iter = parallel.records();
+        let got = drain(Ok(parallel.header().clone()), |rec| iter.read_record(rec));
+        common::check_sequential(
+            "ParallelReader::records",
+            &(got.records, got.end),
+            &(want.records.clone(), want.end),
+            cut,
+            damage == "block_size",
+            &ctx,
+        );
     }
 
     let build = || {

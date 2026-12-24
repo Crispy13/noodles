@@ -11,7 +11,7 @@
 #![allow(dead_code)]
 
 use std::{
-    io::{Cursor, Write},
+    io::{self, Cursor, Write},
     num::NonZero,
     ops::Range,
 };
@@ -476,11 +476,22 @@ pub fn break_record(
     let near = |old: i32| old.wrapping_add(small);
     let i32_at = |i: usize| i32::from_le_bytes(bam[i..i + 4].try_into().expect("4 bytes"));
 
-    let what = match u.int_in_range(0..=7)? {
+    // Only a wrong `block_size` can hide whole records, so half of the changes are to that field
+    // where it may be any size.
+    let field = if reframe && u.ratio(1, 2)? {
+        0
+    } else {
+        u.int_in_range(0..=7)?
+    };
+    let what = match field {
         0 => {
             let mut size = *u.choose(&[0, 31, MAX_BLOCK_SIZE as i32])?;
             if reframe && u.ratio(2, 3)? {
-                size = *u.choose(&[32, 33, near(len as i32).max(0)])?;
+                // Up to the contig number of a later record, which is no possible `block_size`
+                // for a placed one: the reads in between become part of this record.
+                let later = u.int_in_range(at..=ranges.len() - 1)?;
+                let swallow = (ranges[later].start - start) as i32;
+                size = *u.choose(&[32, 33, near(len as i32).max(0), swallow])?;
             }
             bam[start - 4..start].copy_from_slice(&size.to_le_bytes());
             if !sizes_are_small(bam, start - 4) {
@@ -591,6 +602,53 @@ pub fn bai_index(bgzf: &[u8], header: &sam::Header) -> Option<bai::Index> {
 /// The index of the first element where `got` and `want` differ, if any.
 pub fn first_difference<T: PartialEq>(got: &[T], want: &[T]) -> Option<usize> {
     (0..got.len().max(want.len())).find(|&i| got.get(i) != want.get(i))
+}
+
+/// The records that a read gave, and the kind of the error that ended it, if any.
+pub type Records = (Vec<bam::Record>, Option<io::ErrorKind>);
+
+/// Checks `got`, what `ParallelReader` gave for the whole file or its end, against `want`, what a
+/// stock reader gave from the same position of the same bytes: the same records, and an error
+/// where stock has one. The kind can differ, as in the documented differences below, and a
+/// record too short for its fields is `InvalidData` here and `UnexpectedEof` in stock.
+///
+/// `cut` is [`cut_header_at`] of the stock reader. With `resized` (a changed `block_size`),
+/// stock can go on after the record, taking the wrong bytes for records, where `ParallelReader`
+/// stops at the end of the chunk.
+pub fn check_sequential(
+    name: &str,
+    got: &Records,
+    want: &Records,
+    cut: bool,
+    resized: bool,
+    ctx: &str,
+) {
+    use io::ErrorKind::{InvalidData, UnexpectedEof};
+    assert!(
+        matches!(got.1, None | Some(InvalidData | UnexpectedEof)),
+        "{name}: {:?}, {ctx}",
+        got.1
+    );
+    if resized && got.1.is_some() && want.0.starts_with(&got.0) {
+        return;
+    }
+    if let Some(i) = first_difference(&got.0, &want.0) {
+        panic!(
+            "{name} gave {} records and then {:?}, stock {} and then {:?}; first difference at \
+             {i}, {ctx}",
+            got.0.len(),
+            got.1,
+            want.0.len(),
+            want.1
+        );
+    }
+    assert_eq!(
+        got.1.is_some(),
+        want.1.is_some() || cut,
+        "{name} ends with an error where stock does, {ctx}: {:?} {:?}",
+        got.1,
+        want.1
+    );
 }
 
 /// The first documented difference of this crate's BGZF reading from stock (`bgzf::Reader` docs,

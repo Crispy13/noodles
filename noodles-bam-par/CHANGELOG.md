@@ -71,6 +71,15 @@
     `ParallelReader::query` from `noodles-bam` on such records are documented and pinned
     (`src/tests/malformed_records.rs`); its docs promised the same errors.
 
+  * bam-par/fuzz: `fuzz_indexed_query` also compares `ParallelReader::records`,
+    `query_unmapped` and `par_unmapped` with stock on damaged files, and `fuzz_stream_reader`
+    `ParallelReader::records` without an index, in chunks of 1 byte to 16 KiB. A changed record
+    size can now also swallow whole records after it.
+
+  * bam-par/docs: the errors section says that a record that is too short for its own fields is
+    not an error if the reader's filter drops it, or `query_unmapped` passes over it (the docs said
+    that it always is), and that a read of the whole file can't tell a cut between two blocks.
+
   * bam-par/fuzz: three differential targets compare the drop-in readers with stock noodles on
     valid and damaged files built from the input: `fuzz_bgzf_reader` (`bgzf::Reader`: reads,
     `fill_buf`, seeks, positions, error kinds), `fuzz_stream_reader` (`StreamReader` and
@@ -560,6 +569,22 @@
     (use `read_raw_record`). They forward to the new names, and return `bool` as before.
 
 ### Fixed
+
+  * bam-par/reader: `ParallelReader::query_unmapped` and `par_unmapped*` returned no reads and no
+    error for a file that was cut before the position where its index has the unmapped reads. They
+    now fail with `UnexpectedEof`, as the region calls do. A file that has no unmapped reads and
+    no BGZF end marker still gives an empty result.
+
+  * bam-par: reads could be lost without an error in the calls that read the whole file or the
+    unmapped reads in chunks (`records`, `raw_records`, `par_records`, `par_for_each_record`,
+    `par_fold_records`, `par_chunks_ordered`, `par_filter_to_writer`, `par_unmapped*`, ...). If the
+    size field of a record was too large, its chunk read past the start of the next chunk and
+    still counted as complete. A valid file with whole BAM records in an array of a read could
+    give made-up reads the same way, if the search for a chunk start (without an index, or in a
+    long part of the file that the index does not divide) ended inside the array. Both are now
+    `InvalidData`, after the records before it. The check is done once per chunk.
+    No confirmed effect on speed (`BENCHMARKS.md`, A chunk of a whole-file read must end where the
+    next one starts).
 
   * bam-par: a region call lost reads without an error if a record in the middle of the region had
     a contig number that is not in the header. The scan took it for the first record after the

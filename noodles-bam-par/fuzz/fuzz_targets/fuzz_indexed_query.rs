@@ -1,5 +1,5 @@
-//! Region queries of `io::IndexedReader`, `io::Reader` and `ParallelReader` give what stock
-//! `noodles_bam::io::IndexedReader` gives.
+//! Region queries of `io::IndexedReader`, `io::Reader` and `ParallelReader`, and the reads at the
+//! end of the file, give what stock `noodles_bam::io::IndexedReader` gives.
 //!
 //! The fuzz input describes a coordinate-sorted BAM file (records, BGZF block sizes,
 //! compression level), indexed by the stock BAI indexer, then possibly damaged in one way: the
@@ -22,6 +22,12 @@
 //! the records around it are still known, so what these two give is checked against the
 //! undamaged file (`Broken::check`): the other records of the region must be there, unless an
 //! error says that they are not.
+//!
+//! `ParallelReader::query_unmapped`, `par_unmapped` and `records` read from the same position to
+//! the end as a stock reader does, so they must give the same records, and an error where stock
+//! has one (`common::check_sequential`). Two documented differences are allowed: a start past the
+//! end of a cut file is `UnexpectedEof`, also where stock gives no records and no error, and a
+//! broken record that the call leaves out by its flag or contig is not checked.
 
 #![no_main]
 
@@ -38,9 +44,10 @@ use libfuzzer_sys::{
     fuzz_target,
 };
 use noodles_bam::{self as bam, Record};
-use noodles_bam_par::{ParallelReaderBuilder, PlanConfig, bgzf as pbgzf};
-use noodles_bgzf::io::writer::CompressionLevel;
+use noodles_bam_par::{ParallelReaderBuilder, PlanConfig, RawRecord, bgzf as pbgzf};
+use noodles_bgzf::{VirtualPosition, io::writer::CompressionLevel};
 use noodles_core::{Position, Region};
+use noodles_csi::{BinningIndex, binning_index::ReferenceSequence as _};
 use noodles_sam::{self as sam, alignment::Record as _};
 
 /// What a query gave: the error kind of starting it, or its records and the error kind that
@@ -93,6 +100,23 @@ fn region(u: &mut Unstructured<'_>) -> Result<Region> {
     })
 }
 
+/// An outcome where it does not matter whether the query or its first record failed.
+fn flat(outcome: Outcome) -> common::Records {
+    outcome.unwrap_or_else(|kind| (Vec::new(), Some(kind)))
+}
+
+/// The records from `start` (the first record if `None`) to the end of the file, by stock.
+fn stock_tail(bytes: &[u8], start: Option<VirtualPosition>) -> (common::Records, u64) {
+    let mut reader = bam::io::Reader::new(Cursor::new(bytes));
+    reader.read_header().expect("stock read this header before");
+    let sought = match start {
+        Some(start) => reader.get_mut().seek(start).map(drop),
+        None => Ok(()),
+    };
+    let records = flat(outcome(sought.map(|()| reader.records())));
+    (records, reader.get_ref().position())
+}
+
 /// The contig, start and end of a record, as stock reads them.
 type Place = (Option<usize>, Option<Position>, Option<Position>);
 
@@ -118,6 +142,8 @@ struct Broken {
     record: Option<Record>,
     /// Its place, if stock can tell it.
     place: Option<Place>,
+    /// Its flags and contig number as stored, if its `block_size` still says where it ends.
+    head: Option<(u16, i32)>,
 }
 
 impl Broken {
@@ -126,6 +152,13 @@ impl Broken {
         let mut reader = bam::io::Reader::from(raw);
         reader.read_header().expect("an undamaged header");
         let (all, _) = outcome(Ok(reader.records())).expect("it started");
+        let payload = &broken[common::record_ranges(raw)[how.at].clone()];
+        let head = (how.what != "block_size").then(|| {
+            (
+                u16::from_le_bytes([payload[14], payload[15]]),
+                i32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]),
+            )
+        });
         let start = common::record_ranges(raw)[how.at].start - 4;
         let mut record = Record::default();
         let record = bam::io::Reader::from(&broken[start..])
@@ -138,7 +171,14 @@ impl Broken {
             all,
             record,
             place,
+            head,
         }
+    }
+
+    /// Whether stock refuses the changed record, and a call that leaves out records by their
+    /// flags and contig number (`leaves_out`) never looks at the rest of it.
+    fn is_passed_over(&self, leaves_out: impl Fn(u16, i32) -> bool) -> bool {
+        self.record.is_none() && self.head.is_some_and(|(flags, id)| leaves_out(flags, id))
     }
 
     /// Checks a query of the damaged file against `clean`, the records of the region in the
@@ -459,6 +499,74 @@ fn run(data: &[u8]) -> Result<()> {
     for (name, got) in got {
         check(name, &got, &want, cut, bad, &format!("unmapped, {ctx}"));
     }
+
+    // The calls of `ParallelReader` that read on to the end of the file.
+    let resized = damage == "block_size";
+    let whole = common::bgzf_blocks(&raw, &sizes, level);
+    let for_stock = common::for_stock(&file, damage);
+    let end = VirtualPosition::new(len as u64, 0).expect("a small file");
+    // What a call must give that starts at `start` and keeps the records that `keep` accepts.
+    // `leaves_out` tells the others by their flags and contig number.
+    let expected = |start: Option<VirtualPosition>,
+                    keep: &dyn Fn(&Record) -> bool,
+                    leaves_out: &dyn Fn(u16, i32) -> bool| {
+        if start.is_some_and(|start| start > end) {
+            return ((Vec::new(), Some(io::ErrorKind::UnexpectedEof)), false);
+        }
+        let ((mut records, failed), pos) = stock_tail(&for_stock, start);
+        let mut want_end = failed;
+        if failed.is_some()
+            && broken
+                .as_ref()
+                .is_some_and(|b| b.is_passed_over(leaves_out))
+        {
+            (records, want_end) = stock_tail(&whole, start).0;
+        }
+        records.retain(keep);
+        ((records, want_end), common::cut_header_at(len, pos))
+    };
+
+    let (want, cut) = expected(None, &|_| true, &|_, _| false);
+    let got = flat(outcome(Ok(parallel.records())));
+    common::check_sequential("ParallelReader::records", &got, &want, cut, resized, &ctx);
+
+    let (want, cut) = expected(
+        index.last_first_record_start_position(),
+        &|r| r.flags().is_unmapped(),
+        &|flags, _| flags & 0x4 == 0,
+    );
+    let got = flat(outcome(parallel.query_unmapped()));
+    let name = "ParallelReader::query_unmapped";
+    common::check_sequential(name, &got, &want, cut, resized, &ctx);
+
+    let start = index
+        .reference_sequences()
+        .iter()
+        .filter_map(|rs| rs.metadata().map(|m| m.end_position()))
+        .max()
+        .or_else(|| index.last_first_record_start_position());
+    let ((mut want, want_end), cut) =
+        expected(start, &|r| r.reference_sequence_id().is_none(), &|_, id| {
+            id != -1
+        });
+    let got = parallel.par_unmapped(|_, stream| {
+        let mut records = Vec::new();
+        stream.for_each_raw_record(|raw, _| {
+            records.push(RawRecord::from_raw_bytes(raw)?.to_bam_record()?);
+            Ok(())
+        })?;
+        Ok(records)
+    });
+    let got = match got {
+        Ok(chunks) => (chunks.into_iter().flatten().collect(), None),
+        Err(e) => {
+            // It gives all the records or none.
+            want.clear();
+            (Vec::new(), Some(e.kind()))
+        }
+    };
+    let name = "ParallelReader::par_unmapped";
+    common::check_sequential(name, &got, &(want, want_end), cut, resized, &ctx);
     Ok(())
 }
 
