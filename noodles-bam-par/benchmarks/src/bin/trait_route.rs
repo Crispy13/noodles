@@ -135,6 +135,7 @@ fn med(name: &str, want: &mut Option<Out>, mut f: impl FnMut() -> io::Result<Out
 }
 fn add(o: &mut Out, r: &Record) { o.0 += 1; o.1 += u64::from(r.flags().bits()); }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    bench::init();
     let path = env::args().nth(1).unwrap(); let path = path.as_str();
     let threads: usize = env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(12);
     let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(threads).build()?);

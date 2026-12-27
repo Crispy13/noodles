@@ -25,6 +25,7 @@ use noodles_sam::alignment::record::Flags;
 use rust_htslib::bam::{self as hts_bam, Read as HtsRead};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    bench::init();
     let args: Vec<String> = env::args().collect();
     if args.get(1).map(String::as_str) == Some("--slice") && args.len() == 5 {
         let src = &args[2];

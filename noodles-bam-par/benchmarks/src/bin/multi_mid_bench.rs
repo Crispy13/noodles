@@ -10,6 +10,7 @@ use noodles_bam_par_benchmarks as bench;
 use noodles_core::{Position, Region};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    bench::init();
     let a: Vec<String> = env::args().collect();
     let threads: usize = a.get(2).and_then(|s| s.parse().ok()).unwrap_or(12);
     let iters: usize = a.get(3).and_then(|s| s.parse().ok()).unwrap_or(7);

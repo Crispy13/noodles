@@ -5,13 +5,15 @@
 #                                                    with the working tree's changes to
 #                                                    noodles-bam-par (`.`)
 #   bench_cycle.sh run <old id> <new id> <round> [--rounds N]
-#                                                    every program: a warm-up run, then ABBA order
-#                                                    (old new new old ...; default 2 rounds)
+#                                                    every program: an untimed run of each build
+#                                                    (warm-up, instruction counts), then ABBA
+#                                                    order (old new new old ...; default 2 rounds)
 #   bench_cycle.sh rerun <old id> <new id> <round> --rows <name>:<regex> [--rows ...] [--rounds N]
 #                        [--layout-offset K]         only these rows (BENCH_FILTER), default 4 rounds
 #   bench_cycle.sh instr <old id> <new id> <name>:<regex> [--times N]
 #                                                    instructions:u of one row, old against new
 #   bench_cycle.sh list                              the programs and their arguments
+#   bench_cycle.sh self-test                         checks of this script with fake programs
 #
 # Every build is made in the same git worktree, tmp/bench/src, so that code that is the same
 # in two builds is compiled to the same machine code at the same place (see cmd_build). Each build
@@ -20,13 +22,14 @@
 # g = r + the layout offset (0 for run, 2 for rerun), so each side is averaged over layouts.
 # Builds go to tmp/bench/bins/<id>/ with build.txt (commit, diff hash, toolchain, flags, lock
 # hash); <id> is the short commit, plus `-d<hash>` for uncommitted changes. Runs go to
-# tmp/bench/runs/<round>/: <name>_<old|new>_<r>.{txt,tsv,perf}, warmup/<name>.{txt,tsv},
+# tmp/bench/runs/<round>/: <name>_<old|new>_<r>.{txt,tsv,perf}, warmup/<name>_<old|new>.*,
 # meta.json, fail.txt, log.txt.
-# A run is skipped when its .tsv already ends with `#exit`, so an interrupted round resumes, with
-# the same builds and settings (rounds, rows, layout offset, BENCH_THREADS; otherwise it stops).
+# An interrupted round resumes with the same builds and settings (rounds, rows, layout offset,
+# BENCH_THREADS; otherwise it stops). Finished programs are kept, and the interrupted one starts
+# again from its warm-up (its earlier runs go to interrupted/).
 # Compare with bench_compare.py (see BENCHMARKS.md, "How benchmarks are run and compared").
 #
-# Environment: BENCH_DATA (inputs, default tmp/bench_data), BENCH_WORK (scratch for written BAMs,
+# Environment: BENCH_DIR (where bins/ and runs/ are, default tmp/bench), BENCH_DATA (inputs, default tmp/bench_data), BENCH_WORK (scratch for written BAMs,
 # default /dev/shm/bench_cycle, a RAM disk as in earlier rounds), BENCH_ENV (sourced before
 # building and running, default tmp/env.sh: conda's libclang for rust-htslib's bindgen),
 # BENCH_TIMEOUT (seconds per program run, default 1800), BENCH_LAYOUTS (link orders per build,
@@ -36,12 +39,13 @@
 # its 4. meta.json records it; a build whose own bench_cycle.sh predates the
 # setting, `bench threads` missing from its build.txt, runs only at 12).
 set -euo pipefail
+unset BENCH_COUNT # only warm_up counts
 
 ROOT="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
 REL="noodles-bam-par/benchmarks"
 # What is kept goes to tmp/bench/; target/ holds only what cargo builds and can be deleted.
-BINS="$ROOT/tmp/bench/bins"
-RUNS="$ROOT/tmp/bench/runs"
+BINS="${BENCH_DIR:-$ROOT/tmp/bench}/bins"
+RUNS="${BENCH_DIR:-$ROOT/tmp/bench}/runs"
 BUILD_TARGET="$ROOT/target/bench_build"
 SRC="$ROOT/tmp/bench/src"
 SRC_TAG="source dir: tmp/bench/src"
@@ -250,21 +254,41 @@ run_one() {
 }
 
 warm_up() {
-  # warm_up <out dir> <name> <bin dir> <binary> <args> [filter]
-  # One discarded run with each row's minimum sample count (as hyperfine's --warmup): the first
-  # run after another program can be slow (bam_io_bench right after write_bench: 5-12%, twice
-  # in a row in the A/A runs), and that would land in the old side's spread.
-  local o="$1" n="$2" dir="$3" bin="$4" args="$5" filter="${6:-}"
-  local argv t0 rc=0
+  # warm_up <out dir> <name> <side> <bin dir> <binary> <args> [filter]
+  # One run whose times are discarded, before the timed ones. It warms up (as hyperfine's
+  # --warmup): the first run after another program can be slow (bam_io_bench right after
+  # write_bench: 5-12%, twice in a row in the A/A runs), and that would land in the old side's
+  # spread. It also counts each row's instructions (BENCH_COUNT), with 3 samples per row, and the
+  # clock. Timed runs do not: a counter makes thread switches slower in a VM (csi_bench 300 x 1 bp
+  # +6%, BENCHMARKS.md, Instructions). A build from before BENCH_COUNT takes each row's own minimum
+  # sample count here and writes no counts.
+  local o="$1" n="$2" side="$3" dir="$4" bin="$5" args="$6" filter="${7:-}"
+  local base="$o/warmup/${n}_$side" argv t0 rc=0
   argv=$(eval echo "$args")
   t0=$(date +%s)
   mkdir -p "$o/warmup"
   # shellcheck disable=SC2086
-  BENCH_MIN_TIME=0 BENCH_ROWS="$o/warmup/$n.tsv" BENCH_FILTER="$filter" timeout "$TIMEOUT" \
-    "$dir/$bin" $argv < /dev/null > "$o/warmup/$n.txt" 2>&1 || rc=$?
-  [ "$rc" = 0 ] || echo "FAIL $n warmup exit $rc" >> "$o/fail.txt"
-  echo "$(date -Is) $n warmup exit $rc $(( $(date +%s) - t0 ))s" >> "$o/log.txt"
+  BENCH_COUNT=1 BENCH_MIN_TIME=0 BENCH_ROWS="$base.tsv" BENCH_FILTER="$filter" timeout "$TIMEOUT" \
+    perf stat -e instructions:u,cycles:u,task-clock -x, -o "$base.perf" -- \
+    "$dir/$bin" $argv < /dev/null > "$base.txt" 2>&1 || rc=$?
+  [ "$rc" = 0 ] || echo "FAIL $n $side warmup exit $rc" >> "$o/fail.txt"
+  echo "$(date -Is) $n $side warmup exit $rc $(( $(date +%s) - t0 ))s" >> "$o/log.txt"
   rm -f "${W:?}"/*
+}
+
+set_aside() {
+  # set_aside <out dir> <name>
+  # Moves the runs of a program that was interrupted to interrupted/, so that it starts again.
+  # Its runs are compared with each other, and those from before and after a break can come from
+  # two states of the machine (round 27: 9 rows of depth_cap_bench past the moved test, 1 when it
+  # ran without a break).
+  local o="$1" n="$2" to f files=()
+  for f in "$o/${n}"_{old,new}_*; do [ -e "$f" ] && files+=("$f"); done
+  [ ${#files[@]} -gt 0 ] || return 0
+  to="$o/interrupted/${n}_$(date +%Y%m%d_%H%M%S)"
+  mkdir -p "$to"
+  mv "${files[@]}" "$to/"
+  echo "$(date -Is) $n interrupted, starts again (earlier runs: ${to#"$o/"})" >> "$o/log.txt"
 }
 
 write_meta() {
@@ -276,7 +300,7 @@ def rec(p):
     return {"build": d["id"], "sha": d["commit"], "record": d}
 out, old, new, rounds, flt, offset, threads = sys.argv[1:]
 g = range(int(offset) + 1, int(offset) + int(rounds) + 1)
-meta = {"old": rec(old), "new": rec(new), "rounds": int(rounds), "order": "warm-up, then ABBA per program",
+meta = {"old": rec(old), "new": rec(new), "rounds": int(rounds), "order": "a warm-up of each build, then ABBA per program",
         "filter": flt or None, "layout_offset": int(offset), "threads": int(threads),
         "layouts": {"old": [2 * x - 1 for x in g], "new": [2 * x for x in g]},
         "cpus": os.cpu_count(), "kernel": platform.release()}
@@ -344,7 +368,9 @@ cmd_run() {
     # (a resumed round), so is the program.
     local last=new; [ $((rounds % 2)) = 0 ] && last=old
     if ! grep -qs '^#exit' "$o/${n}_${last}_${rounds}.tsv"; then
-      warm_up "$o" "$n" "$BINS/$old" "$bin" "$args" "$filter"
+      set_aside "$o" "$n"
+      warm_up "$o" "$n" new "$BINS/$new" "$bin" "$args" "$filter"
+      warm_up "$o" "$n" old "$BINS/$old" "$bin" "$args" "$filter"
     fi
     for r in $(seq "$rounds"); do
       local order="old new"; [ $((r % 2)) = 0 ] && order="new old"
@@ -412,11 +438,72 @@ print(f"median {a:.4g} -> {b:.4g} ({(b / a - 1) * 100:+.2f}%)  [{o}]")
 EOF
 }
 
+# Runs this script on fake programs in a temporary directory. Each fake writes one row and notes
+# its call, so the test sees which runs were made.
+cmd_self_test() {
+  local t failed=0 b k bin
+  t=$(mktemp -d "${TMPDIR:-$ROOT/tmp}/bench_cycle_selftest_XXXXXX")
+  export BENCH_DIR="$t" BENCH_DATA="$t/data" BENCH_WORK="$t/work" BENCH_ENV="$t/no_env" BENCH_THREADS=12
+  export FAKE_LOG="$t/calls.txt"
+  mkdir -p "$t/data/panel_28"
+  touch "$t/data/chr20_slice.bam"{,.bai} "$t/data/longread.bam" "$t/data/deep_sites.bam" "$t/data/panel_28/panel_27.bam"
+  cat > "$t/fake" <<'EOF'
+#!/usr/bin/env bash
+r=$(basename "$BENCH_ROWS" .tsv)
+[ -z "${BENCH_COUNT:-}" ] || r="${r}_counted"
+echo "$r" >> "$FAKE_LOG"
+printf 'program\tsection\tlabel\tn\tmedian_ms\tcheck\ttimes_ms\nfake\ts\tl\t1\t1.0\t1\t1.0\n' > "$BENCH_ROWS"
+echo "one row"
+EOF
+  chmod +x "$t/fake"
+  for b in a b; do
+    for k in . layout1 layout2 layout3 layout4; do
+      mkdir -p "$t/bins/$b/$k"
+      for bin in $(program_bins); do ln "$t/fake" "$t/bins/$b/$k/$bin"; done
+    done
+    printf 'id: %s\ncommit: %s\n' "$b" "$b" > "$t/bins/$b/build.txt"
+  done
+
+  check() { # check <what> <want> <got>
+    if [ "$2" = "$3" ]; then
+      echo "  ok   $1"
+    else
+      failed=1
+      printf '  FAIL %s\n    want: %s\n    got:  %s\n' "$1" "$2" "$3"
+    fi
+  }
+  go() { # three programs, 2 rounds; prints the runs that were made
+    : > "$FAKE_LOG"
+    "${BASH_SOURCE[0]}" rerun a b halt --rounds 2 --layout-offset 0 \
+      --rows region:. --rows ergo:. --rows chunk:. > /dev/null
+    xargs < "$FAKE_LOG"
+  }
+  runs_of() { echo "$1_new_counted $1_old_counted $1_old_1 $1_new_1 $1_new_2 $1_old_2"; }
+  local o="$t/runs/halt"
+  check "a round runs every program: a counting run of each build, then old new new old without counters" \
+    "$(runs_of region) $(runs_of ergo) $(runs_of chunk)" "$(go)"
+  check "a finished round is not run again" "" "$(go)"
+
+  # As after a halt in ergo's third run: region is done, chunk has not started.
+  sed -i '/^#exit/d' "$o/ergo_new_2.tsv"
+  rm "$o"/ergo_old_2.* "$o"/chunk_* "$o"/warmup/chunk*
+  check "a halted program starts again from its warm-up; finished programs are not repeated" \
+    "$(runs_of ergo) $(runs_of chunk)" "$(go)"
+  check "the halted program's earlier results are kept in interrupted/" \
+    "ergo_new_1.tsv ergo_new_2.tsv ergo_old_1.tsv" \
+    "$(find "$o" -path '*/interrupted/*' -name '*.tsv' -printf '%f\n' | LC_ALL=C sort | xargs)"
+  check "every run of the round is then there and finished" 12 "$(grep -l '^#exit 0' "$o"/*_{old,new}_[12].tsv | wc -l)"
+
+  rm -rf "${t:?}"
+  if [ "$failed" = 0 ]; then echo "self-test passed"; else echo "self-test FAILED"; return 1; fi
+}
+
 case "${1:-}" in
   build) shift; cmd_build "$@" ;;
   run) shift; cmd_run "$@" ;;
   rerun) shift; o="${1:?}"; nw="${2:?}"; rd="${3:?}"; shift 3; cmd_run "$o" "$nw" "$rd" --rounds 4 --rerun "$@" ;;
   instr) shift; cmd_instr "$@" ;;
   list) programs ;;
-  *) sed -n '2,25p' "${BASH_SOURCE[0]}"; exit 2 ;;
+  self-test) cmd_self_test ;;
+  *) sed -n '2,27p' "${BASH_SOURCE[0]}"; exit 2 ;;
 esac

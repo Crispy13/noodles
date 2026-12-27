@@ -17,6 +17,7 @@ fn med<T>(label: &str, iters: usize, check: impl Fn(&T) -> String, mut f: impl F
     Ok(Some(format!("{:8.1} [{:.1}-{:.1}]", ts[ts.len()/2], ts[0], ts[ts.len()-1])))
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    bench::init();
     let path = env::args().nth(1).unwrap();
     let threads: usize = env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(12);
     let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(threads).build()?);

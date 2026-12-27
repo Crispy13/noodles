@@ -11,6 +11,7 @@ description = "Benchmark programs and oracles for noodles-bam-par (not part of t
 members = ["."]
 
 [dependencies]
+libc = "0.2"
 libdeflater = "1.19.0"
 rayon = "1.12.0"
 regex = "1.13.2"

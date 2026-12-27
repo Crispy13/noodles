@@ -864,33 +864,37 @@ fn bench_threads(
 
     // The variants are interleaved within one round, so this keeps the fixed-count loop (no time
     // budget) and records every round.
-    let (mut t_hts, mut t_seq, mut t_shared, mut t_fold) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let [mut t_hts, mut t_seq, mut t_shared, mut t_fold]: [bench::Samples; 4] = Default::default();
     for _ in 0..iters {
         if run_hts {
+            let count = bench::Count::start();
             let (ms_hts, r_h) = run_hts_batched(&pool, &batches, n_bams, false);
             std::hint::black_box(r_h);
-            t_hts.push(ms_hts);
+            t_hts.push(ms_hts, count.stop());
         }
 
         if run_seq {
+            let count = bench::Count::start();
             let t1 = Instant::now();
             let r_s = run_seq_private(false)?;
             std::hint::black_box(r_s);
-            t_seq.push(t1.elapsed().as_secs_f64() * 1000.0);
+            t_seq.push(t1.elapsed().as_secs_f64() * 1000.0, count.stop());
         }
 
         if run_shared {
+            let count = bench::Count::start();
             let t2 = Instant::now();
             let r_p = run_shared_pool(false)?;
             std::hint::black_box(r_p);
-            t_shared.push(t2.elapsed().as_secs_f64() * 1000.0);
+            t_shared.push(t2.elapsed().as_secs_f64() * 1000.0, count.stop());
         }
 
         if run_fold {
+            let count = bench::Count::start();
             let t3 = Instant::now();
             let r_f = run_shared_fold_fast(false)?;
             std::hint::black_box(r_f);
-            t_fold.push(t3.elapsed().as_secs_f64() * 1000.0);
+            t_fold.push(t3.elapsed().as_secs_f64() * 1000.0, count.stop());
         }
     }
     for (label, ts, ran) in [
@@ -900,7 +904,7 @@ fn bench_threads(
         ("fold+decode_into", &mut t_fold, run_fold),
     ] {
         if ran {
-            ts.sort_by(f64::total_cmp);
+            ts.sort();
             bench::record(label, ts, &check);
         }
     }
@@ -945,6 +949,7 @@ fn bench_threads(
 }
 
 fn main() -> io::Result<()> {
+    bench::init();
     let mut thread_list = vec![12usize];
     let mut iters = 2usize;
     let mut skip_seq = false;

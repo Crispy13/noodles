@@ -36,7 +36,7 @@ type Res<T> = Result<T, Box<dyn std::error::Error>>;
 type Out = (u64, u64);
 
 /// Time of every run in ms, sorted.
-fn timed(iters: usize, f: &mut dyn FnMut() -> Res<Out>) -> Res<(Vec<f64>, Out)> {
+fn timed(iters: usize, f: &mut dyn FnMut() -> Res<Out>) -> Res<(bench::Samples, Out)> {
     f()?; // warm-up (also fills the page cache)
     bench::try_sample(iters, || f().map(black_box))
 }
@@ -100,6 +100,7 @@ fn add(o: &mut Out, flags: u16) {
 }
 
 fn main() -> Res<()> {
+    bench::init();
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         eprintln!("usage: io_api_bench <input.bam> [out_dir] [iters] [threads] [limit_rec]");

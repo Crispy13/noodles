@@ -20,6 +20,7 @@ use noodles_bam_par_benchmarks as bench;
 use noodles_bgzf as bgzf;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    bench::init();
     let args: Vec<String> = env::args().collect();
     let path = args.get(1).expect("usage: longread_bench <input.bam> [threads] [iters]").clone();
     let threads: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(12);
@@ -70,14 +71,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Pull iterator (512 KiB chunks) for good measure; also time the planning inside `raw_records()`.
     let plan_label = "raw_records() creation (= planning)";
     if bench::want(plan_label) {
-        let mut plan_ts = Vec::new();
+        let mut plan_ts = bench::Samples::default();
         for _ in 0..iters {
+            let count = bench::Count::start();
             let t0 = Instant::now();
             let it = reader.raw_records()?;
-            plan_ts.push(t0.elapsed().as_secs_f64() * 1e3);
+            plan_ts.push(t0.elapsed().as_secs_f64() * 1e3, count.stop());
             drop(it);
         }
-        plan_ts.sort_by(f64::total_cmp);
+        plan_ts.sort();
         bench::record(plan_label, &plan_ts, "");
         println!("  raw_records() creation (= planning):   {:8.1} ms", plan_ts[plan_ts.len() / 2]);
     }

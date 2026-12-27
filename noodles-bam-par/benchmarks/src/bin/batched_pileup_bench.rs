@@ -98,20 +98,20 @@ fn bam_nibble_ascii(raw: &[u8], idx: usize) -> u8 {
 }
 
 /// Like [`bench::try_sample`], but the samples are the `ms` the runs report themselves (they time
-/// their own body), sorted; the time budget still counts the whole call.
+/// their own body), sorted; the time budget and the instruction counts cover the whole call.
 fn sample_ms<T, E>(
     iters: usize,
     mut f: impl FnMut() -> Result<T, E>,
     ms: impl Fn(&T) -> f64,
-) -> Result<(Vec<f64>, T), E> {
+) -> Result<(bench::Samples, T), E> {
     let mut ts = Vec::new();
-    let (_, last) = bench::try_sample(iters, || {
+    let (samples, last) = bench::try_sample(iters, || {
         let r = f()?;
         ts.push(ms(&r));
         Ok(r)
     })?;
     ts.sort_by(f64::total_cmp);
-    Ok((ts, last))
+    Ok((samples.with_times(ts), last))
 }
 
 /// Depth, alt and del sums over the sites, the row's deterministic result.
@@ -1205,18 +1205,22 @@ fn bench_dense_chr20(
 
     // The two runs are interleaved within one iteration, so this keeps the plain fixed-count loop
     // (no time budget): sampling them separately would change the measurement.
-    let mut t_hts = Vec::with_capacity(iters);
-    let mut t_par = Vec::with_capacity(iters);
+    let mut t_hts = bench::Samples::default();
+    let mut t_par = bench::Samples::default();
     for _ in 0..iters {
         if run_h {
-            t_hts.push(run_hts_dense().0);
+            let count = bench::Count::start();
+            let ms = run_hts_dense().0;
+            t_hts.push(ms, count.stop());
         }
         if run_p {
-            t_par.push(run_par_dense()?.0);
+            let count = bench::Count::start();
+            let ms = run_par_dense()?.0;
+            t_par.push(ms, count.stop());
         }
     }
-    t_hts.sort_by(f64::total_cmp);
-    t_par.sort_by(f64::total_cmp);
+    t_hts.sort();
+    t_par.sort();
     if let Some(s) = s_hts {
         bench::record(hts_label, &t_hts, format!("{s:?}"));
     }
@@ -1245,6 +1249,7 @@ fn bench_dense_chr20(
 }
 
 fn main() -> io::Result<()> {
+    bench::init();
     let Some(bam_path) = env::args().nth(1) else {
         eprintln!("usage: batched_pileup_bench <input.bam> [threads=12]");
         std::process::exit(2);

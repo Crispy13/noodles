@@ -153,6 +153,7 @@ fn report(title: &str, rows: &[Option<Row>]) {
 }
 
 fn main() -> Res<()> {
+    bench::init();
     let args: Vec<String> = env::args().collect();
     if args.len() < 3 {
         eprintln!("usage: write_bench <input.bam> <out_dir> [threads] [iters] [modes] [levels] [limit_rec]");

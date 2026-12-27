@@ -191,7 +191,7 @@ run_benches() {
     # bindgen: BENCH_ENV (default tmp/env.sh) is sourced in a subshell for this step only.
     local bench_dir="$CRATE_DIR/benchmarks"
     local env_file="${BENCH_ENV:-$ROOT_DIR/tmp/env.sh}"
-    echo "=== benchmarks: clippy -D warnings, bench_compare.py self-test, bench_cycle.sh syntax ==="
+    echo "=== benchmarks: clippy -D warnings, unit tests, bench_compare.py and bench_cycle.sh self-tests ==="
     (
         if [[ -f "$env_file" ]]; then
             set +u
@@ -200,11 +200,12 @@ run_benches() {
             set -u
         fi
         cargo clippy --release --manifest-path "$bench_dir/Cargo.toml" --all-targets --locked -- -D warnings
+        cargo test --release --manifest-path "$bench_dir/Cargo.toml" --lib --locked
     )
     mkdir -p "$SCRATCH_DIR/bench_selftest"
     TMPDIR="$SCRATCH_DIR/bench_selftest" python3 "$bench_dir/bench_compare.py" self-test
+    TMPDIR="$SCRATCH_DIR/bench_selftest" "$bench_dir/bench_cycle.sh" self-test
     rm -rf "$SCRATCH_DIR/bench_selftest"
-    bash -n "$bench_dir/bench_cycle.sh"
 }
 
 run_fuzz() {

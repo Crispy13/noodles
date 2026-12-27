@@ -52,6 +52,19 @@
     different build, thread count, layout offset, round count or row filter relabelled the
     finished runs). See `BENCHMARKS.md`, How benchmarks are run and compared.
 
+  * bam-par/bench: the comparison takes a round's own noise into account. The noise band of a row
+    came mostly from earlier rounds, and rounds 23 to 27 were noisier than those, so 111 of 520
+    stock and htslib rows, which run unchanged code, were flagged (now 33) and 105 rows ended
+    unresolved (now 27). Each build's untimed warm-up run counts the instructions of every row,
+    worker threads included, and `bench_compare.py` shows them next to the times and lists every
+    row whose count changed by more than 1%. After a halt, `bench_cycle.sh` starts the interrupted
+    program again from its warm-up (before, one program's runs could come from two states of the
+    machine).
+    `--allow-rows` accepts a section that only the new build has, with its output lines, and the
+    printed `rerun` command has the script's path. `bench_cycle.sh self-test` checks the order of
+    runs and resuming with fake programs; `verify_strict.sh --benches` runs it. See
+    `BENCHMARKS.md`, The round's own noise.
+
   * bam-par/bench: `bench_cycle.sh` keeps its builds, results and build worktree in `tmp/bench/`
     and `verify_strict.sh` its logs, coverage profiles and temporary files in `tmp/verify/`, not in
     `target/`, which holds only what cargo builds and can be deleted at any time.

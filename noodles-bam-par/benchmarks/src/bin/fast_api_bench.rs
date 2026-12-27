@@ -71,7 +71,7 @@ fn merge(a: Out, b: Out) -> Out {
     (a.0 + b.0, a.1.wrapping_add(b.1))
 }
 
-fn timed(iters: usize, f: &mut dyn FnMut() -> Res<Out>) -> Res<(Vec<f64>, Out)> {
+fn timed(iters: usize, f: &mut dyn FnMut() -> Res<Out>) -> Res<(bench::Samples, Out)> {
     f()?; // warm-up (also fills the page cache)
     bench::try_sample(iters, || f().map(black_box))
 }
@@ -124,6 +124,7 @@ impl Table {
 }
 
 fn main() -> Res<()> {
+    bench::init();
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         eprintln!("usage: fast_api_bench <input.bam> [iters] [threads]");

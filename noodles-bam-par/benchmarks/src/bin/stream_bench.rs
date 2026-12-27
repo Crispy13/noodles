@@ -40,6 +40,7 @@ fn open(src: &Src, path: &str) -> std::io::Result<(Box<dyn Read + Send>, Option<
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    bench::init();
     let args: Vec<String> = env::args().collect();
     let path = args.get(1).expect("usage: stream_bench <input.bam> [threads] [iters] [batch_blocks] [read_ahead]");
     let threads: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(12);
@@ -58,10 +59,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         bench::section(format!("Streaming {threads}T vs {threads}T, {name}"));
         let run_stock = bench::want("stock MultithreadedReader");
         let run_par = bench::want("StreamReader");
-        let mut stock_t = Vec::new();
+        let mut stock_t = bench::Samples::default();
         let mut stock_cnt = 0u64;
         let mut stock_sum = 0u64;
         for _ in 0..if run_stock { iters } else { 0 } {
+            let count = bench::Count::start();
             let t0 = Instant::now();
             let (r, child) = open(&src, path)?;
             let mut reader = bam::io::Reader::from(bgzf::io::MultithreadedReader::with_worker_count(nz, r));
@@ -74,7 +76,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     sum = sum.wrapping_add(rec.flags().bits() as u64);
                 }
             }
-            stock_t.push(t0.elapsed().as_secs_f64() * 1e3);
+            stock_t.push(t0.elapsed().as_secs_f64() * 1e3, count.stop());
             if let Some(mut c) = child {
                 c.wait()?;
             }
@@ -82,10 +84,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             stock_sum = sum;
         }
 
-        let mut par_t = Vec::new();
+        let mut par_t = bench::Samples::default();
         let mut par_cnt = 0u64;
         let mut par_sum = 0u64;
         for _ in 0..if run_par { iters } else { 0 } {
+            let count = bench::Count::start();
             let t0 = Instant::now();
             let (r, child) = open(&src, path)?;
             let mut b = StreamReader::builder().thread_pool(Arc::clone(&pool)).filter(filter);
@@ -102,7 +105,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 sum = sum.wrapping_add(rec.flags().bits() as u64);
                 Ok(())
             })?;
-            par_t.push(t0.elapsed().as_secs_f64() * 1e3);
+            par_t.push(t0.elapsed().as_secs_f64() * 1e3, count.stop());
             drop(sr);
             if let Some(mut c) = child {
                 c.wait()?;

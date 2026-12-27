@@ -43,6 +43,7 @@ fn heavy(r: &Record) -> u64 {
 fn light(r: &Record) -> u64 { u64::from(r.flags().bits()) }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    bench::init();
     let a: Vec<String> = env::args().collect();
     let path = a[1].clone();
     let threads: usize = a.get(2).and_then(|s| s.parse().ok()).unwrap_or(12);

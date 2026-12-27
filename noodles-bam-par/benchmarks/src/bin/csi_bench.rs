@@ -12,6 +12,7 @@ use noodles_csi as csi;
 use rust_htslib::bam::index as hts;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    bench::init();
     let a: Vec<String> = env::args().collect();
     let dir = Path::new(&a[2]);
     let threads: usize = a.get(3).and_then(|s| s.parse().ok()).unwrap_or(12);

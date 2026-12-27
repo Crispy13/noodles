@@ -128,7 +128,13 @@ $benchmarks/bench_compare.py record tmp/bench/runs/<round> --round <id>
   in an A/A run of one build. The runs compared sit
   within minutes of each other, so a steady drift of the machine cancels out, and the warm-up
   takes the slow first run after another program (see the validation below). Each program run
-  is one process under `perf stat -e instructions:u`.
+  is one process under `perf stat -e instructions:u`. From round 28 on there is one warm-up of each
+  build (new, then old), which also counts instructions (below) and the clock, cycles per CPU
+  time (`clock` in `compare`, old/new). The clock falls when something outside
+  WSL takes CPU time. An interrupted round resumes with the first unfinished program, from its
+  warm-up: runs from before and after a break can come from two states of the machine. Until
+  round 28 it resumed at the next run, which put 9 rows of `depth_cap_bench` past the moved test
+  in round 27 (1 without the break). The earlier runs of that program go to `interrupted/`.
 - **Samples.** After its warm-up, a row takes at least its program's own iteration count and
   keeps sampling until 1.5 s have passed, up to 50 samples (Google Benchmark's `min_time`,
   Criterion's `measurement_time`). A row whose own count already takes longer keeps that count.
@@ -149,10 +155,20 @@ $benchmarks/bench_compare.py record tmp/bench/runs/<round> --round <id>
   count (column `threads`; empty in rounds before round 18, which ran at 12). This is the
   approach of rustc-perf, whose significance threshold comes from each benchmark's own history,
   rather than one threshold for all rows.
+- **The round's own noise** (from round 28). A row's spread comes mostly from earlier rounds, but one
+  round can be several times noisier than another. So `compare` measures, per program, how much
+  more the round's runs of one build differ than the spread predicts, and multiplies the
+  program's bands by that factor (`bands x` in the output). It is never below 1. A rerun gets its
+  own factors. The difference between the builds is not used, so a real change does not widen its
+  own band. The rows of one run share its drift, so the evidence is counted by independent runs and
+  rows (Kish's design effect), and a program with little of it is pulled towards the factor of the
+  whole round. A factor that chance explains (a variance ratio within one standard error of 1, the
+  Birge test of consistency) is not applied. See the validation below.
 - **Paired control.** The stock noodles and rust-htslib rows of the same section and run are the
   control: the row is also compared after dividing by them. A control is used only for rows
   where it lowers the noise.
-- **Outcome.** Bands are `max(2%, k sigma sqrt(1/n_old + 1/n_new))`. A row within its 2-sigma
+- **Outcome.** Bands are `max(2%, k f sigma sqrt(1/n_old + 1/n_new))`, `f` being the factor of the
+  round's own noise. A row within its 2-sigma
   band is noise, also when only the control moved. Every other row gets a rerun: 4 more rounds
   of only the flagged rows and their sections' control rows. No row is called moved from the
   first two rounds alone: at 3 sigma about one row in 370 passes by chance, and the second A/A run
@@ -168,11 +184,33 @@ $benchmarks/bench_compare.py record tmp/bench/runs/<round> --round <id>
   The last condition of moved is there because the two `new` runs of a program are adjacent: a
   disturbance of a few minutes can hit both, and pooling would only dilute it.
 
-- **Instructions.** The report puts each program's instruction total (old against new) next to
-  its rows when every run took the same number of samples; with the time budget most programs
-  take a few more or fewer samples from run to run, and the report says so. For one row,
-  `bench_cycle.sh instr <old> <new> <name>:<regex>` gives its count with a fixed sample count
-  (a run with the row minus a run without it).
+- **Instructions.** The warm-up of each build counts the instructions of every sample (user mode, all
+  threads, one `perf_event_open` counter opened before any thread starts; 3 samples per row).
+  `history.csv` has the median count of a sample. `compare` shows both builds' counts for every row
+  that is not noise, and lists every row whose count changed by more than 1%, also when its time is
+  noise. The count hardly depends on what else the machine does, which is why rustc-perf uses it
+  as its main metric, but the same instructions can still take longer, so the time decides the
+  outcome. Checked against `perf stat` (a run with the row minus one without it, divided by the
+  count of a sample): 8.001 for `fast_api_bench` 10 x 5 Mbp light `query().records()`, 8.000 for
+  the stock 12-thread row of that section in `io_api_bench` (7 samples and a warm-up call each) and
+  7.000 for `region_bench` whole file (7 samples). Builds from before round 28 have no counts; for
+  them `bench_cycle.sh instr <old> <new> <name>:<regex>` does that subtraction.
+
+  Timed runs don't count, because counters cost time where threads switch often (WSL2; the same
+  crate code, means of 4 runs, `tmp/r6/r28/overhead.txt`):
+
+  | Counters | `csi_bench` 300 x 1 bp BAI | `stream_bench` pipe `StreamReader` |
+  |---|---:|---:|
+  | None | 96.4 ms | 278.9 ms |
+  | `perf stat` instructions, as in every timed run | +4.8% | -10.8% |
+  | `perf stat` instructions, cycles and CPU time | +7.9% | -4.8% |
+  | the same, and the program's own counter in every sample | +12.5% | +3.0% |
+
+  So the times of such rows include the cost of `perf stat`'s counter. It is the same for both
+  builds, and it stays for now to keep the rounds in `history.csv` comparable (`TODO.md`).
+- **New rows.** A row or an output line that only the new build has is a hard error, unless
+  `--allow-rows <regex on section/label>` names the row. Then the added lines are listed, and every
+  line of the old output must still be there, in order.
 - **History.** `benchmarks/history.csv` keeps the run medians of every recorded round; the raw
   outputs stay in `tmp/bench/runs/`. Until 2026-12-22 builds and raw outputs were kept in
   `target/bench_bins/` and `target/bench_runs/`, which were then deleted. The entries below, `TODO.md`
@@ -267,6 +305,29 @@ round itself).
   `stream_bench` stock `MultithreadedReader`, File (-2.0%, band 2.6%).
 - The bands widened most for `trait_route` (median 3-sigma band 19%, from 7-8%), whose rows
   spread most across layouts.
+
+**The round's own noise (round 28).** From round 23 on many rows ended as moved or unresolved with
+no change that could reach them, stock and htslib rows among them. Those rounds were noisier than
+the history that the bands came from. Replay of the saved runs of rounds 23 to 27, each with the
+history before it, by the comparison of round 27 and by the one with the factor
+(`tmp/r6/r28/replay.py`, `replay_old.txt`, `replay_new.txt`; the outcomes count the rows that the
+same comparison's first pass flags):
+
+| Rounds 23-27 together | Before | With the factor |
+|---|---:|---:|
+| Flagged in the first pass, of 1,935 rows | 491 | 133 |
+| - stock and htslib rows, of 520 (4.6% expected beyond 2 sigma) | 111 (21.3%) | 33 (6.3%) |
+| Moved after the rerun | 76 | 13 |
+| - stock and htslib rows | 18 | 2 |
+| Unresolved after the rerun | 105 | 27 |
+
+- The 5 rows that round 24 recorded as faster (blocks used again by nearby queries, -6.6% to -76%)
+  are still moved.
+- Median factor of the 18 programs: 1.00 in rounds 11, 13, 14, 16, 17 and the A/A round with
+  layouts, 1.5 in round 15, 1.4 in 23, 2.4 in 24, 1.7 in 25, 2.0 in 26, 1.9 in 27.
+- The cost: a noisy round shows less. With +5% planted in every row (`planted`), the first pass
+  flags 137 of 387 rows of round 26 instead of 282, and 244 instead of 277 of the calmer round 23.
+- The outcomes recorded for those rounds below stay as they were.
 
 **Thread count (round 18).** The machine has 12 vCPUs (WSL2 on the 8-core, 16-thread 5800X), and
 at 12 threads every row keeps more than 12 threads busy: this crate 13 (12 pool threads and the
@@ -394,6 +455,43 @@ moved: 13 are noise and 3 unresolved.
 All six `one_mbp_bench` rows that were rerun (4 threads) read 0.6% to 2.3% slower, each too little to
 tell from noise; the next comparison should look at them first. Moved, in a row that runs none of
 this crate's code: deep V `hts-batch-2000` -3.5% (rust-htslib).
+
+**Against the oldest build (round 28).** Round 28's build `0e150829011e-d77530036` (the crate code of
+`0e1508290`, with this round's benchmark sources) against `f80e3f4bd973`, every program, 2 rounds,
+12 threads: `tmp/bench/runs/r28-oldest`, `tmp/r6/r28/oldest_compare.txt`, `history.csv` round
+`r28-oldest-2026-12-24`. The new section of `io_api_bench` is allowed by `--allow-rows`, and there
+is no hard error. `bam_io_bench` ran four days after the others, right after a restart of the
+machine (the round was halted in its last run), and is the only program noisier than its history
+(bands x3.3; the other 17 x1.0).
+
+55 of 382 rows were flagged, 43 past the moved test: 49 faster and 2 slower rows of this crate, and
+4 stock or htslib rows. The faster ones were not rerun, so none of them is called moved here; most
+are the changes recorded since: `StreamReader` -30% to -53% (`stream_bench`, `bam_io_bench`),
+`io::Reader` and `io::IndexedReader` -4% to -28%, the long-read rows -9% to -46%, 8 `write_bench`
+rows -7% to -45%, `io::Writer` -6%, `pull_bench` -3% to -4%. The others are single rows of -2.5% to
+-4.7% in `fast_api_bench` (`par_records()`), `batched_pileup_bench` (2), `chunk_sweep`,
+`depth_cap_bench` and `multi_mid_bench`; only the first is past the moved test.
+
+Both slower rows, neither past the moved test, and the six `one_mbp_bench` rows that round 23 left
+open (one of them is one of the two) got a 4-round rerun, with the control rows of their sections
+(`tmp/bench/runs/r28-oldest-rerun`, `tmp/r6/r28/oldest_compare2.txt`, the rerun alone from
+`tmp/r6/r28/rows.py`). All seven are noise, so no row of this crate is slower than in the oldest
+build beyond noise:
+
+| Row | First pass | The rerun alone | Pooled | Outcome |
+|---|---:|---:|---:|---|
+| `trait_route` whole file, light, stock `Reader` on our BGZF layer, `records()` | +6.0% | +0.9% | +2.6% (band 6.4%) | noise |
+| `one_mbp_bench` explicit 4 MiB+1 `par_query_fold` | +2.1% | -0.3% | +0.5% (band 2.6%) | noise |
+| `one_mbp_bench` explicit 4 MiB+1 `pileup` | +0.0% | -2.0% | -1.3% (band 3.0%) | noise |
+| `one_mbp_bench` explicit 4 MiB+1 `par_query_to_writer` 10 regions | +1.1% | -0.8% | -0.2% (band 2.4%) | noise |
+| `one_mbp_bench` default `par_depth` | +0.6% | -0.9% | -0.4% (band 3.5%) | noise |
+| `one_mbp_bench` default `par_query_fold` | +0.8% | +0.0% | +0.3% (band 3.3%) | noise |
+| `one_mbp_bench` default `par_query_to_writer` 10 regions | +1.1% | +0.6% | +0.8% (band 3.3%) | noise |
+
+The whole `one_mbp_bench` program also runs the same instructions in both builds (-0.05%). The 4
+stock or htslib rows were not rerun either: `write_bench` level 1 stock raw writer -4.7%, and three
+past the moved test because of one slow run each, `bam_io_bench` stock `MultithreadedReader` -22.3%,
+`write_bench` level 1 stock `write_alignment_record` -10.9% and rust-htslib +10.0%.
 
 ## Current state
 

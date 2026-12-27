@@ -42,6 +42,7 @@ fn build_index(path: &str) -> std::io::Result<(usize, usize)> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    bench::init();
     let args: Vec<String> = env::args().collect();
     let path = args.get(1).expect("usage: region_bench <input.bam> [threads] [iters]").clone();
     let threads: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(12);

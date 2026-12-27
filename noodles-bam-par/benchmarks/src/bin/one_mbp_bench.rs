@@ -13,12 +13,13 @@ use noodles_bam_par_benchmarks as bench;
 use noodles_core::{Position, Region};
 
 /// Samples `f` after a warm-up call; returns the sorted times in ms and the last result.
-fn med<T>(iters: usize, mut f: impl FnMut() -> io::Result<T>) -> io::Result<(Vec<f64>, T)> {
+fn med<T>(iters: usize, mut f: impl FnMut() -> io::Result<T>) -> io::Result<(bench::Samples, T)> {
     f()?;
     bench::try_sample(iters, f)
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    bench::init();
     let a: Vec<String> = env::args().collect();
     if a.len() < 3 {
         eprintln!("usage: one_mbp_bench <input.bam> <out_dir> [threads=12] [iters=7]");

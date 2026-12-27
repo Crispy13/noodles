@@ -113,20 +113,20 @@ fn ascii_upper(b: u8) -> u8 {
 }
 
 /// Like [`bench::try_sample`], but the samples are the `ms` the runs report themselves (they time
-/// their own body), sorted; the time budget still counts the whole call.
+/// their own body), sorted; the time budget and the instruction counts cover the whole call.
 fn sample_ms<T, E>(
     iters: usize,
     mut f: impl FnMut() -> Result<T, E>,
     ms: impl Fn(&T) -> f64,
-) -> Result<(Vec<f64>, T), E> {
+) -> Result<(bench::Samples, T), E> {
     let mut ts = Vec::new();
-    let (_, last) = bench::try_sample(iters, || {
+    let (samples, last) = bench::try_sample(iters, || {
         let r = f()?;
         ts.push(ms(&r));
         Ok(r)
     })?;
     ts.sort_by(f64::total_cmp);
-    Ok((ts, last))
+    Ok((samples.with_times(ts), last))
 }
 
 /// The median of sorted samples.
@@ -1130,6 +1130,7 @@ fn load_sites_tsv(bam_path: &str, tsv: &str) -> io::Result<Vec<SnvSite>> {
 }
 
 fn main() -> io::Result<()> {
+    bench::init();
     // Positional `[bam] [iters]` as before; flags `--threads N`, `--sites <tsv>`, `--all`, `--uncapped` anywhere.
     let mut pos_args: Vec<String> = Vec::new();
     let (mut sites_tsv, mut all, mut uncapped) = (None::<String>, false, false);
