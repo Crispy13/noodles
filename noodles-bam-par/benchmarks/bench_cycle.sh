@@ -84,8 +84,8 @@ load_env() {
   cd "$ROOT"
 }
 
-# name|binary|arguments ($B chr20 slice, $L long reads, $D deep sites prefix, $W scratch, $C csi
-# work dir, $P panel cohort dir, $T the thread count). Same programs and arguments as the earlier
+# name|binary|arguments ($B chr20 slice, $L reads of 280-300 kb, $L30 reads of 10-30 kb, $D deep
+# sites prefix, $W scratch, $C csi work dir, $P panel cohort dir, $T the thread count). Same programs and arguments as the earlier
 # full runs.
 programs() {
   cat <<'EOF'
@@ -105,6 +105,7 @@ panel|multi_bam_panel_bench|--dir $P --iters 3 --threads $T
 mid|multi_mid_bench|$B $T 5
 csi|csi_bench|$B $C $T 5
 long|longread_bench|$L $T 5
+long30|longread_bench|$L30 $T 5
 write|write_bench|$B $W $T 5
 bamio|bam_io_bench|$B $W $T 3
 EOF
@@ -223,16 +224,17 @@ cmd_build() {
 
 prepare_inputs() {
   local newbin="$1"
-  B="$DATA/chr20_slice.bam"; L="$DATA/longread.bam"; D="$DATA/deep_sites"
+  B="$DATA/chr20_slice.bam"; L="$DATA/longread.bam"; L30="$DATA/longread30.bam"; D="$DATA/deep_sites"
   W="$WORK"; C="$DATA/csi"; P="$DATA/panel_28"; T="$THREADS"
   [ -f "$B" ] && [ -f "$B.bai" ] || die "missing input $B (+ .bai)"
   mkdir -p "$W" "$C" "$P"
   [ -f "$L" ] || "$newbin/gen_longread" "$L" >&2
+  [ -f "$L30" ] || "$newbin/gen_longread" "$L30" 300 30000 >&2
   [ -f "$D.bam" ] || "$newbin/gen_deep_sites" "$D" >&2
   # The panel program generates its cohort on first use and says so in its output; generate it
   # here (no row runs under this filter) so every run prints the same lines.
   [ -f "$P/panel_27.bam" ] || BENCH_FILTER='^$x' "$newbin/multi_bam_panel_bench" --dir "$P" --iters 1 >&2
-  export B L D W C P T
+  export B L L30 D W C P T
 }
 
 run_one() {
@@ -446,7 +448,7 @@ cmd_self_test() {
   export BENCH_DIR="$t" BENCH_DATA="$t/data" BENCH_WORK="$t/work" BENCH_ENV="$t/no_env" BENCH_THREADS=12
   export FAKE_LOG="$t/calls.txt"
   mkdir -p "$t/data/panel_28"
-  touch "$t/data/chr20_slice.bam"{,.bai} "$t/data/longread.bam" "$t/data/deep_sites.bam" "$t/data/panel_28/panel_27.bam"
+  touch "$t/data/chr20_slice.bam"{,.bai} "$t/data/longread"{,30}.bam "$t/data/deep_sites.bam" "$t/data/panel_28/panel_27.bam"
   cat > "$t/fake" <<'EOF'
 #!/usr/bin/env bash
 r=$(basename "$BENCH_ROWS" .tsv)

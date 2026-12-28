@@ -505,6 +505,7 @@ pub mod raw_record;
 pub mod reader;
 pub mod stream_reader;
 pub mod sync;
+mod unindexed_jobs;
 pub mod writer;
 
 #[cfg(test)]

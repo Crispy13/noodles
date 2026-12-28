@@ -49,6 +49,7 @@ commit `5fe581b32` has them.
   - [Merge of noodles 0.122.0 (`beb1c9640`): no confirmed effect](#merge-of-noodles-01220-beb1c9640-no-confirmed-effect)
   - [Region scans fail at a contig number that is not in the header: no confirmed effect](#region-scans-fail-at-a-contig-number-that-is-not-in-the-header-no-confirmed-effect)
   - [A chunk of a whole-file read must end where the next one starts: no confirmed effect](#a-chunk-of-a-whole-file-read-must-end-where-the-next-one-starts-no-confirmed-effect)
+  - [A job of an unindexed read finds its own first record](#a-job-of-an-unindexed-read-finds-its-own-first-record)
 
 ## How benchmarks are run and compared
 
@@ -522,9 +523,9 @@ The stream table and the streaming row of `bam_io_bench` are from the code that 
 The `pull_bench` table is from the code that syncs the whole-file planner's oversized chunks in one
 pass: 2 rounds in `target/bench_runs/r13/`
 ([Whole-file planning syncs its oversized chunks in one pass](#whole-file-planning-syncs-its-oversized-chunks-in-one-pass)).
-The long-read table is from the code whose record sync skips offsets whose block size cannot be in
-range: 4 rounds in `target/bench_runs/r15-rerun/`
-([Record sync skips offsets whose block size cannot be in range](#record-sync-skips-offsets-whose-block-size-cannot-be-in-range)).
+The long-read table is from the code whose unindexed jobs find their own first record: 4 rounds in
+`tmp/bench/runs/r29-rerun/`
+([A job of an unindexed read finds its own first record](#a-job-of-an-unindexed-read-finds-its-own-first-record)).
 The `write_bench` table and the writing rows of the `io` API table are from the code that
 compresses each `ParallelWriter` batch on one pool thread: 4 rounds in `target/bench_runs/r16-rerun/`
 ([`ParallelWriter` compresses each batch on one pool thread](#parallelwriter-compresses-each-batch-on-one-pool-thread)).
@@ -544,9 +545,9 @@ compresses each `ParallelWriter` batch on one pool thread: 4 rounds in `target/b
   Noted in `TODO.md`.
 - **`bam_records().par_bridge()`** takes 2563.79-2705.99 ms on the whole file: rayon's bridge pulls
   one record at a time through a lock. Use `par_records()` or a `par_fold_*` call.
-- **Unindexed long reads**: `par_fold_records` takes 106.0-109.6 ms against stock 100.9-106.3 ms,
-  and `raw_records()` 215.6-223.6 ms, of which 100.8-107.3 ms is planning before the first record
-  (`TODO.md`).
+- **Unindexed long reads**: with reads of 280-300 kb, `par_fold_records` takes 95.8-97.6 ms,
+  `par_records()` 122.0-125.9 ms and `raw_records()` 145.7-146.7 ms against stock 91.2-93.6 ms. With
+  reads of 10-30 kb only `raw_records()` is slower, 106.4-114.0 against 101.4-105.8 ms (`TODO.md`).
 - **`io::IndexedReader` on large regions**: 1 x 64 Mbp with light work takes 475.9-506.0 ms
   against 478.8-513.3 ms for stock in the same runs (`fast_api_bench`, `r17-rerun`), about equal;
   `ParallelReader::query(..).records()` takes 301.8-329.7 ms there.
@@ -717,16 +718,18 @@ Streaming from a `Read` with `StreamReader` (`stream_bench`,
 | File | 210.4 / 205.6 / 213.1 / 207.3 | 148.1 / 154.8 / 156.4 / 153.3 |
 | Pipe | 380.2 / 375.4 / 383.5 / 375.7 | 263.0 / 268.7 / 266.6 / 263.6 |
 
-Long reads without an index (`longread_bench`, `tmp/bench_data/longread.bam`, 300.9 MiB, 1,128
-records made by `gen_longread`; `target/bench_runs/r15-rerun/long_new_{1..4}.txt`, 4 rounds, median
-ms of 5):
+Long reads without an index (`longread_bench`; `tmp/bench/runs/r29-rerun/long_new_{1..4}.tsv` and
+`long30_new_{1..4}.tsv`, 4 rounds, median ms). Both files are made by `gen_longread`, 300.9 MiB each:
+`tmp/bench_data/longread.bam` has 1,128 reads of 280-300 kb, `longread30.bam` 15,258 reads of 10-30
+kb:
 
-| Run | ms |
-|---|---:|
-| stock `MultithreadedReader` + `read_record` | 101.6 / 100.9 / 106.3 / 101.0 |
-| `par_fold_records` | 106.0 / 106.4 / 109.6 / 106.2 |
-| `raw_records()` creation alone (planning the unindexed file) | 100.9 / 101.9 / 107.3 / 100.8 |
-| `raw_records().next_into`, creation included | 215.6 / 216.8 / 220.1 / 223.6 |
+| Run | 280-300 kb | 10-30 kb |
+|---|---:|---:|
+| stock `MultithreadedReader` + `read_record` | 91.5 / 92.3 / 93.6 / 91.2 | 105.8 / 101.4 / 103.1 / 104.5 |
+| `par_fold_records` | 95.8 / 97.5 / 97.6 / 96.1 | 104.0 / 98.8 / 101.3 / 102.6 |
+| `par_records()` | 124.7 / 125.9 / 123.5 / 122.0 | 94.9 / 106.5 / 97.8 / 91.0 |
+| `raw_records().next_into` | 146.7 / 146.3 / 146.0 / 145.7 | 109.1 / 109.6 / 114.0 / 106.4 |
+| `raw_records()` to the first record | 3.8 / 3.8 / 4.1 / 4.1 | 2.7 / 2.6 / 2.7 / 2.6 |
 
 ### Region queries
 
@@ -2072,3 +2075,66 @@ level 1 `write_raw_record` -4.1%; `write_bench` subset level 1 keep-all, `par_fi
 `query().records()` -2.6%; `write_bench` level 1 stock writer (`write_all`) -4.3%; `write_bench`
 level 1 rust-htslib writer -2.8%. The 8 slower ones of this crate execute the same instructions in
 both builds as well, within 0.05%. The rest did not move.
+
+### A job of an unindexed read finds its own first record
+
+Without an index, `raw_records()`, `records()`, `bam_records()`, `par_records()` and
+`query_unmapped()` have to find the record starts at which the file can be cut. They searched for
+all of them before the first record (up to 511), inflated two to four records at each one, and then
+inflated the file again to read it. On `longread.bam` the search inflated 600 MB, more than the file
+(522 MB). Now each job searches for its own first record and reads on from the blocks it has
+inflated (`src/unindexed_jobs.rs`). The records and their order are the same.
+
+Before is `57b8def4e` with the changed benchmark program (build `57b8def4ef03-d4e209ee6`), after is
+this change (build `57b8def4ef03-d64b50d87`), both built by `benchmarks/bench_cycle.sh build` with
+12 layouts and rustc 1.100.1. After the build only Markdown files and `history.csv` changed. Full
+run: `tmp/bench/runs/r29` (every program, 12 threads, 2 rounds in ABBA order; `history.csv` round
+`r29-2026-12-28`). Rerun of the 22 flagged rows and of every row of the new input:
+`tmp/bench/runs/r29-rerun` (4 rounds). One `ergo_bench` row was flagged only after that and has its
+own rerun, `tmp/bench/runs/r29-rerun-ergo`. Outcomes in `tmp/r6/r29/compare3.txt`.
+
+`longread_bench` has a second input since this round, `longread30.bam`, a row for `par_records()`,
+and "`raw_records()` to the first record" instead of "`raw_records()` creation", which reads nothing
+any more. Median ms, the 2 rounds of the full run, then the 4 of the rerun. These rows moved:
+
+| Row | before | after | change | instructions |
+|---|---:|---:|---:|---:|
+| 280-300 kb: `raw_records().next_into` | 203.5 / 212.1 / 209.0 / 218.8 / 221.3 / 217.2 | 145.3 / 153.7 / 146.7 / 146.3 / 146.0 / 145.7 | -31.1% | -42.8% |
+| 280-300 kb: `par_records()` | 174.7 / 187.4 / 180.1 / 193.1 / 185.4 / 193.1 | 129.2 / 133.6 / 124.7 / 125.9 / 123.5 / 122.0 | -31.9% | -41.5% |
+| 280-300 kb: `raw_records()` to the first record | 98.9 / 104.8 / 104.0 / 106.3 / 107.8 / 98.8 | 4.0 / 4.1 / 3.8 / 3.8 / 4.1 / 4.1 | -96.1% | -97.9% |
+| 10-30 kb: `raw_records().next_into` | 123.4 / 132.7 / 134.4 / 141.5 / 141.8 / 121.5 | 101.7 / 108.9 / 109.1 / 109.6 / 114.0 / 106.4 | -18.2% | -15.0% |
+| 10-30 kb: `raw_records()` to the first record | 21.1 / 22.5 / 23.1 / 24.1 / 24.8 / 20.5 | 2.2 / 2.6 / 2.7 / 2.6 / 2.7 / 2.6 | -88.7% | -90.4% |
+
+`par_records()` on the 10-30 kb reads is unresolved: 101.6 / 112.0 / 113.8 / 120.3 / 120.5 / 102.7
+against 94.2 / 94.4 / 94.9 / 106.5 / 97.8 / 91.0 ms (-13.6%, with 10.8% fewer instructions). The row
+has no history yet, so its band is wide.
+
+With 4 threads (2 runs per build, not compared by the tool, `tmp/r6/r29/threads4.txt`),
+`raw_records().next_into` takes 323.6 and 338.2 instead of 547.4 and 565.4 ms on the 280-300 kb
+reads, and 263.0 and 263.8 instead of 310.0 and 310.5 ms on the 10-30 kb reads.
+
+A job keeps the blocks of its search until it ends, so the peak memory of `raw_records()` grows:
+from 59.9-62.0 to 70.4-71.0 MB on the 280-300 kb reads, and from 30.7-32.4 to 33.5-34.8 MB on the
+10-30 kb reads. `par_records()` goes from 61.5 to 62.8-64.6 MB and from 19.4 to 20.0-20.1 MB (12
+threads, 2 runs per build, `/usr/bin/time`, `tmp/r6/r29/memory.txt`; 1 MB is 1,000 KB).
+
+Two rows are past the moved test and slower, both in `trait_route` (whole file with an index, light
+work), where the changed search does not run:
+
+| Row | before | after | change |
+|---|---:|---:|---:|
+| `bam_records()` | 281.4 / 273.0 / 272.3 / 271.1 / 270.4 / 284.9 | 291.4 / 316.5 / 284.4 / 310.1 / 282.5 / 300.3 | +7.9% |
+| `next_into()` | 207.0 / 198.9 / 203.1 / 201.6 / 199.3 / 196.6 | 211.1 / 223.9 / 208.1 / 215.4 / 214.2 / 209.9 | +6.3% |
+
+They execute the same instructions in both builds, within 0.05%. In a round, each build runs its own
+layouts. Run alone, with the same 12 layouts for both builds, the rows show -1.0% and -0.5% (medians
+of 12 runs, `tmp/r6/r29/trait_layouts.txt`), and `pull_bench` `raw_records().next_into` on the same
+file shows -1.8% over 6 runs. So they are left unresolved, not counted as an effect of the change.
+
+Also unresolved: `longread_bench` 280-300 kb `par_fold_records` -3.4%; `chunk_sweep` 1 x 64 Mbp,
+4096 KiB, `pileup().for_each` +2.0%; `ergo_bench` 1 x 64 Mbp, light, `par_query_fold` +3.0%;
+`io_api_bench` 100 x 100 kbp, light, `io::IndexedReader` `query().read_record()` +3.4%;
+`one_mbp_bench` 30 x 1 Mbp, explicit 4 MiB + 1, `par_query_to_writer` with 10 regions +2.1%;
+`stream_bench` pipe, `StreamReader` -2.6%; and the controls `ergo_bench` 300 x 1 kbp, light,
+`MultithreadedReader` `query().records()` +2.9% and `io_api_bench` 1 x 64 Mbp, light, 12 threads,
+`query().records()` +3.5%. The other benchmarks were run and did not move.

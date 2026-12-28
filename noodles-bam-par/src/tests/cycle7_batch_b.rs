@@ -21,7 +21,7 @@ fn pool(n: usize) -> Arc<rayon::ThreadPool> {
 
 /// Rewrites `bam` (a whole BAM file) with BGZF blocks of at most `block` uncompressed bytes, so a
 /// small file has many blocks (cancellation is only observed at block boundaries).
-fn reblock(bam: &[u8], block: usize) -> Vec<u8> {
+pub(super) fn reblock(bam: &[u8], block: usize) -> Vec<u8> {
     let mut data = Vec::new();
     bgzf::io::Reader::new(Cursor::new(bam))
         .read_to_end(&mut data)

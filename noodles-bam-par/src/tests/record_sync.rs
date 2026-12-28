@@ -31,9 +31,9 @@ struct Block {
     ustart: u64,
 }
 
-struct Fixture {
+pub(super) struct Fixture {
     header: sam::Header,
-    bytes: Vec<u8>,
+    pub(super) bytes: Vec<u8>,
     /// Every BGZF block, in file order (the empty EOF block last).
     blocks: Vec<Block>,
     /// Record starts from stock `noodles-bam`'s linear scan, as linear uncompressed offsets.
@@ -130,13 +130,13 @@ fn linear(blocks: &[Block], v: VirtualPosition) -> u64 {
 }
 
 /// The fixture written at the default compression level.
-fn fixture() -> &'static Fixture {
+pub(super) fn fixture() -> &'static Fixture {
     static FIX: std::sync::OnceLock<Fixture> = std::sync::OnceLock::new();
     FIX.get_or_init(|| build_fixture(None))
 }
 
 /// The same records written without compression (BGZF level 0: blocks of almost 64 KiB).
-fn fixture_level0() -> &'static Fixture {
+pub(super) fn fixture_level0() -> &'static Fixture {
     static FIX: std::sync::OnceLock<Fixture> = std::sync::OnceLock::new();
     FIX.get_or_init(|| build_fixture(Some(bgzf::io::writer::CompressionLevel::NONE)))
 }

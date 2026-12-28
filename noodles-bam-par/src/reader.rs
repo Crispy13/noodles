@@ -48,6 +48,7 @@ use crate::{
     raw_record::BamRecordDecoder,
     stream_reader::{JobResult, spawn_catching, wait_pool_job},
     sync::{PieceSplitter, plan_unindexed_range},
+    unindexed_jobs::{UnindexedJob, UnindexedJobs},
     writer::{ParallelWriter, parse_compression_level},
 };
 
@@ -2961,6 +2962,9 @@ impl ParallelReader {
     /// memory (see [`ParallelRawRecords`] for the pipeline and its in-flight bound; zero leaked
     /// background threads if dropped early).
     ///
+    /// Without an index this reads nothing from the file: the first records are read when they are
+    /// asked for.
+    ///
     /// # Examples
     ///
     /// ```no_run
@@ -2975,6 +2979,11 @@ impl ParallelReader {
     /// }
     /// # Ok::<_, std::io::Error>(())
     /// ```
+    ///
+    /// # Errors
+    ///
+    /// An error while planning the chunks of the index. The iterator yields the errors described
+    /// at [`ParallelRawRecords`].
     pub fn raw_records(&self) -> io::Result<ParallelRawRecords<'_>> {
         ParallelRawRecords::new(self)
     }
@@ -2985,16 +2994,15 @@ impl ParallelReader {
     ///
     /// # Errors
     ///
-    /// An error while planning the chunks (reading the index or the file).
+    /// The errors of [`Self::raw_records`].
     #[deprecated(since = "0.1.0", note = "Use `ParallelReader::records` instead.")]
     pub fn bam_records(&self) -> io::Result<ParallelBamRecords<'_>> {
         Ok(ParallelBamRecords::new(self.raw_records()?))
     }
 
     /// Returns an iterator over every record of the file in file order, like the deprecated
-    /// `bam_records` but without the `?`: an error while setting up (reading the index
-    /// or the file to plan the chunks) is the first item of the iterator, and the iterator then
-    /// ends.
+    /// `bam_records` but without the `?`: an error while planning the chunks of the index is the
+    /// first item of the iterator, and the iterator then ends.
     ///
     /// It has the name and the items of the `records()` of `noodles-bam`. The records are
     /// decoded in parallel ahead of the consumer, with bounded memory. For heavy work per
@@ -3050,7 +3058,7 @@ impl ParallelReader {
     ///
     /// # Errors
     ///
-    /// This does not fail: an error while planning the chunks is the first item. A cancelled
+    /// This does not fail: an error while planning the chunks of the index is the first item. A cancelled
     /// [`CancelToken`] gives [`io::ErrorKind::Interrupted`] items, never a short result without
     /// an error. See [`ParRecords`] for the rest.
     pub fn par_records(&self) -> ParRecords<'_> {
@@ -3122,9 +3130,8 @@ impl ParallelReader {
     /// # Errors
     ///
     /// `NotFound` if the reader has no index, `UnexpectedEof` if the file ends before the last
-    /// position of the index (it was cut, or the index is of another file), and the errors of
-    /// planning the read of the tail of the file. For such a cut file, `noodles-bam` gives
-    /// `InvalidInput` or no records and no error, depending on the position.
+    /// position of the index (it was cut, or the index is of another file). For such a cut file,
+    /// `noodles-bam` gives `InvalidInput` or no records and no error, depending on the position.
     ///
     /// The iterator yields the errors described at [`ParallelRawRecords`]. A mapped record is
     /// passed over by its flag: if it is too short for its own fields, that is not an error, where
@@ -3132,22 +3139,18 @@ impl ParallelReader {
     pub fn query_unmapped(&self) -> io::Result<ParallelBamRecords<'_>> {
         let index = self.require_index()?;
         let mut filter = self.filter;
-        let call_cancel = CancelToken::new();
-        let chunks = if filter.exclude_flags & Flags::UNMAPPED.bits() != 0 {
+        let jobs = if filter.exclude_flags & Flags::UNMAPPED.bits() != 0 {
             // The filter drops every unmapped record.
-            Vec::new()
+            FileJobs::Chunks(Vec::new())
         } else {
             filter.include_flags |= Flags::UNMAPPED.bits();
             let start = index
                 .last_first_record_start_position()
                 .map_or(self.header_end, |p| p.max(self.header_end));
-            plan_pull_tail(self, start, PULL_TARGET_BYTES, &call_cancel)?
+            plan_pull_tail(self, start, PULL_TARGET_BYTES)?
         };
-        Ok(ParallelBamRecords::new(ParallelRawRecords::for_chunks(
-            self,
-            chunks,
-            filter,
-            call_cancel,
+        Ok(ParallelBamRecords::new(ParallelRawRecords::for_file(
+            self, jobs, filter,
         )))
     }
 
@@ -4975,9 +4978,9 @@ enum ChunkEnd {
 const PULL_JOBS_PER_THREAD: usize = 1;
 
 /// Largest compressed span a pull-iterator job reads, unless no record boundary can be proven
-/// inside it. Planned chunks and region tasks beyond it (unindexed files and oversized index
-/// chunks are planned in at most 512 pieces, so they grow with the file) are split lazily when
-/// dispatched.
+/// inside it. Planned chunks and region tasks beyond it (oversized index chunks are planned in at
+/// most 512 pieces, so they grow with the file) are split lazily when dispatched. The ranges of a
+/// file without an index are never larger.
 const PULL_PIECE_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Target compressed size of the jobs of a pull iterator (whole file or region).
@@ -5007,6 +5010,8 @@ const FREE_BUF_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) enum PullJob {
     /// Every record of a byte chunk.
     Chunk(ByteChunk),
+    /// The records of a range of a file, or of its end, that is read without an index.
+    Unindexed(UnindexedJob),
     /// The records of a region task that overlap its targets.
     Region(RegionTask),
 }
@@ -5015,6 +5020,7 @@ impl PullJob {
     fn estimated_comp_bytes(&self) -> u64 {
         match self {
             Self::Chunk(c) => c.estimated_comp_bytes,
+            Self::Unindexed(j) => j.estimated_comp_bytes(),
             Self::Region(t) => t.estimated_comp_bytes,
         }
     }
@@ -5065,6 +5071,7 @@ where
             )?;
             stream.check_chunk_end(chunk.end)?;
         }
+        PullJob::Unindexed(job) => return job.run(stream, f),
         PullJob::Region(task) => {
             let mut region = RegionRecordStream { stream, task };
             region.scan_impl::<false, _>(unplaced, |_, raw, _, _| {
@@ -5277,40 +5284,76 @@ where
     let _ = tx.send(result);
 }
 
-/// Plans the whole file as chunks of about `target` compressed bytes (fewer for an unindexed file).
-pub(crate) fn plan_pull_chunks(
+/// The jobs of a read of the whole file, or of its end.
+pub(crate) enum FileJobs {
+    /// The chunks of an index, in file order.
+    Chunks(Vec<ByteChunk>),
+    /// Ranges whose jobs find their first records themselves.
+    Unindexed(Arc<UnindexedJobs>),
+}
+
+impl FileJobs {
+    /// The jobs from `start` on, found without an index.
+    fn unindexed(
+        reader: &ParallelReader,
+        start: VirtualPosition,
+        end: VirtualPosition,
+        target: u64,
+    ) -> Self {
+        Self::Unindexed(Arc::new(UnindexedJobs::new(
+            &reader.header,
+            start,
+            end,
+            reader.file_len,
+            reader.plan_config.target_chunk_bytes.min(target),
+            PULL_PIECE_BYTES,
+        )))
+    }
+
+    pub(crate) fn into_pull_jobs(self) -> Vec<PullJob> {
+        match self {
+            Self::Chunks(chunks) => chunks.into_iter().map(PullJob::Chunk).collect(),
+            Self::Unindexed(jobs) => (0..jobs.len())
+                .map(|k| PullJob::Unindexed(UnindexedJob::new(&jobs, k)))
+                .collect(),
+        }
+    }
+}
+
+/// The jobs of the whole file, of about `target` compressed bytes (more for a large file without
+/// an index). Without an index this reads nothing.
+pub(crate) fn plan_pull_file(
     reader: &ParallelReader,
     target: u64,
     call_cancel: &CancelToken,
-) -> io::Result<Vec<ByteChunk>> {
-    let eof_c = reader.file_len.min((1u64 << 48) - 1);
-    let eof_vpos = VirtualPosition::new(eof_c, 0).unwrap_or(VirtualPosition::MAX);
+) -> io::Result<FileJobs> {
+    let Some(index) = &reader.index else {
+        let eof_c = reader.file_len.min((1u64 << 48) - 1);
+        let eof_vpos = VirtualPosition::new(eof_c, 0).unwrap_or(VirtualPosition::MAX);
+        return Ok(FileJobs::unindexed(
+            reader,
+            reader.header_end,
+            eof_vpos,
+            target,
+        ));
+    };
     let cfg = PlanConfig {
         target_chunk_bytes: reader.plan_config.target_chunk_bytes.min(target),
         ..reader.plan_config
     };
-    let mut chunks = reader.install(|| match &reader.index {
-        Some(idx) => plan_whole_file_with_tail_sync(
+    let mut chunks = reader.install(|| {
+        plan_whole_file_with_tail_sync(
             &reader.header,
             reader.header_end,
             &reader.source,
-            idx,
+            index,
             reader.verify_crc,
             cfg,
             Some(call_cancel),
-        ),
-        None => plan_unindexed_range(
-            &reader.header,
-            reader.header_end,
-            eof_vpos,
-            &reader.source,
-            reader.verify_crc,
-            cfg,
-            Some(call_cancel),
-        ),
+        )
     })?;
     chunks.sort_unstable_by_key(|c| c.chunk_index);
-    Ok(chunks)
+    Ok(FileJobs::Chunks(chunks))
 }
 
 /// The end of the file, for a read from `start` to there.
@@ -5334,32 +5377,15 @@ fn tail_end(file_len: u64, start: VirtualPosition) -> io::Result<VirtualPosition
     Ok(end)
 }
 
-/// Plans the tail of the file, from `start` to the end, as chunks of about `target` compressed
-/// bytes. Fails if `start` lies past the end ([`tail_end`]).
-pub(crate) fn plan_pull_tail(
+/// The jobs of the end of the file, from `start` on, of about `target` compressed bytes. Fails if
+/// `start` lies past the end ([`tail_end`]).
+fn plan_pull_tail(
     reader: &ParallelReader,
     start: VirtualPosition,
     target: u64,
-    call_cancel: &CancelToken,
-) -> io::Result<Vec<ByteChunk>> {
-    let eof_vpos = tail_end(reader.file_len, start)?;
-    let cfg = PlanConfig {
-        target_chunk_bytes: reader.plan_config.target_chunk_bytes.min(target),
-        ..reader.plan_config
-    };
-    let mut chunks = reader.install(|| {
-        plan_unindexed_range(
-            &reader.header,
-            start,
-            eof_vpos,
-            &reader.source,
-            reader.verify_crc,
-            cfg,
-            Some(call_cancel),
-        )
-    })?;
-    chunks.sort_unstable_by_key(|c| c.chunk_index);
-    Ok(chunks)
+) -> io::Result<FileJobs> {
+    let end = tail_end(reader.file_len, start)?;
+    Ok(FileJobs::unindexed(reader, start, end, target))
 }
 
 /// Pull-based bounded-memory iterator yielding owned [`RawRecord`]s in strict file order,
@@ -5380,9 +5406,14 @@ pub(crate) fn plan_pull_tail(
 /// `read_ahead` buffers (in-flight plus the one being consumed), i.e. roughly `read_ahead` times
 /// the uncompressed size of one job (a few MiB for the default 512 KiB compressed jobs),
 /// independent of the file size: planned chunks and tasks larger than about 8 MiB compressed
-/// (unindexed files, oversized index chunks) are cut into pieces of that size as they are
-/// dispatched, each piece boundary synchronized to a record start. A region that is one small
-/// task (up to 128 KiB compressed) is read on the calling thread, without the pool.
+/// (oversized index chunks) are cut into pieces of that size as they are dispatched, each piece
+/// boundary synchronized to a record start. A region that is one small task (up to 128 KiB
+/// compressed) is read on the calling thread, without the pool.
+///
+/// Without an index the file is cut at fixed offsets, 512 KiB to 8 MiB compressed apart, and each
+/// job first searches for the record start after its offset. It keeps the blocks that it inflated
+/// for that (up to about 5 MiB) and reads its records from them. Records that no job can claim
+/// this way, because the search found no start or a later one, are read by the job before or after.
 ///
 /// A file chunk sends its records in one message when it is done. A region job whose turn has
 /// come (it is the one being consumed, or an earlier job is) hands its records over in parts, so
@@ -5430,8 +5461,9 @@ pub(crate) fn plan_pull_tail(
 pub struct ParallelRawRecords<'a> {
     reader: &'a ParallelReader,
     factory: Arc<PullFactory>,
-    chunks: Vec<ByteChunk>,
-    /// Index of the next planned chunk to dispatch.
+    /// The jobs of a file read (none for regions).
+    file: FileJobs,
+    /// Index of the next planned chunk or range of `file` to dispatch.
     next_chunk_idx: usize,
     /// Unsplit remainder of the planned chunk being dispatched piece by piece.
     rest: Option<(VirtualPosition, VirtualPosition)>,
@@ -5487,13 +5519,13 @@ impl<'a> ParallelRawRecords<'a> {
     fn new(reader: &'a ParallelReader) -> io::Result<Self> {
         reader.source.advise_sequential();
         let call_cancel = CancelToken::new();
-        let chunks = plan_pull_chunks(reader, PULL_TARGET_BYTES, &call_cancel)?;
+        let file = plan_pull_file(reader, PULL_TARGET_BYTES, &call_cancel)?;
         Ok(Self::with_jobs(
             reader,
             reader.filter,
             false,
             call_cancel,
-            chunks,
+            file,
             VecDeque::new(),
         ))
     }
@@ -5515,7 +5547,7 @@ impl<'a> ParallelRawRecords<'a> {
             reader.filter,
             unplaced,
             CancelToken::new(),
-            Vec::new(),
+            FileJobs::Chunks(Vec::new()),
             tasks,
         );
         it.inline = it.tasks.len() == 1
@@ -5526,15 +5558,17 @@ impl<'a> ParallelRawRecords<'a> {
         it
     }
 
-    /// The iterator over the records of `chunks`, which only keeps what `filter` accepts.
-    pub(crate) fn for_chunks(
-        reader: &'a ParallelReader,
-        chunks: Vec<ByteChunk>,
-        filter: RecordFilter,
-        call_cancel: CancelToken,
-    ) -> Self {
+    /// The iterator over the records of `file` that `filter` accepts.
+    fn for_file(reader: &'a ParallelReader, file: FileJobs, filter: RecordFilter) -> Self {
         reader.source.advise_sequential();
-        Self::with_jobs(reader, filter, false, call_cancel, chunks, VecDeque::new())
+        Self::with_jobs(
+            reader,
+            filter,
+            false,
+            CancelToken::new(),
+            file,
+            VecDeque::new(),
+        )
     }
 
     /// An iterator that delivers `err` as its first item, then ends. For a setup error that
@@ -5545,7 +5579,7 @@ impl<'a> ParallelRawRecords<'a> {
             reader.filter,
             false,
             CancelToken::new(),
-            Vec::new(),
+            FileJobs::Chunks(Vec::new()),
             VecDeque::new(),
         );
         it.pending_err = Some(err);
@@ -5557,7 +5591,7 @@ impl<'a> ParallelRawRecords<'a> {
         filter: RecordFilter,
         unplaced: bool,
         call_cancel: CancelToken,
-        chunks: Vec<ByteChunk>,
+        file: FileJobs,
         tasks: VecDeque<RegionTask>,
     ) -> Self {
         let read_ahead = (reader.pool_num_threads() * PULL_JOBS_PER_THREAD).max(2);
@@ -5570,7 +5604,7 @@ impl<'a> ParallelRawRecords<'a> {
                 call_cancel.clone(),
                 2 * (read_ahead + 1),
             )),
-            chunks,
+            file,
             next_chunk_idx: 0,
             rest: None,
             tasks,
@@ -5607,6 +5641,9 @@ impl<'a> ParallelRawRecords<'a> {
     #[cfg(test)]
     pub(crate) fn set_piece_bytes(&mut self, bytes: u64) {
         self.piece_bytes = bytes;
+        if let FileJobs::Unindexed(jobs) = &mut self.file {
+            *jobs = Arc::new(jobs.with_max_size(bytes));
+        }
     }
 
     /// Test override of the record bytes of the first part of a region job (call before the
@@ -5666,8 +5703,12 @@ impl<'a> ParallelRawRecords<'a> {
     }
 
     fn has_undispatched(&self) -> bool {
+        let file_jobs = match &self.file {
+            FileJobs::Chunks(chunks) => chunks.len(),
+            FileJobs::Unindexed(jobs) => jobs.len(),
+        };
         self.rest.is_some()
-            || self.next_chunk_idx < self.chunks.len()
+            || self.next_chunk_idx < file_jobs
             || self.rest_task.is_some()
             || !self.tasks.is_empty()
     }
@@ -5675,10 +5716,14 @@ impl<'a> ParallelRawRecords<'a> {
     /// Takes the next job in file order.
     fn next_job(&mut self) -> Option<PullJob> {
         if self.rest_task.is_some() || !self.tasks.is_empty() {
-            self.next_task_piece().map(PullJob::Region)
-        } else {
-            self.next_piece().map(PullJob::Chunk)
+            return self.next_task_piece().map(PullJob::Region);
         }
+        if let FileJobs::Unindexed(jobs) = &self.file {
+            let k = self.next_chunk_idx;
+            self.next_chunk_idx += 1;
+            return (k < jobs.len()).then(|| PullJob::Unindexed(UnindexedJob::new(jobs, k)));
+        }
+        self.next_piece().map(PullJob::Chunk)
     }
 
     /// Takes the next job's range in file order. A planned chunk larger than `piece_bytes` is
@@ -5690,7 +5735,10 @@ impl<'a> ParallelRawRecords<'a> {
         let (start, end) = match self.rest.take() {
             Some(range) => range,
             None => {
-                let c = *self.chunks.get(self.next_chunk_idx)?;
+                let FileJobs::Chunks(chunks) = &self.file else {
+                    return None;
+                };
+                let c = *chunks.get(self.next_chunk_idx)?;
                 self.next_chunk_idx += 1;
                 (c.start, c.end)
             }

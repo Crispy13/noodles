@@ -21495,5 +21495,6 @@ mod record_decoder;
 mod record_sync;
 mod sites_plan;
 mod stream_defaults;
+mod unindexed_jobs;
 mod whole_file_plan;
 mod writer_defaults;

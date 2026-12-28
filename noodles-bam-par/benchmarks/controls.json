@@ -6,6 +6,7 @@
   "ergo": {"controls": ["^(noodles |rust-htslib )"]},
   "pull": {"controls": ["^stock "]},
   "long": {"controls": ["^stock "]},
+  "long30": {"controls": ["^stock "]},
   "stream": {"controls": ["^stock "]},
   "bamio": {"controls": ["^(noodles MT|rust-htslib |noodles bgzf::|stock )"]},
   "batched": {"controls": ["^rust-htslib "], "masks": ["best N= *\\d+"]},

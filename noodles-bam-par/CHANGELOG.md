@@ -320,6 +320,17 @@
     ms, `raw_records().next_into` 215.6-223.6 instead of 288.7-298.6 ms, and `par_fold_records`
     105.8-109.6 instead of 112.5-114.5 ms. Numbers in `BENCHMARKS.md`.
 
+  * bam-par/perf: without an index, `raw_records()`, `records()`, `bam_records()`, `par_records()`
+    and `query_unmapped()` no longer search for every chunk start before the first record. Each job
+    searches for its own first record and reads on from the blocks that the search inflated, which
+    were inflated twice before; where two chunks meet, the job that comes second reads what is
+    missing in between. Records and order are unchanged. On `longread_bench` `raw_records().next_into`
+    takes 145.3-153.7 instead of 203.5-221.3 ms with reads of 280-300 kb and 101.7-114.0 instead of
+    121.5-141.8 ms with reads of 10-30 kb, and the first record comes after 3.8-4.1 instead of
+    98.8-107.8 ms. Creating the iterator reads nothing, so a source that fails is reported in file
+    order, after the records before the bad place (before, the call could fail without any record).
+    The peak memory of `raw_records()` is up to 11 MB higher at 12 threads. Numbers in `BENCHMARKS.md`.
+
   * bam-par/perf: `ParallelWriter` keeps `max(8 x pool threads, 64)` blocks in flight as batches
     of 4 blocks by default (`batch_blocks`; before, 4 batches of `max(2 x threads, 16)` blocks,
     the same number of blocks) and compresses each batch on one pool thread when at least as many
@@ -543,9 +554,9 @@
     >= 256 KiB is accepted (the 4-record chain still applies to short reads).
 
   * bam-par/reader: `raw_records()` / `bam_records()` memory no longer grows with the file
-    size. Planned chunks above ~8 MiB compressed (unindexed files and oversized index chunks
-    are planned in at most 512 pieces) are split lazily into pieces of that size, each cut
-    synchronized to a record start when the piece is dispatched.
+    size. Planned chunks above ~8 MiB compressed (oversized index chunks are planned in at most
+    512 pieces) are split lazily into pieces of that size, each cut synchronized to a record
+    start when the piece is dispatched; without an index no chunk is larger than that.
 
   * bam-par/progress: `Progress::snapshot()` documents that its fields are read
     independently; `CancelToken` documents that it must not be reset during a call, and

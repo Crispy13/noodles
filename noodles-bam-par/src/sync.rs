@@ -1,6 +1,6 @@
 //! Unindexed / unsorted BAM and unmapped-tail parallel BGZF + record-boundary synchronization.
 
-use std::io;
+use std::{io, ops::Range};
 
 use bstr::ByteSlice;
 use libdeflater::Decompressor;
@@ -11,8 +11,8 @@ use rayon::prelude::*;
 use crate::{
     aux::{AuxValueRef, find_aux_raw},
     block_stream::{
-        BlockSource, MAX_BGZF_BLOCK_SIZE, inflate_bgzf_slice, parse_bgzf_header,
-        peek_bgzf_block_total,
+        BlockSource, InflatedBlock, InflatedBlocks, MAX_BGZF_BLOCK_SIZE, inflate_bgzf_slice,
+        parse_bgzf_header, peek_bgzf_block_total, trailer_crc,
     },
     planner::{ByteChunk, PlanConfig},
     progress::CancelToken,
@@ -227,8 +227,12 @@ pub(crate) fn sort_largest_first(chunks: &mut [ByteChunk]) {
 pub(crate) struct SyncScratch {
     decomp: Decompressor,
     comp: Vec<u8>,
+    /// The compressed offsets of the file that `comp` holds (not used for a mapped file).
+    window: Range<u64>,
     uncomp: Vec<u8>,
-    lookahead: Vec<u8>,
+    /// The blocks that the last search inflated, from the one with the record start (or one
+    /// before it) on.
+    pub(crate) lookahead: InflatedBlocks,
 }
 
 impl SyncScratch {
@@ -236,16 +240,67 @@ impl SyncScratch {
         Self {
             decomp: Decompressor::new(),
             comp: vec![0u8; 2 * MAX_BGZF_BLOCK_SIZE],
+            window: 0..0,
             uncomp: vec![0u8; MAX_BGZF_BLOCK_SIZE],
-            lookahead: Vec::with_capacity(LOOKAHEAD_BLOCKS * MAX_BGZF_BLOCK_SIZE),
+            lookahead: InflatedBlocks {
+                data: Vec::with_capacity(LOOKAHEAD_BLOCKS * MAX_BGZF_BLOCK_SIZE),
+                blocks: Vec::new(),
+            },
         }
     }
+}
+
+/// The lengths of the contigs in `header`, which the record checks of a search need.
+pub(crate) fn contig_lens(header: &sam::Header) -> Vec<usize> {
+    header
+        .reference_sequences()
+        .values()
+        .map(|rs| rs.length().get())
+        .collect()
+}
+
+/// The first record start at or after the first BGZF block that starts in `search` (compressed
+/// offsets), or `None` if there is no such block, if no start before `end` is found after it, or
+/// if `cancelled` says so. `scratch` keeps the blocks that were inflated.
+pub(crate) fn find_record_start(
+    source: &BlockSource,
+    contig_lens: &[usize],
+    cancelled: &dyn Fn() -> bool,
+    search: Range<u64>,
+    end: VirtualPosition,
+    scratch: &mut SyncScratch,
+) -> io::Result<Option<VirtualPosition>> {
+    scratch.lookahead.clear();
+    if cancelled() {
+        return Ok(None);
+    }
+    let file_len = source.file_len();
+    let Some(block) =
+        find_next_bgzf_block(source, file_len, search.start, search.end, true, scratch)?
+    else {
+        return Ok(None);
+    };
+    sync_bam_record_at(
+        source,
+        file_len,
+        block,
+        end,
+        contig_lens,
+        true,
+        cancelled,
+        scratch,
+    )
+}
+
+/// The compressed offsets where the block after the cut guess `guess_c` is searched: up to one
+/// block past the guess, and not past `end_c`.
+pub(crate) fn search_range(guess_c: u64, end_c: u64) -> Range<u64> {
+    guess_c..(guess_c + MAX_BGZF_BLOCK_SIZE as u64 + 64).min(end_c)
 }
 
 /// Moves cut guesses to the next record start (shared by the workers of one planning pass).
 pub(crate) struct CutSyncer<'a> {
     source: &'a BlockSource,
-    file_len: u64,
     contig_lens: Vec<usize>,
     cancel: Option<&'a CancelToken>,
 }
@@ -258,12 +313,7 @@ impl<'a> CutSyncer<'a> {
     ) -> Self {
         Self {
             source,
-            file_len: source.file_len(),
-            contig_lens: header
-                .reference_sequences()
-                .values()
-                .map(|rs| rs.length().get())
-                .collect(),
+            contig_lens: contig_lens(header),
             cancel,
         }
     }
@@ -278,38 +328,13 @@ impl<'a> CutSyncer<'a> {
         end_c: u64,
         end_vpos: VirtualPosition,
     ) -> io::Result<Option<VirtualPosition>> {
-        if self.cancel.is_some_and(CancelToken::is_cancelled) {
-            return Ok(None);
-        }
-        let search_end = (guess_c + MAX_BGZF_BLOCK_SIZE as u64 + 64).min(end_c);
-        let Some((blk_c, blk_total, blk_len)) = find_next_bgzf_block(
+        find_record_start(
             self.source,
-            self.file_len,
-            guess_c,
-            search_end,
-            true,
-            &mut scratch.decomp,
-            &mut scratch.comp,
-            &mut scratch.uncomp,
-        )?
-        else {
-            return Ok(None);
-        };
-
-        sync_bam_record_at(
-            self.source,
-            self.file_len,
-            blk_c,
-            blk_total,
-            blk_len,
-            end_vpos,
             &self.contig_lens,
-            true,
-            self.cancel,
-            &mut scratch.decomp,
-            &mut scratch.comp,
-            &mut scratch.uncomp,
-            &mut scratch.lookahead,
+            &|| self.cancel.is_some_and(CancelToken::is_cancelled),
+            search_range(guess_c, end_c),
+            end_vpos,
+            scratch,
         )
     }
 }
@@ -331,24 +356,14 @@ pub(crate) fn note_sync_pass() {
 /// oversized planned chunks lazily, one piece per dispatch). Owns the scratch buffers.
 pub(crate) struct PieceSplitter {
     contig_lens: Vec<usize>,
-    decomp: Decompressor,
-    comp_scratch: Vec<u8>,
-    uncomp_scratch: Vec<u8>,
-    lookahead: Vec<u8>,
+    scratch: SyncScratch,
 }
 
 impl PieceSplitter {
     pub(crate) fn new(header: &sam::Header) -> Self {
         Self {
-            contig_lens: header
-                .reference_sequences()
-                .values()
-                .map(|rs| rs.length().get())
-                .collect(),
-            decomp: Decompressor::new(),
-            comp_scratch: vec![0u8; 2 * MAX_BGZF_BLOCK_SIZE],
-            uncomp_scratch: vec![0u8; MAX_BGZF_BLOCK_SIZE],
-            lookahead: Vec::with_capacity(LOOKAHEAD_BLOCKS * MAX_BGZF_BLOCK_SIZE),
+            contig_lens: contig_lens(header),
+            scratch: SyncScratch::new(),
         }
     }
 
@@ -364,8 +379,7 @@ impl PieceSplitter {
         piece: u64,
     ) -> io::Result<Option<VirtualPosition>> {
         const ATTEMPTS: u64 = 4;
-        let file_len = source.file_len();
-        let end_c = end.compressed().min(file_len);
+        let end_c = end.compressed().min(source.file_len());
         for k in 1..=ATTEMPTS {
             let guess_c = start
                 .compressed()
@@ -373,34 +387,13 @@ impl PieceSplitter {
             if guess_c >= end_c {
                 break;
             }
-            let search_end = (guess_c + MAX_BGZF_BLOCK_SIZE as u64 + 64).min(end_c);
-            let Some((blk_c, blk_total, blk_len)) = find_next_bgzf_block(
+            let cut = find_record_start(
                 source,
-                file_len,
-                guess_c,
-                search_end,
-                true,
-                &mut self.decomp,
-                &mut self.comp_scratch,
-                &mut self.uncomp_scratch,
-            )?
-            else {
-                continue;
-            };
-            let cut = sync_bam_record_at(
-                source,
-                file_len,
-                blk_c,
-                blk_total,
-                blk_len,
-                end,
                 &self.contig_lens,
-                true,
-                None,
-                &mut self.decomp,
-                &mut self.comp_scratch,
-                &mut self.uncomp_scratch,
-                &mut self.lookahead,
+                &|| false,
+                search_range(guess_c, end_c),
+                end,
+                &mut self.scratch,
             )?;
             if let Some(v) = cut
                 && v > start
@@ -414,22 +407,26 @@ impl PieceSplitter {
 }
 
 /// Finds the first BGZF block that starts in `[search_start, search_end)` and inflates it into
-/// `uncomp_scratch`, skipping empty blocks: `(compressed offset, total size, inflated size)`.
+/// `scratch.uncomp`, skipping empty blocks.
 /// A candidate is accepted when its header parses, the header of the block after it parses (or
 /// the candidate ends the file) and the candidate inflates with a matching CRC32. The block after
 /// it only needs its header inside the window read from `search_start`, which covers the search
 /// range, one block of the largest size and that header.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn find_next_bgzf_block(
+fn find_next_bgzf_block(
     source: &BlockSource,
     file_len: u64,
     search_start: u64,
     search_end: u64,
     verify_crc: bool,
-    decomp: &mut Decompressor,
-    comp_scratch: &mut Vec<u8>,
-    uncomp_scratch: &mut [u8],
-) -> io::Result<Option<(u64, usize, usize)>> {
+    scratch: &mut SyncScratch,
+) -> io::Result<Option<InflatedBlock>> {
+    let SyncScratch {
+        decomp,
+        comp: comp_scratch,
+        window,
+        uncomp: uncomp_scratch,
+        ..
+    } = scratch;
     if search_start >= search_end || search_start >= file_len {
         return Ok(None);
     }
@@ -454,7 +451,9 @@ pub(crate) fn find_next_bgzf_block(
             if comp_scratch.len() < win_len {
                 comp_scratch.resize(win_len, 0);
             }
+            *window = 0..0;
             let got = source.read_window(search_start, &mut comp_scratch[..win_len])?;
+            *window = search_start..search_start + got as u64;
             &comp_scratch[..got]
         }
     };
@@ -465,6 +464,16 @@ pub(crate) fn find_next_bgzf_block(
     }
     let search_end_off = (scan_limit + 3).min(slice.len());
     let mut off = 0usize;
+    let found = |block: &[u8], coffset: u64, total: usize, isize: usize| {
+        Ok(Some(InflatedBlock {
+            coffset,
+            next_coffset: coffset + total as u64,
+            crc: trailer_crc(block, total),
+            ustart: 0,
+            ulen: isize,
+            whole: true,
+        }))
+    };
 
     while off < scan_limit {
         let Some(rel) = slice[off..search_end_off].find(b"\x1f\x8b\x08\x04") else {
@@ -495,7 +504,7 @@ pub(crate) fn find_next_bgzf_block(
             inflate_bgzf_slice(&slice[off..], cand_c, decomp, uncomp_scratch, verify_crc)
         {
             if isize > 0 {
-                return Ok(Some((cand_c, block_total, isize)));
+                return found(&slice[off..], cand_c, block_total, isize);
             }
             let mut cur_c = next_c;
             while cur_c < search_end && cur_c < file_len {
@@ -506,7 +515,7 @@ pub(crate) fn find_next_bgzf_block(
                     break;
                 };
                 match inflate_bgzf_slice(blk_slice, cur_c, decomp, uncomp_scratch, verify_crc) {
-                    Ok((bt, sz)) if sz > 0 => return Ok(Some((cur_c, bt, sz))),
+                    Ok((bt, sz)) if sz > 0 => return found(blk_slice, cur_c, bt, sz),
                     Ok((bt, _)) => cur_c += bt as u64,
                     Err(_) => break,
                 }
@@ -518,83 +527,67 @@ pub(crate) fn find_next_bgzf_block(
     Ok(None)
 }
 
-/// One BGZF block inside the sync lookahead buffer.
-#[derive(Clone, Copy)]
-struct SyncBlock {
-    coffset: u64,
-    /// Start of this block's bytes inside the lookahead buffer.
-    ustart: usize,
-    /// Number of bytes of this block that are in the lookahead buffer.
-    ulen: usize,
-}
-
 /// Mutable state of one record-boundary search (reused buffers plus the block cursor).
 struct SyncCursor<'a> {
     source: &'a BlockSource,
     file_len: u64,
     end_vpos: VirtualPosition,
     verify_crc: bool,
-    cancel: Option<&'a CancelToken>,
+    cancelled: &'a dyn Fn() -> bool,
     decomp: &'a mut Decompressor,
     comp_scratch: &'a mut [u8],
+    window: &'a mut Range<u64>,
     uncomp_scratch: &'a mut [u8],
-    lookahead: &'a mut Vec<u8>,
-    blocks: Vec<SyncBlock>,
+    /// The blocks from the one being searched (or some before it) on.
+    lookahead: &'a mut InflatedBlocks,
     cur_c: u64,
     reached_end: bool,
-    comp_win_start: u64,
-    comp_win_valid: usize,
 }
 
 impl SyncCursor<'_> {
     /// Inflates and appends the next block. Returns `Ok(false)` on cancellation or when the next
     /// block cannot be inflated (the search then gives up).
     fn extend(&mut self) -> io::Result<bool> {
-        let ustart = self.lookahead.len();
-        let c = self.cur_c;
-        if !extend_sync_lookahead(
+        let Some(block) = extend_sync_lookahead(
             self.source,
             self.file_len,
             self.end_vpos,
             self.verify_crc,
-            self.cancel,
+            self.cancelled,
             self.decomp,
             self.comp_scratch,
+            self.window,
             self.uncomp_scratch,
-            self.lookahead,
+            &mut self.lookahead.data,
             &mut self.cur_c,
             &mut self.reached_end,
-            &mut self.comp_win_start,
-            &mut self.comp_win_valid,
-        )? {
+        )?
+        else {
             return Ok(false);
-        }
-        self.blocks.push(SyncBlock {
-            coffset: c,
-            ustart,
-            ulen: self.lookahead.len() - ustart,
-        });
+        };
+        self.lookahead.blocks.push(block);
         Ok(true)
     }
 
     /// Drops fully scanned leading blocks once enough stale bytes accumulated. Returns the new
     /// index of the block that was at `first_live`.
     fn compact(&mut self, first_live: usize) -> usize {
-        let stale = self.blocks[first_live].ustart;
+        let InflatedBlocks { data, blocks } = &mut *self.lookahead;
+        let stale = blocks[first_live].ustart;
         if stale < SYNC_COMPACT_BYTES {
             return first_live;
         }
-        self.lookahead.drain(..stale);
-        self.blocks.drain(..first_live);
-        for b in &mut self.blocks {
+        data.drain(..stale);
+        blocks.drain(..first_live);
+        for b in blocks {
             b.ustart -= stale;
         }
         0
     }
 }
 
-/// Finds the first BAM record boundary at or after the BGZF block `blk0_*` (whose inflated
-/// bytes are in `uncomp_scratch`).
+/// Finds the first BAM record boundary at or after the BGZF block `blk0` (whose inflated bytes
+/// are in `scratch.uncomp`).
 ///
 /// Record starts are searched in `blk0` first and then in the following blocks, up to
 /// [`MAX_SYNC_SCAN_COMP_BYTES`] of compressed data past `blk0`: with long reads (records of
@@ -608,29 +601,39 @@ impl SyncCursor<'_> {
 fn sync_bam_record_at(
     source: &BlockSource,
     file_len: u64,
-    blk0_coffset: u64,
-    blk0_total: usize,
-    blk0_len: usize,
+    blk0: InflatedBlock,
     end_vpos: VirtualPosition,
     contig_lens: &[usize],
     verify_crc: bool,
-    cancel: Option<&CancelToken>,
-    decomp: &mut Decompressor,
-    comp_scratch: &mut Vec<u8>,
-    uncomp_scratch: &mut [u8],
-    lookahead: &mut Vec<u8>,
+    cancelled: &dyn Fn() -> bool,
+    scratch: &mut SyncScratch,
 ) -> io::Result<Option<VirtualPosition>> {
+    let SyncScratch {
+        decomp,
+        comp: comp_scratch,
+        window,
+        uncomp: uncomp_scratch,
+        lookahead,
+    } = scratch;
     lookahead.clear();
-    let blk0_scan_len = if blk0_coffset == end_vpos.compressed() && end_vpos.uncompressed() > 0 {
-        blk0_len.min(usize::from(end_vpos.uncompressed()))
+    let ends_in_blk0 = blk0.coffset == end_vpos.compressed() && end_vpos.uncompressed() > 0;
+    let blk0_scan_len = if ends_in_blk0 {
+        blk0.ulen.min(usize::from(end_vpos.uncompressed()))
     } else {
-        blk0_len
+        blk0.ulen
     };
-    lookahead.extend_from_slice(&uncomp_scratch[..blk0_scan_len]);
+    lookahead
+        .data
+        .extend_from_slice(&uncomp_scratch[..blk0_scan_len]);
+    lookahead.blocks.push(InflatedBlock {
+        ulen: blk0_scan_len,
+        whole: blk0_scan_len == blk0.ulen,
+        ..blk0
+    });
 
-    let cur_c = blk0_coffset + blk0_total as u64;
+    let cur_c = blk0.next_coffset;
     let reached_end = cur_c >= file_len
-        || (blk0_coffset == end_vpos.compressed() && end_vpos.uncompressed() > 0)
+        || ends_in_blk0
         || VirtualPosition::new(cur_c, 0).unwrap_or(VirtualPosition::MAX) >= end_vpos;
 
     if comp_scratch.len() < 2 * MAX_BGZF_BLOCK_SIZE {
@@ -642,50 +645,49 @@ fn sync_bam_record_at(
         file_len,
         end_vpos,
         verify_crc,
-        cancel,
+        cancelled,
         decomp,
         comp_scratch,
+        window,
         uncomp_scratch,
         lookahead,
-        blocks: vec![SyncBlock {
-            coffset: blk0_coffset,
-            ustart: 0,
-            ulen: blk0_scan_len,
-        }],
         cur_c,
         reached_end,
-        comp_win_start: u64::MAX,
-        comp_win_valid: 0,
     };
 
-    let scan_comp_limit = blk0_coffset.saturating_add(MAX_SYNC_SCAN_COMP_BYTES);
+    let scan_comp_limit = blk0.coffset.saturating_add(MAX_SYNC_SCAN_COMP_BYTES);
     // Candidates whose chain needs more data, each with how far its chain has been checked.
     let mut pending: Vec<(usize, ChainProgress)> = Vec::new();
     let mut j = 0usize;
     loop {
-        if cancel.is_some_and(CancelToken::is_cancelled) {
+        if cancelled() {
             return Ok(None);
         }
         // Keep one block of context ahead of the block being scanned (cheap prefetch that
         // resolves nearly every short-read candidate without a second pass).
-        while cur.blocks.len() <= j + 1 && !cur.reached_end {
+        while cur.lookahead.blocks.len() <= j + 1 && !cur.reached_end {
             if !cur.extend()? {
                 return Ok(None);
             }
         }
-        let blk = cur.blocks[j];
+        let blk = cur.lookahead.blocks[j];
 
         pending.clear();
         let block_end = blk.ustart + blk.ulen;
         let mut u = blk.ustart;
         loop {
             // The offsets skipped here are ones the chain check rejects at once.
-            u = next_start_candidate(cur.lookahead, u, block_end);
-            if u >= block_end || (cur.lookahead.len() < u + 36 && cur.reached_end) {
+            u = next_start_candidate(&cur.lookahead.data, u, block_end);
+            if u >= block_end || (cur.lookahead.data.len() < u + 36 && cur.reached_end) {
                 break;
             }
             let mut progress = ChainProgress::new(u);
-            match chain_status_from(cur.lookahead, &mut progress, contig_lens, cur.reached_end) {
+            match chain_status_from(
+                &cur.lookahead.data,
+                &mut progress,
+                contig_lens,
+                cur.reached_end,
+            ) {
                 ChainStatus::Valid => return Ok(sync_vpos(blk, u, end_vpos)),
                 ChainStatus::NeedMore => pending.push((u, progress)),
                 ChainStatus::Invalid => {}
@@ -696,7 +698,7 @@ fn sync_bam_record_at(
         // Resolve candidates whose chain extends past the loaded blocks.
         while !pending.is_empty() {
             let can_grow = |c: &SyncCursor<'_>| {
-                !c.reached_end && c.lookahead.len() - blk.ustart < MAX_SYNC_LOOKAHEAD_BYTES
+                !c.reached_end && c.lookahead.data.len() - blk.ustart < MAX_SYNC_LOOKAHEAD_BYTES
             };
             if can_grow(&cur) && !cur.extend()? {
                 return Ok(None);
@@ -708,8 +710,12 @@ fn sync_bam_record_at(
             // stopped (`compact` runs between blocks, when nothing is pending).
             let mut still = Vec::new();
             for &(u, mut progress) in &pending {
-                match chain_status_from(cur.lookahead, &mut progress, contig_lens, cur.reached_end)
-                {
+                match chain_status_from(
+                    &cur.lookahead.data,
+                    &mut progress,
+                    contig_lens,
+                    cur.reached_end,
+                ) {
                     ChainStatus::Valid => return Ok(sync_vpos(blk, u, end_vpos)),
                     ChainStatus::NeedMore if more_possible => still.push((u, progress)),
                     ChainStatus::NeedMore | ChainStatus::Invalid => {}
@@ -720,10 +726,10 @@ fn sync_bam_record_at(
 
         // No usable record start in this block: try the next one.
         j += 1;
-        if cur.blocks.len() <= j && (cur.reached_end || !cur.extend()?) {
+        if cur.lookahead.blocks.len() <= j && (cur.reached_end || !cur.extend()?) {
             return Ok(None);
         }
-        if cur.blocks[j].coffset >= scan_comp_limit {
+        if cur.lookahead.blocks[j].coffset >= scan_comp_limit {
             return Ok(None);
         }
         j = cur.compact(j);
@@ -751,61 +757,58 @@ pub(crate) fn next_start_candidate(buf: &[u8], from: usize, end: usize) -> usize
 }
 
 #[inline]
-fn sync_vpos(blk: SyncBlock, u: usize, end_vpos: VirtualPosition) -> Option<VirtualPosition> {
+fn sync_vpos(blk: InflatedBlock, u: usize, end_vpos: VirtualPosition) -> Option<VirtualPosition> {
     let u16_off = u16::try_from(u - blk.ustart).ok()?;
     let vpos = VirtualPosition::new(blk.coffset, u16_off)?;
     (vpos < end_vpos).then_some(vpos)
 }
 
+/// Inflates the block at `cur_c`, appends its bytes to `lookahead` and moves `cur_c` past it.
+/// `None` on cancellation or when the block cannot be inflated.
 #[allow(clippy::too_many_arguments)]
 fn extend_sync_lookahead(
     source: &BlockSource,
     file_len: u64,
     end_vpos: VirtualPosition,
     verify_crc: bool,
-    cancel: Option<&CancelToken>,
+    cancelled: &dyn Fn() -> bool,
     decomp: &mut Decompressor,
     comp_scratch: &mut [u8],
+    window: &mut Range<u64>,
     uncomp_scratch: &mut [u8],
     lookahead: &mut Vec<u8>,
     cur_c: &mut u64,
     reached_end: &mut bool,
-    comp_win_start: &mut u64,
-    comp_win_valid: &mut usize,
-) -> io::Result<bool> {
-    if cancel.is_some_and(CancelToken::is_cancelled) {
-        return Ok(false);
+) -> io::Result<Option<InflatedBlock>> {
+    if cancelled() {
+        return Ok(None);
     }
 
     let c = *cur_c;
-    let inflated = match source {
+    let block: &[u8] = match source {
         #[cfg(unix)]
-        BlockSource::Mmap { mapped, .. } => {
-            let slice = mapped.as_slice().get(c as usize..).unwrap_or(&[]);
-            inflate_bgzf_slice(slice, c, decomp, uncomp_scratch, verify_crc)
-        }
+        BlockSource::Mmap { mapped, .. } => mapped.as_slice().get(c as usize..).unwrap_or(&[]),
         BlockSource::File { .. } | BlockSource::Custom { .. } => {
-            let win_end = comp_win_start.saturating_add(*comp_win_valid as u64);
-            let need_reload = *comp_win_start == u64::MAX
-                || c < *comp_win_start
-                || c >= win_end
-                || ((win_end - c) < MAX_BGZF_BLOCK_SIZE as u64 && win_end < file_len);
-            if need_reload {
-                *comp_win_valid = source.read_window(c, comp_scratch)?;
-                *comp_win_start = c;
+            let held = if window.contains(&c) {
+                window.end - c
+            } else {
+                0
+            };
+            if held < MAX_BGZF_BLOCK_SIZE as u64 && (held == 0 || window.end < file_len) {
+                // Keep what is held from `c` on, and read on after it.
+                let held = held as usize;
+                let len = (window.end - window.start) as usize;
+                *window = 0..0;
+                comp_scratch.copy_within(len - held..len, 0);
+                let got = source.read_window(c + held as u64, &mut comp_scratch[held..])?;
+                *window = c..c + (held + got) as u64;
             }
-            let off = (c - *comp_win_start) as usize;
-            inflate_bgzf_slice(
-                &comp_scratch[off..*comp_win_valid],
-                c,
-                decomp,
-                uncomp_scratch,
-                verify_crc,
-            )
+            let held = (c - window.start) as usize..(window.end - window.start) as usize;
+            &comp_scratch[held]
         }
     };
-    let Ok((bt, isize)) = inflated else {
-        return Ok(false);
+    let Ok((bt, isize)) = inflate_bgzf_slice(block, c, decomp, uncomp_scratch, verify_crc) else {
+        return Ok(None);
     };
 
     let at_mid_end = c == end_vpos.compressed() && end_vpos.uncompressed() > 0;
@@ -814,17 +817,23 @@ fn extend_sync_lookahead(
     } else {
         isize
     };
-    if append_len > 0 {
-        lookahead.extend_from_slice(&uncomp_scratch[..append_len]);
-    }
-    *cur_c = c + bt as u64;
+    let inflated = InflatedBlock {
+        coffset: c,
+        next_coffset: c + bt as u64,
+        crc: trailer_crc(block, bt),
+        ustart: lookahead.len(),
+        ulen: append_len,
+        whole: append_len == isize,
+    };
+    lookahead.extend_from_slice(&uncomp_scratch[..append_len]);
+    *cur_c = inflated.next_coffset;
     if at_mid_end
         || *cur_c >= file_len
         || VirtualPosition::new(*cur_c, 0).unwrap_or(VirtualPosition::MAX) >= end_vpos
     {
         *reached_end = true;
     }
-    Ok(true)
+    Ok(Some(inflated))
 }
 
 #[inline(always)]

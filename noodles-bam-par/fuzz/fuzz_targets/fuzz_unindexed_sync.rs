@@ -5,10 +5,11 @@
 //! of the input come from a generator seeded by it. The file is built with
 //! stock `noodles-bam` and `noodles-bgzf`, so its CRCs are valid and the reader gets past the
 //! first block. The expected records come from the spec framing of the uncompressed bytes
-//! (`block_size`, then the record), without this crate. The file is read unindexed, with a
+//! (`block_size`, then the record) and, for `par_records()`, from stock `noodles-bam`, both
+//! without this crate. The file is read unindexed, with a
 //! small chunk target so that most chunk starts are synced:
 //!
-//! - `raw_records()` must give exactly the expected records, in file order;
+//! - `raw_records()` and `par_records()` must give exactly the expected records, in file order;
 //! - `par_filter_map_records` must give the same records, in any order.
 //!
 //! A `B:C` aux array holds raw fuzz bytes, so a mismatch can also be a record-like byte run
@@ -25,8 +26,8 @@ use libfuzzer_sys::{
     arbitrary::{Result, Unstructured},
     fuzz_target,
 };
-use noodles_bam::RecordRef;
-use noodles_bam_par::{IoMode, ParallelReader, PlanConfig};
+use noodles_bam::{Record, RecordRef};
+use noodles_bam_par::{IoMode, ParallelReader, PlanConfig, rayon::iter::ParallelIterator};
 use noodles_core::Position;
 
 /// Bases of sequence (and quality) per input, so one run stays fast; two 150 kb reads still fit,
@@ -105,6 +106,14 @@ fn run(data: &[u8]) -> Result<()> {
     let target = target.max(bgzf.len().div_ceil(MAX_CUTS));
     fs::write(&path, bgzf).expect("write the BAM");
 
+    // The records of `par_records()` are those of stock.
+    let mut stock = noodles_bam::io::Reader::from(&raw[..]);
+    stock.read_header().expect("the header");
+    let want_records: Vec<Record> = stock
+        .records()
+        .collect::<std::io::Result<_>>()
+        .expect("stock reads the records");
+
     let mut want_keys: Vec<Key> = want
         .iter()
         .map(|p| key(&RecordRef::new(p).expect("a record has 32 bytes")))
@@ -136,6 +145,19 @@ fn run(data: &[u8]) -> Result<()> {
                  want {}; first difference at record {i}",
                 got.len(),
                 want.len()
+            );
+        }
+
+        let got: Vec<Record> = reader
+            .par_records()
+            .map(|r| r.unwrap_or_else(|e| panic!("{mode:?}: par_records() failed: {e}")))
+            .collect();
+        if let Some(i) = common::first_difference(&got, &want_records) {
+            panic!(
+                "{mode:?}, {threads} threads, target {target}: par_records() gave {} records, \
+                 want {}; first difference at record {i}",
+                got.len(),
+                want_records.len()
             );
         }
 

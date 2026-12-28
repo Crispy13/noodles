@@ -762,6 +762,66 @@ struct CachedBlock {
     data: Vec<u8>,
 }
 
+/// The error for a record that runs past `end`, the start of the next chunk.
+pub(crate) fn chunk_overrun(end: VirtualPosition) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "a BAM record runs past the start of the next chunk (compressed offset {}, \
+             uncompressed offset {}): the size of a record or the index is wrong, or the \
+             chunk start was found by a search and is wrong (`StreamReader` needs no search)",
+            end.compressed(),
+            end.uncompressed()
+        ),
+    )
+}
+
+/// A BGZF block in [`InflatedBlocks`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct InflatedBlock {
+    pub(crate) coffset: u64,
+    /// The compressed offset of the block after it.
+    pub(crate) next_coffset: u64,
+    /// CRC32 stored in the block trailer.
+    pub(crate) crc: u32,
+    /// Where its bytes start in [`InflatedBlocks::data`].
+    pub(crate) ustart: usize,
+    /// How many of its bytes are there.
+    pub(crate) ulen: usize,
+    /// Whether these are all its bytes.
+    pub(crate) whole: bool,
+}
+
+/// Inflated BGZF blocks that follow each other in the file: what the search for a record start
+/// inflated ([`CutSyncer`](crate::sync::CutSyncer)). A [`BlockStream`] that reads the same part of
+/// the file takes them from here ([`BlockStream::swap_inflated`]).
+#[derive(Default)]
+pub(crate) struct InflatedBlocks {
+    pub(crate) data: Vec<u8>,
+    /// In file order.
+    pub(crate) blocks: Vec<InflatedBlock>,
+}
+
+impl InflatedBlocks {
+    pub(crate) fn clear(&mut self) {
+        self.data.clear();
+        self.blocks.clear();
+    }
+
+    /// The block at `coffset` and its bytes, if all of them are here.
+    #[inline]
+    fn get(&self, coffset: u64) -> Option<(&InflatedBlock, &[u8])> {
+        let i = self
+            .blocks
+            .binary_search_by_key(&coffset, |b| b.coffset)
+            .ok()?;
+        let block = &self.blocks[i];
+        block
+            .whole
+            .then(|| (block, &self.data[block.ustart..block.ustart + block.ulen]))
+    }
+}
+
 /// Per-worker reusable BGZF reader that streams [`RecordRef`] directly from
 /// a 64 KiB block buffer using either adaptive positional `pread` or `mmap` I/O.
 ///
@@ -824,6 +884,9 @@ pub struct BlockStream {
     straddle: Vec<BlockInfo>,
     track_straddle: bool,
     decompressor: Option<Decompressor>,
+    /// Blocks that are inflated already: they are copied from here instead (empty but for the
+    /// jobs of [`UnindexedJobs`](crate::unindexed_jobs::UnindexedJobs)).
+    inflated: InflatedBlocks,
     return_to_tls: bool,
 }
 
@@ -1048,6 +1111,7 @@ impl BlockStream {
             straddle: Vec::new(),
             track_straddle: false,
             decompressor: Some(Decompressor::new()),
+            inflated: InflatedBlocks::default(),
             return_to_tls: false,
         })
     }
@@ -1129,6 +1193,7 @@ impl BlockStream {
             straddle: Vec::new(),
             track_straddle: false,
             decompressor: bufs.decompressor,
+            inflated: InflatedBlocks::default(),
             return_to_tls: true,
         })
     }
@@ -1303,16 +1368,7 @@ impl BlockStream {
         if !self.last_scan_overran {
             return Ok(());
         }
-        Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "a BAM record runs past the start of the next chunk (compressed offset {}, \
-                 uncompressed offset {}): the size of a record or the index is wrong, or the \
-                 chunk start was found by a search and is wrong (`StreamReader` needs no search)",
-                end.compressed(),
-                end.uncompressed()
-            ),
-        ))
+        Err(chunk_overrun(end))
     }
 
     /// Whether the read position is after `(end_c, end_u)`.
@@ -1969,6 +2025,48 @@ impl BlockStream {
             self.cache[victim].data.resize(MAX_BGZF_BLOCK_SIZE, 0);
         }
 
+        let ready = self.inflated.get(coffset).map(|(block, bytes)| {
+            self.cache[victim].data[..bytes.len()].copy_from_slice(bytes);
+            (
+                (block.next_coffset - coffset) as usize,
+                bytes.len(),
+                block.crc,
+            )
+        });
+        let (block_total, isize, crc) = match ready {
+            Some(block) => block,
+            None => self.inflate_block_into(victim, coffset, end_hint_c)?,
+        };
+
+        self.pending_comp_bytes += block_total as u64;
+        self.pending_uncomp_bytes += isize as u64;
+        self.pending_blocks += 1;
+        if self.pending_blocks >= PROGRESS_FLUSH_BLOCKS {
+            self.flush_progress();
+        }
+
+        self.cache_clock = self.cache_clock.wrapping_add(1);
+        self.cache[victim].coffset = coffset;
+        self.cache[victim].next_coffset = coffset + block_total as u64;
+        self.cache[victim].uncomp_len = isize;
+        self.cache[victim].crc = crc;
+        self.cache[victim].last_used = self.cache_clock;
+        self.cache[victim].valid = true;
+        self.active_slot = victim;
+        self.uoffset = 0;
+        self.block_loaded = true;
+        Ok(LoadStatus::Loaded)
+    }
+
+    /// Reads the block at `coffset` and inflates it into the cache slot `victim`: its compressed
+    /// and inflated sizes and its CRC32.
+    #[inline]
+    fn inflate_block_into(
+        &mut self,
+        victim: usize,
+        coffset: u64,
+        end_hint_c: u64,
+    ) -> io::Result<(usize, usize, u32)> {
         if !self.source.is_mmap() {
             if self.comp_buf.len() < COMP_READAHEAD_BYTES {
                 self.comp_buf.resize(COMP_READAHEAD_BYTES, 0);
@@ -1976,7 +2074,7 @@ impl BlockStream {
             self.ensure_comp_window(coffset, end_hint_c)?;
         }
         let decomp = self.decompressor.get_or_insert_with(Decompressor::new);
-        let (block_total, isize, crc) = match &self.source {
+        Ok(match &self.source {
             #[cfg(unix)]
             BlockSource::Mmap { mapped, .. } => {
                 let slice = &mapped.as_slice()[coffset as usize..];
@@ -2001,26 +2099,31 @@ impl BlockStream {
                 )?;
                 (bt, isz, trailer_crc(slice, bt))
             }
+        })
+    }
+
+    /// Exchanges the blocks that this stream copies instead of inflating them. They must be blocks
+    /// of its source.
+    pub(crate) fn swap_inflated(&mut self, blocks: &mut InflatedBlocks) {
+        std::mem::swap(&mut self.inflated, blocks);
+    }
+
+    pub(crate) fn source(&self) -> &BlockSource {
+        &self.source
+    }
+
+    /// The position after the last record that a scan read, at the start of the next block rather
+    /// than at the end of one.
+    pub(crate) fn position(&self) -> VirtualPosition {
+        let (c, u) = if self.uoffset == self.active_uncomp_len() {
+            (self.active_next_coffset(), 0)
+        } else {
+            (self.active_coffset(), self.uoffset)
         };
-
-        self.pending_comp_bytes += block_total as u64;
-        self.pending_uncomp_bytes += isize as u64;
-        self.pending_blocks += 1;
-        if self.pending_blocks >= PROGRESS_FLUSH_BLOCKS {
-            self.flush_progress();
-        }
-
-        self.cache_clock = self.cache_clock.wrapping_add(1);
-        self.cache[victim].coffset = coffset;
-        self.cache[victim].next_coffset = coffset + block_total as u64;
-        self.cache[victim].uncomp_len = isize;
-        self.cache[victim].crc = crc;
-        self.cache[victim].last_used = self.cache_clock;
-        self.cache[victim].valid = true;
-        self.active_slot = victim;
-        self.uoffset = 0;
-        self.block_loaded = true;
-        Ok(LoadStatus::Loaded)
+        u16::try_from(u)
+            .ok()
+            .and_then(|u| VirtualPosition::new(c, u))
+            .unwrap_or(VirtualPosition::MAX)
     }
 
     fn ensure_comp_window(&mut self, coffset: u64, end_hint_c: u64) -> io::Result<()> {
@@ -2102,7 +2205,7 @@ impl BlockStream {
 
 /// The CRC32 field of a (parsed) BGZF frame trailer.
 #[inline(always)]
-fn trailer_crc(frame: &[u8], block_total: usize) -> u32 {
+pub(crate) fn trailer_crc(frame: &[u8], block_total: usize) -> u32 {
     let o = block_total - 8;
     u32::from_le_bytes([frame[o], frame[o + 1], frame[o + 2], frame[o + 3]])
 }

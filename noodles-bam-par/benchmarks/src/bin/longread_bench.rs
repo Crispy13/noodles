@@ -1,12 +1,14 @@
-//! Unindexed whole-file scan of a long-read BAM: chunk count and 12T scan time of
-//! `ParallelReader` (`allow_unindexed`) + `par_map_chunks` counting vs stock
+//! Unindexed whole-file read of a long-read BAM: chunk count and 12T scan time of
+//! `ParallelReader` (`allow_unindexed`) + `par_fold_records` counting, the pull iterator (all
+//! records, and the time to its first one) and `par_records`, vs stock
 //! `noodles_bgzf::MultithreadedReader` (same worker count) + `read_record`.
 //!
 //! Usage: longread_bench <input.bam> [threads=12] [iters=5]
 //!
-//! `iters` is the least number of samples per row, except the planning row, which takes exactly
-//! `iters` (its timed region ends before the iterator is dropped, which a closure-based sampler
-//! can't express). The time budget and the row output are described in the package's `src/lib.rs`.
+//! `iters` is the least number of samples per row, except the first-record row, which takes exactly
+//! `4 * iters` (its timed region ends before the iterator is dropped and its jobs have stopped,
+//! which a closure-based sampler can't express). The time budget and the row output are described
+//! in the package's `src/lib.rs`.
 //! One section, rows are the printed labels.
 
 // Measures the deprecated `next_into()` of `raw_records()`.
@@ -18,6 +20,7 @@ use noodles_bam::{self as bam, Record};
 use noodles_bam_par::ParallelReader;
 use noodles_bam_par_benchmarks as bench;
 use noodles_bgzf as bgzf;
+use rayon::prelude::*;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     bench::init();
@@ -68,20 +71,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // Pull iterator (512 KiB chunks) for good measure; also time the planning inside `raw_records()`.
-    let plan_label = "raw_records() creation (= planning)";
-    if bench::want(plan_label) {
-        let mut plan_ts = bench::Samples::default();
-        for _ in 0..iters {
+    // The pull iterator: the time from the call to the first record, then the whole file.
+    let first_label = "raw_records() to the first record";
+    if bench::want(first_label) {
+        let mut first_ts = bench::Samples::default();
+        for _ in 0..4 * iters {
             let count = bench::Count::start();
             let t0 = Instant::now();
-            let it = reader.raw_records()?;
-            plan_ts.push(t0.elapsed().as_secs_f64() * 1e3, count.stop());
+            let mut it = reader.raw_records()?;
+            let first = it.next().transpose()?;
+            first_ts.push(t0.elapsed().as_secs_f64() * 1e3, count.stop());
+            assert!(first.is_some());
             drop(it);
+            // The dropped iterator's jobs stop early; wait until every thread is free again.
+            pool.broadcast(|_| ());
         }
-        plan_ts.sort();
-        bench::record(plan_label, &plan_ts, "");
-        println!("  raw_records() creation (= planning):   {:8.1} ms", plan_ts[plan_ts.len() / 2]);
+        first_ts.sort();
+        bench::record(first_label, &first_ts, "");
+        println!("  raw_records() to the first record:     {:8.1} ms", first_ts[first_ts.len() / 2]);
     }
     let next_label = "bam-par raw_records().next_into";
     if bench::want(next_label) {
@@ -102,6 +109,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         match stock {
             Some((stock_ms, _)) => println!("bam-par raw_records().next_into:         {ms:8.1} ms  ({:.2}x)", stock_ms / ms),
             None => println!("bam-par raw_records().next_into:         {ms:8.1} ms"),
+        }
+    }
+    let par_label = "bam-par par_records()";
+    if bench::want(par_label) {
+        let (ts, n) = bench::try_sample(iters, || {
+            reader.par_records().map(|r| r.map(|_| 1u64)).try_reduce(|| 0, |a, b| Ok(a + b))
+        })?;
+        bench::record(par_label, &ts, n);
+        let ms = ts[ts.len() / 2];
+        match stock {
+            Some((stock_ms, stock_n)) => {
+                assert_eq!(n, stock_n);
+                println!("bam-par par_records():                   {ms:8.1} ms  ({:.2}x)", stock_ms / ms);
+            }
+            None => println!("bam-par par_records():                   {ms:8.1} ms"),
         }
     }
     Ok(())

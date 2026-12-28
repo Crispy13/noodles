@@ -14,7 +14,7 @@ use crate::{
     planner::RegionTask,
     progress::CancelToken,
     raw_record::raw_bytes_to_bam_record_owned,
-    reader::{PULL_TARGET_BYTES, PullFactory, PullJob, ScanEnd, plan_pull_chunks, scan_job},
+    reader::{PULL_TARGET_BYTES, PullFactory, PullJob, ScanEnd, plan_pull_file, scan_job},
 };
 
 /// What a [`ParRecords`] reads.
@@ -48,7 +48,7 @@ enum Source {
 /// # Items and errors
 ///
 /// The items are `io::Result<bam::Record>`: this iterator cannot fail up front. An error while
-/// planning the file is the first item. A damaged block, a malformed record or a failing source
+/// planning the chunks of the index is the first item. A damaged block, a malformed record or a failing source
 /// is one `Err` item for each part of the file that failed (the records of that part before the
 /// failure are items too). If the [`CancelToken`] of the reader is cancelled, every part that
 /// cannot finish gives an `Interrupted` item: a cancelled run is never a short result without an
@@ -263,8 +263,8 @@ impl ParallelIterator for ParRecords<'_> {
                 None => {
                     // Planning is the first item if it fails.
                     reader.source_ref().advise_sequential();
-                    match plan_pull_chunks(reader, PULL_TARGET_BYTES, &call_cancel) {
-                        Ok(chunks) => chunks.into_iter().map(PullJob::Chunk).collect(),
+                    match plan_pull_file(reader, PULL_TARGET_BYTES, &call_cancel) {
+                        Ok(file) => file.into_pull_jobs(),
                         Err(e) => return consumer.into_folder().consume(Err(e)).complete(),
                     }
                 }
