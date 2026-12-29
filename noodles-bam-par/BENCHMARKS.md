@@ -50,6 +50,7 @@ commit `5fe581b32` has them.
   - [Region scans fail at a contig number that is not in the header: no confirmed effect](#region-scans-fail-at-a-contig-number-that-is-not-in-the-header-no-confirmed-effect)
   - [A chunk of a whole-file read must end where the next one starts: no confirmed effect](#a-chunk-of-a-whole-file-read-must-end-where-the-next-one-starts-no-confirmed-effect)
   - [A job of an unindexed read finds its own first record](#a-job-of-an-unindexed-read-finds-its-own-first-record)
+  - [`StreamReader` reads its source in pieces of 64 KiB](#streamreader-reads-its-source-in-pieces-of-64-kib)
 
 ## How benchmarks are run and compared
 
@@ -207,8 +208,12 @@ $benchmarks/bench_compare.py record tmp/bench/runs/<round> --round <id>
   | `perf stat` instructions, cycles and CPU time | +7.9% | -4.8% |
   | the same, and the program's own counter in every sample | +12.5% | +3.0% |
 
-  So the times of such rows include the cost of `perf stat`'s counter. It is the same for both
-  builds, and it stays for now to keep the rounds in `history.csv` comparable (`TODO.md`).
+  So the times of such rows include the cost of `perf stat`'s counter, and it is not always the same
+  for both builds: in round 30 the pipe row of `StreamReader` was 18% slower in the round and 23%
+  faster without `perf stat`, with the same programs
+  ([`StreamReader` reads its source in pieces of 64 KiB](#streamreader-reads-its-source-in-pieces-of-64-kib)).
+  Until the timed runs go without it (`TODO.md`), check a row that moves on a pipe, or where threads
+  switch often, without `perf stat` too.
 - **New rows.** A row or an output line that only the new build has is a hard error, unless
   `--allow-rows <regex on section/label>` names the row. Then the added lines are listed, and every
   line of the old output must still be there, in order.
@@ -517,9 +522,10 @@ except the whole-file rows of the `io` API table and the whole-file and 1 x 64 M
 the fast API table, which are from the code that keeps about 256 KiB in flight per pool thread: 4
 rounds in `target/bench_runs/r17-rerun/`
 ([`bgzf::Reader` keeps about 256 KiB in flight per pool thread](#bgzfreader-keeps-about-256-kib-in-flight-per-pool-thread)).
-The stream table and the streaming row of `bam_io_bench` are from the code that keeps a
-`StreamReader` batch per pool thread in flight: 4 rounds in `target/bench_runs/r11-rerun/`
-([`StreamReader` keeps a batch per pool thread in flight](#streamreader-keeps-a-batch-per-pool-thread-in-flight)).
+The stream table and the streaming row of `bam_io_bench` are from the code that reads the source of
+a `StreamReader` in pieces of 64 KiB: 4 rounds in `tmp/bench/runs/r30-rerun/`, and runs without `perf
+stat`
+([`StreamReader` reads its source in pieces of 64 KiB](#streamreader-reads-its-source-in-pieces-of-64-kib)).
 The `pull_bench` table is from the code that syncs the whole-file planner's oversized chunks in one
 pass: 2 rounds in `target/bench_runs/r13/`
 ([Whole-file planning syncs its oversized chunks in one pass](#whole-file-planning-syncs-its-oversized-chunks-in-one-pass)).
@@ -709,14 +715,17 @@ with `par_map_chunks`.
 | owned `bam::Record` on the workers | 142.82 / 149.15 / 148.18 / 143.79 | 284.39 / 292.40 / 296.38 / 291.99 |
 | reused `bam::Record` on the workers | 123.26 / 125.82 / 130.53 / 124.48 | 269.28 / 271.58 / 276.69 / 273.12 |
 
-Streaming from a `Read` with `StreamReader` (`stream_bench`,
-`target/bench_runs/r11-rerun/stream_new_{1..4}.tsv`, 4 rounds, median ms of 5, same filter as
-`pull_bench`):
+Streaming from a `Read` with `StreamReader` (`stream_bench`, 4 runs, median ms of 5, same filter as
+`pull_bench`). `bench_cycle.sh` runs the programs under `perf stat`, which makes the pipe row of
+`StreamReader` much slower, so the table has both: `tmp/r6/r30/plain/12_N_*.tsv` without it, as users
+run the crate, and `tmp/bench/runs/r30-rerun/stream_new_{1..4}.tsv` with it:
 
 | Input | stock `MultithreadedReader` | `StreamReader` |
 |---|---:|---:|
-| File | 210.4 / 205.6 / 213.1 / 207.3 | 148.1 / 154.8 / 156.4 / 153.3 |
-| Pipe | 380.2 / 375.4 / 383.5 / 375.7 | 263.0 / 268.7 / 266.6 / 263.6 |
+| File | 208.4 / 205.6 / 203.9 / 204.3 | 114.8 / 115.7 / 115.1 / 125.6 |
+| Pipe | 310.5 / 348.1 / 312.5 / 309.1 | 215.1 / 243.0 / 210.8 / 209.8 |
+| File, under `perf stat` | 210.0 / 198.2 / 196.3 / 204.8 | 123.6 / 114.7 / 116.6 / 128.0 |
+| Pipe, under `perf stat` | 372.6 / 345.0 / 346.2 / 380.7 | 292.0 / 293.4 / 298.5 / 297.5 |
 
 Long reads without an index (`longread_bench`; `tmp/bench/runs/r29-rerun/long_new_{1..4}.tsv` and
 `long30_new_{1..4}.tsv`, 4 rounds, median ms). Both files are made by `gen_longread`, 300.9 MiB each:
@@ -776,7 +785,7 @@ MAPQ >= 20 filter:
 | Run | stock noodles | rust-htslib | `noodles-bam-par` |
 |---|---:|---:|---:|
 | BAM -> BAM, filter + write | 1401.8 / 1436.0 / 1498.8 / 1468.4 | 1522.9 / 1485.3 / 1423.7 / 1474.4 | 950.1 / 949.7 / 958.4 / 990.5 |
-| Streaming read (`StreamReader`), from `target/bench_runs/r11-rerun/bamio_new_{1..4}.tsv` | 226.7 / 232.2 / 234.9 / 220.0 | - | 142.0 / 143.3 / 143.9 / 143.4 |
+| Streaming read (`StreamReader`), from `tmp/bench/runs/r30-rerun/bamio_new_{1..4}.tsv` | 244.3 / 248.6 / 235.1 / 237.1 | - | 125.6 / 125.1 / 120.4 / 110.2 |
 | Sequence + quality to ASCII (FASTQ-style), `RecordRefExt` `decode_*_into` | 231.7 / 231.5 / 226.5 / 233.4 | - | 119.7 / 125.8 / 118.8 / 118.8 |
 
 `write_bench` (`target/bench_runs/r16-rerun/write_new_{1..4}.tsv`, 4 rounds, median ms of 5), output
@@ -2138,3 +2147,70 @@ Also unresolved: `longread_bench` 280-300 kb `par_fold_records` -3.4%; `chunk_sw
 `stream_bench` pipe, `StreamReader` -2.6%; and the controls `ergo_bench` 300 x 1 kbp, light,
 `MultithreadedReader` `query().records()` +2.9% and `io_api_bench` 1 x 64 Mbp, light, 12 threads,
 `query().records()` +3.5%. The other benchmarks were run and did not move.
+
+### `StreamReader` reads its source in pieces of 64 KiB
+
+`StreamReader` read each BGZF block with two `read` calls, 18 bytes for its header and then the rest:
+52,023 calls for `chr20_slice.bam`, half of the calling thread's time. Now a buffer of 64 KiB lies
+between the source and the reader, as in `bgzf::Reader`, and the same file takes about 4,770 calls. The
+records, their order and the errors are the same.
+
+Before is build `57b8def4ef03-d64b50d87` (the code of `ac4661426`), after is this change (build
+`ac4661426a22-d90be709e`), both built by `benchmarks/bench_cycle.sh build` with 12 layouts and rustc
+1.100.1. After the build only Markdown files and `history.csv` changed. Full run:
+`tmp/bench/runs/r30` (every program, 12 threads, 2 rounds in ABBA order, halted twice and resumed;
+`history.csv` round `r30-2026-12-29`). Rerun of the flagged rows: `tmp/bench/runs/r30-rerun` (4
+rounds). Outcomes in `tmp/r6/r30/compare2.txt`. Median ms, the 2 rounds of the full run, then the 4 of
+the rerun. These rows moved:
+
+| Row | before | after | change |
+|---|---:|---:|---:|
+| `stream_bench`, File: `StreamReader` | 142.2 / 145.2 / 145.6 / 142.1 / 138.6 / 155.8 | 121.9 / 119.3 / 123.6 / 114.7 / 116.6 / 128.0 | -16.7% |
+| `bam_io_bench`, streaming read (file): `StreamReader` | 139.5 / 131.1 / 152.1 / 142.0 / 143.4 / 133.1 | 106.2 / 108.6 / 125.6 / 125.1 / 120.4 / 110.2 | -17.3% |
+| `stream_bench`, Pipe: `StreamReader` | 261.4 / 259.5 / 265.9 / 251.0 / 240.4 / 264.6 | 318.3 / 319.7 / 292.0 / 293.4 / 298.5 / 297.5 | **+17.9%** |
+
+**The slower pipe comes from the measurement.** `bench_cycle.sh` runs every program under `perf stat`.
+The same two programs, run in turns with and without it (12 threads, only this row, medians of 6
+processes, `tmp/r6/r30/perf_effect.txt`):
+
+| Pipe: `StreamReader` | before | after | change |
+|---|---:|---:|---:|
+| without `perf stat`, as users run it | 283.8 | 216.0 | -23.9% |
+| under `perf stat -e instructions:u` | 256.0 | 309.3 | +20.8% |
+
+Why the counter makes one way of reading a pipe faster and the other slower was not looked into. All
+rows of `stream_bench` without `perf stat` (4 runs per build in ABBA order, geometric means of the run
+medians, `tmp/r6/r30/plain/`):
+
+| Row | 12 threads, before | after | change | 4 threads, before | after | change |
+|---|---:|---:|---:|---:|---:|---:|
+| File: `StreamReader` | 137.7 | 117.7 | -14.5% | 234.2 | 240.1 | +2.5% |
+| Pipe: `StreamReader` | 284.3 | 219.3 | -22.9% | 266.6 | 231.1 | -13.3% |
+| File: stock `MultithreadedReader` (same code) | 199.7 | 205.5 | +2.9% | 226.6 | 233.7 | +3.2% |
+| Pipe: stock `MultithreadedReader` (same code) | 310.6 | 319.6 | +2.9% | 275.0 | 286.3 | +4.1% |
+
+With 4 threads the file row does not change against stock: there the pool is the limit, not the calling
+thread. Other buffer sizes, as a `BufReader` around the source of the old code (12 threads, medians of 7
+passes, without `perf stat`, `tmp/r6/r30/probe.txt`, made with `pipe_probe.rs` next to it; the pipe was
+measured twice):
+
+| Buffer | File | Pipe |
+|---|---:|---:|
+| none | 131.0 | 285.3 / 282.4 |
+| 4 KiB | 137.7 | 288.8 / 284.7 |
+| 16 KiB | 117.5 | 232.3 / 241.7 |
+| 32 KiB | 110.6 | 234.6 / 244.9 |
+| 64 KiB | 110.1 | 213.2 / 229.9 |
+| 256 KiB | 113.7 | 217.7 / 214.0 |
+
+Two rows that don't run the changed code are past the moved test too, both faster with the same
+instructions (within 0.02%): `depth_cap_bench` deep sites V-uncapped `par-sites` -5.1% and WORKLOAD A
+`par-windows-500` -4.3%. They are not counted as an effect of the change.
+
+Unresolved: `chunk_sweep` 10 x 5 Mbp, 4096 KiB `par_depth` -4.8% and 512 KiB `par_query_fold` -3.7%;
+`csi_bench` 300 x 1 kb noodles-csi -4.8% and 1 x 60 Mb hts-csi -3.7%; `io_api_bench` 10 x 5 Mbp, light,
+`io::IndexedReader` `query().read_record()` +5.8%; `trait_route` whole file, light, `next_into()` +7.3%;
+`write_bench` level 1, whole contig, `par_query_to_writer` +2.8%; and the control `io_api_bench` whole
+file, light, 12 threads, `records()` -5.0%. `csi_bench` 30 x 1 Mb noodles-csi (-2.7%) was flagged only
+after the rerun and has none of its own. All of them execute the same instructions in both builds, within
+0.05%. The other benchmarks were run and did not move.

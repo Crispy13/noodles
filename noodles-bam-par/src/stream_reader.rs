@@ -6,7 +6,7 @@ use std::{
     cell::RefCell,
     collections::VecDeque,
     fmt,
-    io::{self, Read},
+    io::{self, BufReader, Read},
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     sync::{
         Arc, Mutex, PoisonError,
@@ -23,6 +23,7 @@ use rayon::prelude::*;
 
 use crate::{
     RawRecord,
+    bgzf::INPUT_BUF_BYTES,
     block_stream::{
         MAX_BGZF_BLOCK_SIZE, MAX_SANE_BAM_RECORD_SIZE, MIN_BAM_RECORD_SIZE, inflate_bgzf_slice,
         validate_bam_record_bounds_ge32,
@@ -831,7 +832,8 @@ impl StreamReaderBuilder {
         let head_tail = (!tail_buf.is_empty()).then_some(tail_buf);
 
         Ok(StreamReader {
-            inner: reader,
+            // After the header, so that making a reader takes nothing else from the source.
+            inner: BufReader::with_capacity(INPUT_BUF_BYTES, reader),
             header,
             verify_crc: self.verify_crc,
             filter: self.filter,
@@ -876,6 +878,9 @@ impl StreamReaderBuilder {
 /// Defaults: `batch_blocks = 4` and `read_ahead = min(pool_threads * 2, 256)`
 /// (see [`StreamReaderBuilder::batch_blocks`] and [`StreamReaderBuilder::read_ahead_batches`]).
 ///
+/// The source is read through a buffer of 64 KiB, so it doesn't need a [`std::io::BufReader`] of
+/// its own.
+///
 /// It is safe to drive a `StreamReader` from inside a worker thread of its own pool (for example
 /// within `pool.install`): the reader then keeps executing pool work while waiting instead of
 /// blocking. Dropping a `StreamReader` never waits for in-flight batches.
@@ -918,7 +923,8 @@ impl StreamReaderBuilder {
 /// # Ok::<_, std::io::Error>(())
 /// ```
 pub struct StreamReader<R: Read> {
-    inner: R,
+    /// Collects the two reads per frame (its header, then the rest) into few large ones.
+    inner: BufReader<R>,
     header: sam::Header,
     verify_crc: bool,
     filter: RecordFilter,
@@ -1018,6 +1024,10 @@ impl<R: Read> StreamReader<R> {
 
     /// Consumes the reader and returns the underlying stream.
     ///
+    /// The reader reads ahead of the records it returns, and compressed bytes that were read ahead
+    /// are lost, so the stream is at an unspecified position. Only if no record was asked for yet,
+    /// it is at the first block after the ones that hold the header.
+    ///
     /// # Examples
     ///
     /// ```
@@ -1034,7 +1044,7 @@ impl<R: Read> StreamReader<R> {
     /// ```
     #[inline]
     pub fn into_inner(self) -> R {
-        self.inner
+        self.inner.into_inner()
     }
 
     /// Whether a completed cross-batch record waits to be delivered.

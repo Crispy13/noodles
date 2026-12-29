@@ -318,7 +318,8 @@ fn a_cancel_before_the_end_was_seen_loses_nothing_and_the_end_comes_after_a_rese
     assert!(!pull(&mut sr, &mut rec).unwrap());
 }
 
-/// A source that cancels the token when it is first read at or after `at` bytes.
+/// A source that cancels the token when it is first read at or after `at` bytes. No read before
+/// that goes past `at`, so that the reader comes back when it needs the data from there on.
 struct CancelAt {
     inner: Cursor<Vec<u8>>,
     token: CancelToken,
@@ -328,7 +329,12 @@ struct CancelAt {
 
 impl io::Read for CancelAt {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if !self.fired && self.inner.position() >= self.at {
+        let before = self.at.saturating_sub(self.inner.position());
+        if !self.fired && before > 0 {
+            let n = buf.len().min(before as usize);
+            return self.inner.read(&mut buf[..n]);
+        }
+        if !self.fired {
             self.fired = true;
             self.token.cancel();
         }

@@ -13996,7 +13996,8 @@ mod cycle8_job_panics {
 
     // ----- StreamReader: panic inside the caller-side `Read` ------------------------------------
 
-    /// `Read` that panics on the `k`-th `read` call after construction was finished.
+    /// `Read` that panics on the `k`-th `read` call after construction was finished. It gives at
+    /// most 500 bytes per call, so that the reader needs that many calls.
     struct PanickingRead {
         inner: Cursor<Vec<u8>>,
         calls: Arc<AtomicUsize>,
@@ -14008,7 +14009,8 @@ mod cycle8_job_panics {
             if self.calls.fetch_add(1, Ordering::SeqCst) == self.trigger.load(Ordering::SeqCst) {
                 panic!("injected Read panic");
             }
-            self.inner.read(buf)
+            let n = buf.len().min(500);
+            self.inner.read(&mut buf[..n])
         }
     }
 
@@ -21494,6 +21496,7 @@ mod reader_from_bgzf;
 mod record_decoder;
 mod record_sync;
 mod sites_plan;
+mod source_reads;
 mod stream_defaults;
 mod unindexed_jobs;
 mod whole_file_plan;

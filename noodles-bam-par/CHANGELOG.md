@@ -585,6 +585,13 @@
     an upstream release leaves it behind, and then the benchmarks don't build (`TESTING.md`, Run
     the checks).
 
+  * bam-par/stream: `StreamReader` reads its source in pieces of 64 KiB instead of two small reads
+    per BGZF block, so the source needs no `BufReader` of its own. With 12 threads a file takes
+    14-17% less time and a pipe 23% less; with 4 threads a pipe takes 13% less and a file the same
+    (`BENCHMARKS.md`, `StreamReader` reads its source in pieces of 64 KiB, also for why the
+    benchmark cycle shows the pipe slower). `StreamReader::into_inner` documents that the source is
+    at an unspecified position once records were read; it can now be up to 64 KiB further along.
+
 ### Deprecated
 
   * bam-par: `ParallelReader::bam_records` (use `records`), `ParallelBamRecords::next_into`

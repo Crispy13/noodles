@@ -65,8 +65,9 @@ const INFLIGHT_BYTES_PER_THREAD: usize = 256 * 1024;
 const MIN_HINT_BATCH_BYTES: usize = 32 * 1024;
 /// The most inflated bytes in one batch (bounds the memory of tiny, highly compressed blocks).
 const MAX_BATCH_OUT_BYTES: usize = 4 * 1024 * 1024;
-/// Buffer of the compressed input, so that a frame needs one `read` call, not two.
-const INPUT_BUF_BYTES: usize = 64 * 1024;
+/// Buffer of the compressed input, so that a frame does not need two `read` calls (also in
+/// `StreamReader`). Larger pieces gain little on a file, and nothing on a pipe, which holds 64 KiB.
+pub(crate) const INPUT_BUF_BYTES: usize = 64 * 1024;
 /// A known range up to this many compressed bytes is inflated on the calling thread.
 pub(crate) const INLINE_SPAN_BYTES: u64 = 128 * 1024;
 /// A batch of a short range ends at this many compressed and inflated bytes, so that it fits into
