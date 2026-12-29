@@ -22,7 +22,7 @@
 # g = r + the layout offset (0 for run, 2 for rerun), so each side is averaged over layouts.
 # Builds go to tmp/bench/bins/<id>/ with build.txt (commit, diff hash, toolchain, flags, lock
 # hash); <id> is the short commit, plus `-d<hash>` for uncommitted changes. Runs go to
-# tmp/bench/runs/<round>/: <name>_<old|new>_<r>.{txt,tsv,perf}, warmup/<name>_<old|new>.*,
+# tmp/bench/runs/<round>/: <name>_<old|new>_<r>.{txt,tsv}, warmup/<name>_<old|new>.{txt,tsv,perf},
 # meta.json, fail.txt, log.txt.
 # An interrupted round resumes with the same builds and settings (rounds, rows, layout offset,
 # BENCH_THREADS; otherwise it stops). Finished programs are kept, and the interrupted one starts
@@ -239,6 +239,9 @@ prepare_inputs() {
 
 run_one() {
   # run_one <out dir> <name> <side> <round> <bin dir> <binary> <args> [filter]
+  # A timed run, so nothing may count in it. Until round 30 it ran under `perf stat`, whose counter
+  # made pipe rows up to 44% slower, by an amount that depends on the code under test
+  # (BENCHMARKS.md, Instructions).
   local o="$1" n="$2" side="$3" r="$4" dir="$5" bin="$6" args="$7" filter="${8:-}"
   local base="$o/${n}_${side}_$r"
   if [ -f "$base.tsv" ] && grep -q '^#exit' "$base.tsv"; then return; fi
@@ -247,7 +250,7 @@ run_one() {
   t0=$(date +%s)
   # shellcheck disable=SC2086
   BENCH_ROWS="$base.tsv" BENCH_FILTER="$filter" timeout "$TIMEOUT" \
-    perf stat -e instructions:u -x, -o "$base.perf" -- "$dir/$bin" $argv < /dev/null > "$base.txt" 2>&1 || rc=$?
+    "$dir/$bin" $argv < /dev/null > "$base.txt" 2>&1 || rc=$?
   [ -f "$base.tsv" ] || echo "program	section	label	n	median_ms	check	times_ms" > "$base.tsv"
   echo "#exit $rc" >> "$base.tsv"
   [ "$rc" = 0 ] || echo "FAIL $n $side $r exit $rc" >> "$o/fail.txt"
@@ -304,17 +307,19 @@ out, old, new, rounds, flt, offset, threads = sys.argv[1:]
 g = range(int(offset) + 1, int(offset) + int(rounds) + 1)
 meta = {"old": rec(old), "new": rec(new), "rounds": int(rounds), "order": "a warm-up of each build, then ABBA per program",
         "filter": flt or None, "layout_offset": int(offset), "threads": int(threads),
+        "timed_under_perf_stat": False,
         "layouts": {"old": [2 * x - 1 for x in g], "new": [2 * x for x in g]},
         "cpus": os.cpu_count(), "kernel": platform.release()}
 # A round that exists is resumed: the runs that ended are kept, so it must go on with the settings
-# they ran with (a round from before the thread count was recorded ran at 12).
+# they ran with (a round from before the thread count was recorded ran at 12, and one from before
+# round 31 was timed under perf stat).
 if os.path.exists(out):
     with open(out) as f:
         prev = json.load(f)
     def settings(m):
         return {"old build": m["old"]["build"], "new build": m["new"]["build"], "rounds": m.get("rounds"),
                 "rows": m.get("filter") or None, "layout offset": m.get("layout_offset", 0),
-                "threads": m.get("threads") or 12}
+                "threads": m.get("threads") or 12, "timed under perf stat": m.get("timed_under_perf_stat", True)}
     a, b = settings(prev), settings(meta)
     diff = [f"{k} {a[k]!r} (now {b[k]!r})" for k in a if a[k] != b[k]]
     if diff:
@@ -441,7 +446,7 @@ EOF
 }
 
 # Runs this script on fake programs in a temporary directory. Each fake writes one row and notes
-# its call, so the test sees which runs were made.
+# its call and whether perf started it, so the test sees which runs were made, and how.
 cmd_self_test() {
   local t failed=0 b k bin
   t=$(mktemp -d "${TMPDIR:-$ROOT/tmp}/bench_cycle_selftest_XXXXXX")
@@ -453,6 +458,7 @@ cmd_self_test() {
 #!/usr/bin/env bash
 r=$(basename "$BENCH_ROWS" .tsv)
 [ -z "${BENCH_COUNT:-}" ] || r="${r}_counted"
+[ "$(cat /proc/$PPID/comm)" != perf ] || r="${r}_perf"
 echo "$r" >> "$FAKE_LOG"
 printf 'program\tsection\tlabel\tn\tmedian_ms\tcheck\ttimes_ms\nfake\ts\tl\t1\t1.0\t1\t1.0\n' > "$BENCH_ROWS"
 echo "one row"
@@ -480,9 +486,9 @@ EOF
       --rows region:. --rows ergo:. --rows chunk:. > /dev/null
     xargs < "$FAKE_LOG"
   }
-  runs_of() { echo "$1_new_counted $1_old_counted $1_old_1 $1_new_1 $1_new_2 $1_old_2"; }
+  runs_of() { echo "$1_new_counted_perf $1_old_counted_perf $1_old_1 $1_new_1 $1_new_2 $1_old_2"; }
   local o="$t/runs/halt"
-  check "a round runs every program: a counting run of each build, then old new new old without counters" \
+  check "a round runs every program: a counting run of each build under perf stat, then old new new old without it" \
     "$(runs_of region) $(runs_of ergo) $(runs_of chunk)" "$(go)"
   check "a finished round is not run again" "" "$(go)"
 
@@ -495,6 +501,14 @@ EOF
     "ergo_new_1.tsv ergo_new_2.tsv ergo_old_1.tsv" \
     "$(find "$o" -path '*/interrupted/*' -name '*.tsv' -printf '%f\n' | LC_ALL=C sort | xargs)"
   check "every run of the round is then there and finished" 12 "$(grep -l '^#exit 0' "$o"/*_{old,new}_[12].tsv | wc -l)"
+
+  # A round from before round 31: its meta.json doesn't say how it was timed, which was under perf.
+  sed -i '/"timed_under_perf_stat"/d' "$o/meta.json"
+  rm "$o"/chunk_old_2.*
+  check "a round timed under perf stat is not resumed without it" \
+    "exit 2: timed under perf stat True (now False)" \
+    "$(rc=0; err=$("${BASH_SOURCE[0]}" rerun a b halt --rounds 2 --layout-offset 0 --rows region:. --rows ergo:. \
+        --rows chunk:. 2>&1 > /dev/null) || rc=$?; echo "exit $rc: $(grep -o 'timed under .*)' <<< "$err")")"
 
   rm -rf "${t:?}"
   if [ "$failed" = 0 ]; then echo "self-test passed"; else echo "self-test FAILED"; return 1; fi

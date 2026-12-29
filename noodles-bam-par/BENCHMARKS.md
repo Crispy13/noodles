@@ -129,8 +129,9 @@ $benchmarks/bench_compare.py record tmp/bench/runs/<round> --round <id>
   (`--layout-offset 2`, which `compare` prints), so the two sides never share a link order, also
   in an A/A run of one build. The runs compared sit
   within minutes of each other, so a steady drift of the machine cancels out, and the warm-up
-  takes the slow first run after another program (see the validation below). Each program run
-  is one process under `perf stat -e instructions:u`. From round 28 on there is one warm-up of each
+  takes the slow first run after another program (see the validation below). Each timed run
+  is one process, and nothing counts in it (until round 30 it ran under `perf stat`, see
+  Instructions below). From round 28 on there is one warm-up of each
   build (new, then old), which also counts instructions (below) and the clock, cycles per CPU
   time (`clock` in `compare`, old/new). The clock falls when something outside
   WSL takes CPU time. An interrupted round resumes with the first unfinished program, from its
@@ -198,22 +199,57 @@ $benchmarks/bench_compare.py record tmp/bench/runs/<round> --round <id>
   7.000 for `region_bench` whole file (7 samples). Builds from before round 28 have no counts; for
   them `bench_cycle.sh instr <old> <new> <name>:<regex>` does that subtraction.
 
-  Timed runs don't count, because counters cost time where threads switch often (WSL2; the same
-  crate code, means of 4 runs, `tmp/r6/r28/overhead.txt`):
+  **Timed runs run without any counter** (from round 31). Until round 30 they ran under `perf stat -e
+  instructions:u`, which puts a hardware counter into every thread and every child process. Under WSL2
+  each switch between threads then takes longer. The same build timed with and without it, 3 runs
+  each in turns, 12 threads (build `ac4661426a22-d90be709e`, `tmp/r6/r31/perf_or_not.tsv`):
 
-  | Counters | `csi_bench` 300 x 1 bp BAI | `stream_bench` pipe `StreamReader` |
-  |---|---:|---:|
-  | None | 96.4 ms | 278.9 ms |
-  | `perf stat` instructions, as in every timed run | +4.8% | -10.8% |
-  | `perf stat` instructions, cycles and CPU time | +7.9% | -4.8% |
-  | the same, and the program's own counter in every sample | +12.5% | +3.0% |
+  | Program | Rows | Effect of `perf stat`, median | Range | Spread between runs, without / with |
+  |---|---:|---:|---:|---:|
+  | `stream_bench` | 4 | +7.9% | -1.6% to +43.6% | 0.9% / 1.9% |
+  | `region_bench` | 3 | -0.3% | -0.4% to +3.3% | 1.8% / 0.3% |
+  | `pull_bench` | 5 | +0.6% | -0.3% to +2.4% | 0.7% / 0.6% |
+  | `longread_bench`, 280-300 kb | 5 | +0.1% | -10.7% to +0.5% | 0.6% / 2.2% |
+  | `longread_bench`, 10-30 kb | 5 | +1.1% | +0.6% to +5.0% | 3.2% / 1.7% |
+  | `csi_bench` | 15 | +2.4% | -0.8% to +4.2% | 2.4% / 2.8% |
+  | `batched_pileup_bench` | 47 | +0.7% | -4.3% to +7.2% | 1.3% / 1.6% |
+  | `trait_route` | 28 | +0.1% | -2.0% to +4.1% | 1.6% / 1.5% |
+  | `multi_bam_panel_bench` | 4 | +0.3% | +0.1% to +0.8% | 0.8% / 1.1% |
+  | `depth_cap_bench` | 23 | +0.7% | -2.0% to +2.3% | 1.4% / 0.6% |
+  | `io_api_bench`, light rows | 17 | +0.6% | -2.5% to +4.3% | 2.2% / 2.1% |
+  | all | 156 | +0.7% | -10.7% to +43.6% | 1.5% / 1.3% |
 
-  So the times of such rows include the cost of `perf stat`'s counter, and it is not always the same
-  for both builds: in round 30 the pipe row of `StreamReader` was 18% slower in the round and 23%
-  faster without `perf stat`, with the same programs
+  The rows that change most are the two that read from a pipe: `StreamReader` 225.1-229.4 ms without
+  and 322.4-328.1 ms with it (+43.6%), stock 333.2-337.7 and 381.3-387.9 ms (+14.8%). The other rows are
+  within about 7%, but for one of 4 ms (`raw_records()` to the first record, -10.7%). What
+  slows the pipe is the counter in the other threads and in `cat` (`StreamReader` on a pipe, 2 runs
+  each, `tmp/r6/r31/pipe_cause.txt`):
+
+  | Counting | median ms | system time | voluntary / involuntary switches |
+  |---|---:|---:|---:|
+  | nothing | 207.8 / 214.2 | 5.3-5.5 s | 103,000-105,000 / 109,000-111,000 |
+  | instructions, main thread only (`perf stat -i`) | 223.4 / 219.0 | 5.3-5.7 s | 108,000-109,000 / 105,000-111,000 |
+  | CPU time (no hardware counter), every thread and `cat` | 228.3 / 225.4 | 5.8 s | 111,000-112,000 / 105,000-111,000 |
+  | instructions, every thread and `cat` | 308.6 / 303.8 | 7.9-8.1 s | 145,000-148,000 / 39,000-42,000 |
+
+  The effect depends on the code under test: with the code before round 30 `perf stat` made the same
+  row about 10% faster. So it turned round 30's gain on a pipe into a loss
   ([`StreamReader` reads its source in pieces of 64 KiB](#streamreader-reads-its-source-in-pieces-of-64-kib)).
-  Until the timed runs go without it (`TODO.md`), check a row that moves on a pipe, or where threads
-  switch often, without `perf stat` too.
+  What that means for the older numbers:
+
+  - Every number in this file from a `bench_cycle.sh` round before 31 was timed under `perf stat`,
+    unless it says otherwise. Only `stream_bench` reads from an operating system pipe. The other
+    programs above are off by the few percent of the table;
+    `fast_api_bench`, `ergo_bench`, `chunk_sweep`, `multi_mid_bench`, `write_bench`, `bam_io_bench`,
+    `one_mbp_bench` and the deep sites were not measured. Later reruns replace the numbers.
+  - The pipe rows of `StreamReader` were measured again for round 30's change and for the settings
+    chosen in round 11 ([Round 30's streaming rows, timed without `perf stat`](#round-30s-streaming-rows-timed-without-perf-stat)).
+    Those of other rounds were not, so their changes on a pipe are uncertain.
+  - The noise bands use the spread within one build, not the level of a row, and the spread is about the
+    same both ways. So the rounds of both kinds share `history.csv`. Those timed under `perf stat` are the
+    ones with `#perf` rows.
+  - Runs of the two kinds are never compared with each other: `meta.json` says how a round was timed,
+    `bench_cycle.sh` refuses to resume a round of the other kind, and `compare --with` to pool one.
 - **New rows.** A row or an output line that only the new build has is a hard error, unless
   `--allow-rows <regex on section/label>` names the row. Then the added lines are listed, and every
   line of the old output must still be there, in order.
@@ -716,16 +752,12 @@ with `par_map_chunks`.
 | reused `bam::Record` on the workers | 123.26 / 125.82 / 130.53 / 124.48 | 269.28 / 271.58 / 276.69 / 273.12 |
 
 Streaming from a `Read` with `StreamReader` (`stream_bench`, 4 runs, median ms of 5, same filter as
-`pull_bench`). `bench_cycle.sh` runs the programs under `perf stat`, which makes the pipe row of
-`StreamReader` much slower, so the table has both: `tmp/r6/r30/plain/12_N_*.tsv` without it, as users
-run the crate, and `tmp/bench/runs/r30-rerun/stream_new_{1..4}.tsv` with it:
+`pull_bench`; `tmp/bench/runs/r31-stream-rerun/stream_new_{1..4}.tsv`, timed without `perf stat`):
 
 | Input | stock `MultithreadedReader` | `StreamReader` |
 |---|---:|---:|
-| File | 208.4 / 205.6 / 203.9 / 204.3 | 114.8 / 115.7 / 115.1 / 125.6 |
-| Pipe | 310.5 / 348.1 / 312.5 / 309.1 | 215.1 / 243.0 / 210.8 / 209.8 |
-| File, under `perf stat` | 210.0 / 198.2 / 196.3 / 204.8 | 123.6 / 114.7 / 116.6 / 128.0 |
-| Pipe, under `perf stat` | 372.6 / 345.0 / 346.2 / 380.7 | 292.0 / 293.4 / 298.5 / 297.5 |
+| File | 208.3 / 206.9 / 204.9 / 203.2 | 125.9 / 124.6 / 120.5 / 122.9 |
+| Pipe | 323.1 / 324.4 / 317.2 / 319.7 | 219.9 / 230.8 / 220.8 / 224.3 |
 
 Long reads without an index (`longread_bench`; `tmp/bench/runs/r29-rerun/long_new_{1..4}.tsv` and
 `long30_new_{1..4}.tsv`, 4 rounds, median ms). Both files are made by `gen_longread`, 300.9 MiB each:
@@ -1352,7 +1384,9 @@ Three variants were swept first, each against build `4ebe7d9986ac` (`stream_benc
 `4ace47c21a28-{dc914adc7,dae6450e6,d1b95f820}`; CPU and RSS from `perf stat` and
 `/usr/bin/time` on the File row, 7 passes, `tmp/r6/r11_cpu.txt`). All three made every
 `StreamReader` row faster beyond its band and no row slower; S4 was taken because it is within
-1.2% of the fastest on the File row with less CPU time, and the fastest on a pipe:
+1.2% of the fastest on the File row with less CPU time, and the fastest on a pipe (under `perf stat`;
+round 31 repeated the choice without it, with the same result:
+[Round 30's streaming rows, timed without `perf stat`](#round-30s-streaming-rows-timed-without-perf-stat)):
 
 | Variant | File, new runs | Pipe | `bam_io_bench` | user + system, 7 passes | peak RSS |
 |---|---:|---:|---:|---:|---:|
@@ -2169,7 +2203,9 @@ the rerun. These rows moved:
 | `bam_io_bench`, streaming read (file): `StreamReader` | 139.5 / 131.1 / 152.1 / 142.0 / 143.4 / 133.1 | 106.2 / 108.6 / 125.6 / 125.1 / 120.4 / 110.2 | -17.3% |
 | `stream_bench`, Pipe: `StreamReader` | 261.4 / 259.5 / 265.9 / 251.0 / 240.4 / 264.6 | 318.3 / 319.7 / 292.0 / 293.4 / 298.5 / 297.5 | **+17.9%** |
 
-**The slower pipe comes from the measurement.** `bench_cycle.sh` runs every program under `perf stat`.
+**The slower pipe comes from the measurement.** In this round `bench_cycle.sh` still ran every program
+under `perf stat`. Round 31 repeated these rows without it, and the pipe row is 23.7% faster
+([Round 30's streaming rows, timed without `perf stat`](#round-30s-streaming-rows-timed-without-perf-stat)).
 The same two programs, run in turns with and without it (12 threads, only this row, medians of 6
 processes, `tmp/r6/r30/perf_effect.txt`):
 
@@ -2214,3 +2250,36 @@ Unresolved: `chunk_sweep` 10 x 5 Mbp, 4096 KiB `par_depth` -4.8% and 512 KiB `pa
 file, light, 12 threads, `records()` -5.0%. `csi_bench` 30 x 1 Mb noodles-csi (-2.7%) was flagged only
 after the rerun and has none of its own. All of them execute the same instructions in both builds, within
 0.05%. The other benchmarks were run and did not move.
+
+### Round 30's streaming rows, timed without `perf stat`
+
+No code of the crate changed in round 31. `bench_cycle.sh` no longer runs the timed programs under
+`perf stat` (How benchmarks are run and compared, Instructions), so the rows of the previous entry were
+measured again: build `ac4661426a22` (before round 30) against `ac4661426a22-d90be709e` (the code of
+round 30), 12 threads, 2 rounds in ABBA order (`tmp/bench/runs/r31-stream`) and a 4-round rerun
+(`tmp/bench/runs/r31-stream-rerun`). Outcomes in `tmp/r6/r31/compare_stream.txt`. Only these rows were
+run, so `history.csv` has no round for it. Median ms, the 2 rounds, then the 4 of the rerun:
+
+| Row | before | after | change | outcome |
+|---|---:|---:|---:|---|
+| `stream_bench`, File: `StreamReader` | 146.8 / 148.7 / 152.3 / 151.7 / 151.1 / 150.5 | 122.0 / 119.3 / 125.9 / 124.6 / 120.5 / 122.9 | -18.4% | moved |
+| `stream_bench`, Pipe: `StreamReader` | 287.4 / 291.7 / 290.3 / 298.0 / 292.8 / 295.0 | 220.1 / 222.7 / 219.9 / 230.8 / 220.8 / 224.3 | -23.7% | moved |
+| `bam_io_bench`, streaming read (file): `StreamReader` | 139.4 / 139.6 / 137.2 / 141.8 / 136.7 / 135.5 | 117.3 / 117.8 / 114.7 / 116.1 / 116.3 / 116.0 | -15.9% | moved |
+| `stream_bench`, File: stock (same code) | 218.1 / 205.7 / 207.6 / 208.4 / 210.1 / 206.5 | 212.0 / 207.5 / 208.3 / 206.9 / 204.9 / 203.2 | -1.1% | noise |
+| `stream_bench`, Pipe: stock (same code) | 318.6 / 324.5 / 323.6 / 322.4 / 328.9 / 321.7 | 316.6 / 324.1 / 323.1 / 324.4 / 317.2 / 319.7 | -0.7% | noise |
+| `bam_io_bench`, streaming read (file): stock (same code) | 225.0 / 223.6 / 223.7 / 233.5 / 223.1 / 222.8 | 221.0 / 218.7 / 220.5 / 218.8 / 212.6 / 227.0 | -2.4% | unresolved |
+
+**The settings of `StreamReader`** (batches of 4 blocks, 2 batches in flight per thread) were chosen in
+round 11 under `perf stat`. Without it they are still the fastest on a pipe, and on a file no setting is
+faster by more than the spread between runs (`stream_bench`, 12 threads, 4 runs each, median ms, build
+`ac4661426a22-d90be709e`, `sweep` lines of `tmp/r6/r31/perf_or_not.tsv`):
+
+| Blocks per batch, batches in flight | File | Pipe |
+|---|---:|---:|
+| **4, 24 (default)** | 114.5 / 114.7 / 114.2 / 116.0 | 215.3 / 217.1 / 215.5 / 213.1 |
+| 2, 48 | 119.1 / 121.2 / 122.6 / 118.5 | 242.4 / 242.4 / 242.1 / 244.8 |
+| 4, 48 | 113.0 / 116.0 / 116.9 / 114.8 | 226.4 / 238.5 / 227.3 / 235.8 |
+| 8, 12 | 133.4 / 133.7 / 134.0 / 136.3 | 236.9 / 236.6 / 239.5 / 241.5 |
+| 8, 24 | 113.6 / 116.5 / 116.2 / 116.8 | 261.4 / 257.7 / 258.4 / 256.9 |
+| 16, 12 | 127.6 / 129.2 / 126.7 / 126.8 | 316.6 / 318.5 / 322.7 / 321.5 |
+| 1, 96 | 129.3 / 128.3 / 131.0 / 131.2 | 415.2 / 427.6 / 400.7 / 430.2 |

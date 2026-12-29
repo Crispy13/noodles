@@ -9,8 +9,8 @@ Usage:
   bench_compare.py self-test
 
 A round dir holds `<name>_<old|new>_<r>.tsv` (rows from src/lib.rs), `<name>_<side>_<r>.txt`
-(the human output), optional `<name>_<side>_<r>.perf` (`perf stat -x,` output), `meta.json` and
-`fail.txt`, as written by bench_cycle.sh. `--legacy` reads the text outputs of the old
+(the human output), `warmup/<name>_<side>.tsv` and `.perf` (each build's counting run), `meta.json`
+and `fail.txt`, as written by bench_cycle.sh. `--legacy` reads the text outputs of the old
 `tmp/fair_12t_bench` runs instead (for validation against past rounds).
 
 Method:
@@ -26,7 +26,10 @@ Method:
   its own function order) the runs of one build spread over layouts too, and only history
   rounds with layouts are pooled (`record` writes each run's layout seed). Only history rounds at
   the round's thread count (meta.json `threads`, history column `threads`, empty = 12) are
-  pooled, and a rerun must have run at the round's count.
+  pooled, and a rerun must have run at the round's count. It must also have been timed the same way
+  (meta.json `timed_under_perf_stat`, missing in rounds from before round 31, which were): the
+  counter changes some rows by up to 44%. The history pools both kinds, since it gives only the spread
+  within a build, which is about the same (BENCHMARKS.md, Instructions).
 * The round's own noise: a row's sigma comes mostly from earlier rounds, but one round can be
   several times noisier than another (the machine's state). So each program's sigmas are
   multiplied by a factor, the spread of this round's runs of one build over the spread that the
@@ -103,7 +106,6 @@ class Run:
         self.rows = {}
         self.order = []
         self.row_instructions = {}
-        self.instructions = None
         self.text = None
 
 
@@ -146,10 +148,10 @@ def read_tsv(run, errors):
             run.row_instructions[key] = int(c[7])
 
 
-def read_perf(path):
-    """(instructions:u, clock in GHz) of a run from `perf stat -x,` output, None where missing. The
-    clock is cycles:u over the CPU time of all threads; it falls when something outside this
-    system (WSL's host) takes CPU time, and with a larger share of kernel time."""
+def read_clock(path):
+    """The clock in GHz of a counting run, from its `perf stat -x,` output, or None: cycles:u over the
+    CPU time of all threads. It falls when something outside this system (WSL's host) takes CPU
+    time, and with a larger share of kernel time."""
     found = {}
     if os.path.exists(path):
         with open(path) as f:
@@ -160,8 +162,8 @@ def read_perf(path):
                         found[c[2].split(":")[0]] = float(c[0])
                     except ValueError:
                         pass
-    ins, cyc, ms = (found.get(k) for k in ("instructions", "cycles", "task-clock"))
-    return int(ins) if ins is not None else None, cyc / ms / 1e6 if cyc and ms else None
+    cyc, ms = found.get("cycles"), found.get("task-clock")
+    return cyc / ms / 1e6 if cyc and ms else None
 
 
 # ---- legacy text outputs ----------------------------------------------------------------------
@@ -229,7 +231,6 @@ def load_dir(d, legacy=False, errors=None):
             if os.path.exists(txt):
                 with open(txt, errors="replace") as f:
                     run.text = f.read()
-        run.instructions = read_perf(p[: -len(ext)] + "perf")[0]
         out[run.name][run.side].append(run)
     fail = os.path.join(d, "fail.txt")
     if os.path.exists(fail) and os.path.getsize(fail) > 0:
@@ -246,7 +247,7 @@ def load_counts(d, name, side):
     run = Run(name, side, 0, base + ".tsv")
     if os.path.exists(run.path):
         read_tsv(run, [])
-    return run.row_instructions, read_perf(base + ".perf")[1]
+    return run.row_instructions, read_clock(base + ".perf")
 
 
 def read_meta(d):
@@ -261,6 +262,12 @@ def meta_threads(meta):
     """The thread count a round ran at (bench_cycle.sh BENCH_THREADS); rounds from before it was
     recorded ran at 12."""
     return int(meta.get("threads") or 12)
+
+
+def meta_perf_stat(meta):
+    """Whether a round's timed runs ran under `perf stat`, as they did before round 31, whose
+    bench_cycle.sh was the first to record it."""
+    return meta.get("timed_under_perf_stat", True)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -607,11 +614,16 @@ def compare(args):
     data = [load_dir(d, args.legacy, errors) for d in dirs]
     allow = re.compile(args.allow_rows) if args.allow_rows else None
     threads = meta_threads(read_meta(args.dir))
+    how = {True: "under perf stat", False: "without perf stat"}
+    perf_stat = meta_perf_stat(read_meta(args.dir))
     if not args.legacy:
         for d in dirs[1:]:
             t = meta_threads(read_meta(d))
             if t != threads:
                 errors.append(f"{d} ran at {t} threads, {args.dir} at {threads}: they can't be pooled")
+            p = meta_perf_stat(read_meta(d))
+            if p != perf_stat:
+                errors.append(f"{d} was timed {how[p]}, {args.dir} {how[perf_stat]}: they can't be pooled")
     for d, dd in zip(dirs, data):
         meta = read_meta(d)
         for name, sides in sorted(dd.items()):
@@ -727,18 +739,6 @@ def compare(args):
                     f"  normalised {pct(d_norm)} (band {bandpct(b_norm, d_norm)}) {ctl}\n"
                     f"             old {' '.join(f'{x:.1f}' for x in o)}  new {' '.join(f'{x:.1f}' for x in n)} ms"
                     + (f"\n             instructions per sample {instr}" if instr else ""))
-        # A program's instruction total is comparable only if every run took the same number of
-        # samples; the time budget lets short rows take more samples in a slower run.
-        ins = {s: [r.instructions for r in runs[s] if r.instructions] for s in runs}
-        samples = {sum(v[2] for v in r.rows.values()) for s in runs for r in runs[s]}
-        ins_txt = ""
-        if ins["old"] and ins["new"]:
-            a, b = statistics.mean(ins["old"]), statistics.mean(ins["new"])
-            if len(samples) == 1:
-                ins_txt = f"  instructions:u {a:.4g} -> {b:.4g} ({(b / a - 1) * 100:+.2f}%)"
-            else:
-                ins_txt = (f"  instructions:u not comparable (samples per run {min(samples)}-{max(samples)};"
-                           f" bench_cycle.sh instr for one row)")
         if flagged:
             # The rerun takes the control rows of the flagged rows' sections too, so the
             # normalised change is pooled over all rounds as well.
@@ -755,7 +755,7 @@ def compare(args):
         clocks = [[c for _, c in counts[s] if c] for s in ("old", "new")]
         clock_txt = "  clock " + "/".join(f"{statistics.mean(c):.2f}" for c in clocks) + " GHz" if all(clocks) else ""
         summary.append(f"  {name:<10} rows {total:>4}  {flags}  noise {outcomes['noise']:>4}  bands x{noise or '1.0'}"
-                       f"{clock_txt}{ins_txt}")
+                       f"{clock_txt}")
     print(f"== {' + '.join(dirs)} ({threads} threads)")
     print("\n".join(summary))
     print("bands x: the round's own noise over what the rows' history says (at least 1), rerun after the +;"
@@ -844,9 +844,6 @@ def record(args):
                             w.writerow([args.round, b.get("sha", ""), b.get("build", side), name, key[0], key[1],
                                         run_id, f"{m:.4g}", row_counts.get(key, "") if r.round == 1 else "", seed, thr])
                             n += 1
-                    if r.instructions:
-                        w.writerow([args.round, b.get("sha", ""), b.get("build", side), name, "#perf",
-                                    "instructions:u", run_id, "", r.instructions, seed, thr])
     print(f"appended {n} rows of round {args.round} to {args.history}")
     return 0
 
@@ -929,7 +926,7 @@ def self_test(_args):
 
     def write_round(d, scale=None, nan=None, drop=None, check=None, partial=False, fail=None, sigma=0.005,
                     drift_sigma=0.02, rounds=2, only=None, layout_sigma=0.0, layouts=False, layout_offset=0,
-                    threads=None, instr=None, new_section=None, changed_line=False, clock=None):
+                    threads=None, instr=None, new_section=None, changed_line=False, clock=None, perf_stat=None):
         os.makedirs(d, exist_ok=True)
         # Each scenario its own fixed seed, so adding one doesn't change the others' noise.
         rng.seed(os.path.basename(d))
@@ -941,6 +938,8 @@ def self_test(_args):
                          "layouts": {"old": [2 * x - 1 for x in g], "new": [2 * x for x in g]}})
         if threads is not None:
             meta["threads"] = threads
+        if perf_stat is not None:
+            meta["timed_under_perf_stat"] = perf_stat
         if meta:
             with open(os.path.join(d, "meta.json"), "w") as f:
                 json.dump(meta, f)
@@ -1230,6 +1229,17 @@ def self_test(_args):
     rc, out = run(["compare", d, "--with", rr, "--history", hist, "--controls", cpath])
     expect("a rerun at another thread count than its round is a hard error",
            rc == 2 and "ran at 8 threads" in out and "can't be pooled" in out, out)
+
+    rr = os.path.join(base, "rerun_plain")
+    write_round(rr, rounds=4, only={("sec A", "ours row 0"), ("sec A", "stock control")}, drift_sigma=calm,
+                threads=12, perf_stat=False)
+    rc, out = run(["compare", d, "--with", rr, "--history", hist, "--controls", cpath])
+    expect("a rerun timed without perf stat is not pooled with a round from before round 31, timed under it",
+           rc == 2 and "was timed without perf stat" in out and "can't be pooled" in out, out)
+    d = os.path.join(base, "round_plain")
+    write_round(d, drift_sigma=calm, threads=12, perf_stat=False)
+    rc, out = run(["compare", d, "--with", rr, "--history", hist, "--controls", cpath])
+    expect("a round and a rerun that were both timed without perf stat are pooled", rc == 0, out)
 
     rec_hist = os.path.join(base, "history_record_threads.csv")
     rc8, out8 = run(["record", os.path.join(base, "planted_8t"), "--round", "t8", "--history", rec_hist])

@@ -33,7 +33,7 @@
     `benchmarks/`, a package with its own workspace like `fuzz/` (rust-htslib, a git dependency
     that needs libclang, stays out of the root lock file and the crate's tests).
     `bench_cycle.sh` builds the two commits and runs every program after a warm-up run, old
-    and new in ABBA order, under `perf stat`; `bench_compare.py` compares one median per
+    and new in ABBA order; `bench_compare.py` compares one median per
     process run against a per-row noise band from `benchmarks/history.csv`, with the stock and
     htslib rows as paired controls, calls a row moved only after a rerun confirms it, and stops
     on a failed run, NaN, a missing row or a changed result. Each row now samples for at least
@@ -60,6 +60,13 @@
     row whose count changed by more than 1%. After a halt, `bench_cycle.sh` starts the interrupted
     program again from its warm-up (before, one program's runs could come from two states of the
     machine).
+
+  * bam-par/bench: the timed benchmark runs no longer run under `perf stat`. Its counter made
+    `stream_bench`'s `StreamReader` row on a pipe 44% slower and stock's 15% (the other measured
+    rows: within about 7%, one of 4 ms 11% faster), by an amount that depends on the code, and had
+    shown a 24% gain as an 18% loss. Instructions are still counted in the untimed warm-up runs.
+    A round timed under `perf stat` can't be resumed or pooled with a run without it. See
+    `BENCHMARKS.md`, How benchmarks are run and compared.
     `--allow-rows` accepts a section that only the new build has, with its output lines, and the
     printed `rerun` command has the script's path. `bench_cycle.sh self-test` checks the order of
     runs and resuming with fake programs; `verify_strict.sh --benches` runs it. See
@@ -587,9 +594,9 @@
 
   * bam-par/stream: `StreamReader` reads its source in pieces of 64 KiB instead of two small reads
     per BGZF block, so the source needs no `BufReader` of its own. With 12 threads a file takes
-    14-17% less time and a pipe 23% less; with 4 threads a pipe takes 13% less and a file the same
-    (`BENCHMARKS.md`, `StreamReader` reads its source in pieces of 64 KiB, also for why the
-    benchmark cycle shows the pipe slower). `StreamReader::into_inner` documents that the source is
+    16-18% less time and a pipe 24% less; with 4 threads a pipe takes 13% less and a file the same
+    (`BENCHMARKS.md`, Round 30's streaming rows, timed without `perf stat`, and `StreamReader`
+    reads its source in pieces of 64 KiB). `StreamReader::into_inner` documents that the source is
     at an unspecified position once records were read; it can now be up to 64 KiB further along.
 
 ### Deprecated
