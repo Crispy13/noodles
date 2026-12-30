@@ -689,6 +689,9 @@ impl StreamReaderBuilder {
 
     /// Sets how many raw BGZF blocks are packaged into each decompression batch (defaults to 4).
     ///
+    /// With a slow live source, smaller batches also return records earlier (see
+    /// [`StreamReaderBuilder::read_ahead_batches`]).
+    ///
     /// # Examples
     ///
     /// ```no_run
@@ -710,6 +713,12 @@ impl StreamReaderBuilder {
     /// `read_ahead + 1` batches of buffer memory. With at least as many batches in flight as
     /// pool threads, each batch is inflated on one pool thread; with fewer, each batch is split
     /// across the pool so that it stays busy.
+    ///
+    /// The records of a batch are returned only when the source has delivered the next `n` batches
+    /// too, or has ended. If the source is slow, such as a program that is still writing, records
+    /// therefore come late: with the defaults and 12 pool threads after about 100 blocks, or 1.2 MB
+    /// of compressed data, which takes 1.2 s at 1 MB/s. Smaller values here and in
+    /// [`StreamReaderBuilder::batch_blocks`] shorten this delay.
     ///
     /// # Examples
     ///
