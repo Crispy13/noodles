@@ -47,7 +47,7 @@ use noodles_csi::binning_index::index::reference_sequence::bin::Chunk;
 
 use crate::stream_reader::{
     Bufs, Done, FrameMeta, InFlight, JobResult, inflate_batch_inline, inflate_batch_serial,
-    read_bgzf_frame_into, spawn_catching, wait_pool_job,
+    read_bgzf_frame_ahead, spawn_catching, wait_pool_job,
 };
 
 /// The largest `ISIZE` of a BGZF block.
@@ -67,6 +67,7 @@ const MIN_HINT_BATCH_BYTES: usize = 32 * 1024;
 const MAX_BATCH_OUT_BYTES: usize = 4 * 1024 * 1024;
 /// Buffer of the compressed input, so that a frame does not need two `read` calls (also in
 /// `StreamReader`). Larger pieces gain little on a file, and nothing on a pipe, which holds 64 KiB.
+/// A batch of at least this size is read without the buffer, which saves a copy.
 pub(crate) const INPUT_BUF_BYTES: usize = 64 * 1024;
 /// A known range up to this many compressed bytes is inflated on the calling thread.
 pub(crate) const INLINE_SPAN_BYTES: u64 = 128 * 1024;
@@ -312,7 +313,7 @@ impl Builder {
             .unwrap_or_else(|| default_read_ahead_batches(n_threads));
 
         Ok(Reader {
-            inner: BufReader::with_capacity(INPUT_BUF_BYTES, reader),
+            inner: Input::new(reader),
             pipe: Pipeline::new(pool, self.verify_crc, max_depth),
         })
     }
@@ -334,8 +335,9 @@ impl Builder {
 ///
 /// [`BufRead::fill_buf`] returns at most the rest of one block, so virtual positions stay exact.
 ///
-/// The compressed source is read through a buffer, and it is read ahead of the caller:
-/// [`Reader::get_mut`] and [`Reader::into_inner`] give a source at an unspecified position.
+/// The compressed source is read in pieces of up to 512 KiB, so it doesn't need a
+/// [`std::io::BufReader`] of its own, and it is read ahead of the caller: [`Reader::get_mut`] and
+/// [`Reader::into_inner`] give a source at an unspecified position.
 ///
 /// # Queries of nearby regions
 ///
@@ -391,7 +393,7 @@ impl Builder {
 /// # Ok::<_, std::io::Error>(())
 /// ```
 pub struct Reader<R> {
-    inner: BufReader<R>,
+    inner: Input<R>,
     pipe: Pipeline,
 }
 
@@ -417,7 +419,7 @@ impl<R> Reader<R> {
     /// let _inner = reader.get_ref();
     /// ```
     pub fn get_ref(&self) -> &R {
-        self.inner.get_ref()
+        self.inner.source.get_ref()
     }
 
     /// Returns a mutable reference to the underlying reader.
@@ -436,7 +438,7 @@ impl<R> Reader<R> {
     pub fn get_mut(&mut self) -> &mut R {
         // The caller may change the source: a seek must read the blocks again.
         self.pipe.same_block_ok = false;
-        self.inner.get_mut()
+        self.inner.source.get_mut()
     }
 
     /// Unwraps and returns the underlying reader.
@@ -452,7 +454,7 @@ impl<R> Reader<R> {
     /// let _inner = reader.into_inner();
     /// ```
     pub fn into_inner(self) -> R {
-        self.inner.into_inner()
+        self.inner.source.into_inner()
     }
 
     /// The chunk ends that a region query handed to this reader.
@@ -523,7 +525,7 @@ where
     /// ```
     pub fn new(inner: R) -> Self {
         Self {
-            inner: BufReader::with_capacity(INPUT_BUF_BYTES, inner),
+            inner: Input::new(inner),
             pipe: Pipeline::new(
                 None,
                 true,
@@ -618,7 +620,7 @@ where
         self.pipe.restart(cpos, hint);
 
         // Behind the kept batches that are used again, if there are any.
-        if let Err(e) = self.inner.seek(SeekFrom::Start(self.pipe.next_c)) {
+        if let Err(e) = self.inner.seek(self.pipe.next_c) {
             self.pipe.failed = true;
             return Err(e);
         }
@@ -753,6 +755,78 @@ where
                 "only SeekFrom::Start is supported",
             )),
         }
+    }
+}
+
+/// The compressed input of a [`Reader`].
+struct Input<R> {
+    source: BufReader<R>,
+    /// Bytes that were read for a batch and not used by it. They come before those of `source`.
+    rest: Vec<u8>,
+    /// How many bytes of `rest` were read since.
+    rest_pos: usize,
+}
+
+impl<R> Input<R>
+where
+    R: Read,
+{
+    fn new(source: R) -> Self {
+        Self {
+            source: BufReader::with_capacity(INPUT_BUF_BYTES, source),
+            rest: Vec::new(),
+            rest_pos: 0,
+        }
+    }
+
+    /// How many bytes to ask for at once, for a batch of `n` bytes: all of them, as a read that is
+    /// at least as large as the buffer goes straight into the batch. 0 (only what the next frame
+    /// needs) for a smaller batch, and while there are unused bytes: a batch that can end early
+    /// would take and give back most of them again and again.
+    fn read_ahead(&self, n: usize) -> usize {
+        if n >= INPUT_BUF_BYTES && self.rest_pos == self.rest.len() {
+            n
+        } else {
+            0
+        }
+    }
+
+    /// Takes back the end of what was read last. There are no unused bytes from before, as
+    /// [`Self::read_ahead`] allows no larger read while there are.
+    fn unread(&mut self, unused: &[u8]) {
+        debug_assert!(unused.is_empty() || self.rest_pos == self.rest.len());
+        if !unused.is_empty() {
+            self.rest.clear();
+            self.rest.extend_from_slice(unused);
+            self.rest_pos = 0;
+        }
+    }
+}
+
+impl<R> Input<R>
+where
+    R: Read + Seek,
+{
+    fn seek(&mut self, pos: u64) -> io::Result<u64> {
+        self.rest.clear();
+        self.rest_pos = 0;
+        self.source.seek(SeekFrom::Start(pos))
+    }
+}
+
+impl<R> Read for Input<R>
+where
+    R: Read,
+{
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let rest = &self.rest[self.rest_pos..];
+        if rest.is_empty() {
+            return self.source.read(buf);
+        }
+        let n = rest.len().min(buf.len());
+        buf[..n].copy_from_slice(&rest[..n]);
+        self.rest_pos += n;
+        Ok(n)
     }
 }
 
@@ -1106,7 +1180,7 @@ impl Pipeline {
 
     /// Moves to the next block that has data, like `noodles_bgzf`'s `read_nonempty_block`: empty
     /// blocks are skipped. Returns `Ok(false)` at the end of the data.
-    fn load_next_block<R: Read>(&mut self, inner: &mut BufReader<R>) -> io::Result<bool> {
+    fn load_next_block<R: Read>(&mut self, inner: &mut Input<R>) -> io::Result<bool> {
         if self.failed {
             return Ok(false);
         }
@@ -1138,7 +1212,7 @@ impl Pipeline {
     }
 
     /// Takes the next inflated batch as the current one. Returns `Ok(false)` if there is none.
-    fn next_batch<R: Read>(&mut self, inner: &mut BufReader<R>) -> io::Result<bool> {
+    fn next_batch<R: Read>(&mut self, inner: &mut Input<R>) -> io::Result<bool> {
         self.retire_cur();
         self.cur_ok = 0;
         self.cur_next = 0;
@@ -1224,14 +1298,14 @@ impl Pipeline {
     ///
     /// A panic of the source's `read` is raised again after the reader was poisoned (the frame
     /// stream cannot be resumed).
-    fn fill_inflight<R: Read>(&mut self, inner: &mut BufReader<R>) {
+    fn fill_inflight<R: Read>(&mut self, inner: &mut Input<R>) {
         if let Err(payload) = catch_unwind(AssertUnwindSafe(|| self.fill_inflight_inner(inner))) {
             self.poison();
             resume_unwind(payload);
         }
     }
 
-    fn fill_inflight_inner<R: Read>(&mut self, inner: &mut BufReader<R>) {
+    fn fill_inflight_inner<R: Read>(&mut self, inner: &mut Input<R>) {
         while self.queue().len() < self.depth && !self.source_done && self.next_c < self.limit {
             // A range with batches of the least size is short.
             let slot = self.limit != u64::MAX && self.batch_bytes == MIN_HINT_BATCH_BYTES;
@@ -1243,6 +1317,15 @@ impl Pipeline {
             bufs.raw_len = 0;
             bufs.frames.clear();
             let mut out_total = 0usize;
+            // `raw[..filled]` holds data: the frames of the batch, and what was read ahead of them.
+            let mut filled = 0usize;
+            let left = usize::try_from(self.limit - self.next_c).unwrap_or(usize::MAX);
+            let ahead = inner.read_ahead(self.batch_bytes.min(left));
+            if ahead > 0 {
+                // Room for the end of the last frame on top.
+                let room = ahead + MAX_FRAME_BYTES;
+                bufs.raw.reserve_exact(room.saturating_sub(bufs.raw.len()));
+            }
 
             while bufs.raw_len < self.batch_bytes
                 && out_total < MAX_BATCH_OUT_BYTES
@@ -1250,9 +1333,16 @@ impl Pipeline {
                 && self.next_c < self.limit
             {
                 let coffset = self.next_c;
-                match read_bgzf_frame_into(inner, &mut bufs.raw, bufs.raw_len, coffset) {
+                let start = bufs.raw_len;
+                match read_bgzf_frame_ahead(
+                    inner,
+                    &mut bufs.raw,
+                    start,
+                    &mut filled,
+                    ahead,
+                    coffset,
+                ) {
                     Ok(Some(flen)) => {
-                        let start = bufs.raw_len;
                         let t = &bufs.raw[start + flen - 4..start + flen];
                         let isize = u32::from_le_bytes([t[0], t[1], t[2], t[3]]) as usize;
                         if isize > MAX_BLOCK_ISIZE {
@@ -1287,6 +1377,11 @@ impl Pipeline {
                         break;
                     }
                 }
+            }
+
+            // The batch can end early, at its limit of inflated data.
+            if !self.source_done && filled > bufs.raw_len {
+                inner.unread(&bufs.raw[bufs.raw_len..filled]);
             }
 
             if bufs.frames.is_empty() {

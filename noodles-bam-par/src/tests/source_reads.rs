@@ -1,12 +1,14 @@
-//! Round 30: how `StreamReader` and `bgzf::Reader` read their source. `StreamReader` reads it in
-//! large pieces, not block by block, as `bgzf::Reader` did before, and what the caller gets does not
-//! depend on the size of the pieces or on where the source ends or fails.
+//! Rounds 30 and 32: how `StreamReader` and `bgzf::Reader` read their source. `StreamReader` reads it
+//! in pieces of 64 KiB, not block by block, and `bgzf::Reader` in pieces of up to a whole batch
+//! (512 KiB). What the caller gets does not depend on the size of the pieces or on where the source
+//! ends or fails.
 //!
 //! The expected records, data and block starts come from stock `noodles-bam` and `noodles-bgzf`
 //! on the same bytes, or from the block sizes in the file.
 
 use std::{
-    io::Read,
+    io::{Read, Write},
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, OnceLock},
 };
 
@@ -147,6 +149,54 @@ fn places(f: &File) -> Vec<usize> {
     places
 }
 
+/// A file whose blocks compress to about a twentieth of their data: the batches of a
+/// `bgzf::Reader` end at their limit of 4 MiB of inflated data, after about 200 KB of the file.
+/// (`records` is empty.)
+fn dense_file() -> &'static File {
+    static FILE: OnceLock<File> = OnceLock::new();
+    FILE.get_or_init(|| {
+        let mut rng = TestRng::new(0x3200_0001);
+        let blocks: Vec<(Vec<u8>, Vec<u8>)> = (0..8)
+            .map(|_| {
+                let mut data: Vec<u8> = (0..3_000).map(|_| rng.gen_range(256) as u8).collect();
+                data.resize(65_280, 0);
+                let mut writer = bgzf::io::Writer::new(Vec::new());
+                writer.write_all(&data).unwrap();
+                writer.flush().unwrap();
+                (writer.get_ref().clone(), data)
+            })
+            .collect();
+        let (mut bytes, mut data) = (Vec::new(), Vec::new());
+        for _ in 0..520 {
+            let (block, block_data) = &blocks[rng.gen_range(blocks.len())];
+            bytes.extend_from_slice(block);
+            data.extend_from_slice(block_data);
+        }
+        let mut stock = Vec::new();
+        bgzf::io::Reader::new(&bytes[..])
+            .read_to_end(&mut stock)
+            .unwrap();
+        assert!(stock == data, "the stock reader reads other data");
+        File {
+            blocks: block_starts(&bytes),
+            bytes: Arc::new(bytes),
+            records: Vec::new(),
+            data,
+        }
+    })
+}
+
+/// Places in the dense file at which its source ends or fails: in the header and the data of some
+/// blocks and between two blocks, before and after batches begin to end early (from about block
+/// 100 on), and the end.
+fn dense_places(f: &File) -> Vec<usize> {
+    let mut places = vec![f.bytes.len()];
+    for block in [1, 90, 170, 260, 390, 519] {
+        places.extend([0, 7, 1_000].map(|d| f.blocks[block].0 + d));
+    }
+    places
+}
+
 fn pool() -> Arc<rayon::ThreadPool> {
     static POOL: OnceLock<Arc<rayon::ThreadPool>> = OnceLock::new();
     let pool = POOL.get_or_init(|| {
@@ -210,6 +260,20 @@ fn a_stream_reader_reads_its_source_in_pieces_of_64_kib() {
 }
 
 #[test]
+fn a_bgzf_reader_reads_whole_batches_with_few_calls() {
+    let f = file();
+    let mut reader = bgzf_reader(Source::new(&f.bytes, usize::MAX));
+    assert_eq!(data_of(&mut reader).1, None);
+    let pieces = f.bytes.len().div_ceil(BUFFER);
+    let calls = reader.into_inner().calls;
+    assert!(
+        2 * calls < pieces,
+        "{calls} calls for {} bytes, which are {pieces} pieces of 64 KiB",
+        f.bytes.len(),
+    );
+}
+
+#[test]
 fn making_a_stream_reader_takes_only_the_blocks_of_the_header() {
     let f = file();
     // The header is shorter than the first block, which holds records too.
@@ -240,6 +304,155 @@ fn a_bgzf_reader_gives_the_stock_data_whatever_a_read_returns() {
         let (data, error) = data_of(&mut bgzf_reader(Source::new(&f.bytes, step)));
         assert_eq!(error, None, "{step} bytes per read");
         assert!(data == f.data, "{step} bytes per read: other data");
+    }
+}
+
+/// The data and the virtual position before the first read of `step` bytes and after each.
+fn trace(reader: &mut impl bgzf::io::Read, step: usize) -> (Vec<u8>, Vec<VirtualPosition>) {
+    let (mut data, mut positions) = (Vec::new(), vec![reader.virtual_position()]);
+    let mut buf = vec![0; step];
+    loop {
+        let n = reader.read(&mut buf).unwrap();
+        if n == 0 {
+            return (data, positions);
+        }
+        data.extend_from_slice(&buf[..n]);
+        positions.push(reader.virtual_position());
+    }
+}
+
+#[test]
+fn a_bgzf_reader_reads_batches_that_end_early_like_stock_whatever_a_read_returns() {
+    let f = dense_file();
+    let want = trace(&mut bgzf::io::Reader::new(&f.bytes[..]), 100_000);
+    for step in [17, 4_096, BUFFER - 1, BUFFER, BUFFER + 1, usize::MAX] {
+        let got = trace(&mut bgzf_reader(Source::new(&f.bytes, step)), 100_000);
+        assert!(got.0 == want.0, "{step} bytes per read: other data");
+        assert_eq!(got.1, want.1, "{step} bytes per read");
+    }
+}
+
+#[test]
+fn seeks_and_reads_across_batches_that_end_early_match_stock() {
+    let f = dense_file();
+    let seed = 0x3200_0002;
+    let mut rng = TestRng::new(seed);
+    let mut stock = bgzf::io::Reader::new(Cursor::new(&f.bytes[..]));
+    let mut ours = pbgzf::Builder::default()
+        .thread_pool(pool())
+        .build_from_reader(Cursor::new(&f.bytes[..]))
+        .unwrap();
+    for call in 0..60 {
+        let context = format!("seed {seed:#x}, call {call}");
+        if rng.gen_range(3) == 0 {
+            let block = f.blocks[rng.gen_range(f.blocks.len())].0 as u64;
+            let pos = VirtualPosition::new(block, rng.gen_range(65_280) as u16).unwrap();
+            assert_eq!(ours.seek(pos).unwrap(), stock.seek(pos).unwrap());
+        } else {
+            // One read in four is long enough for the batches to grow until they end early.
+            let most = if rng.gen_range(4) == 0 {
+                16 << 20
+            } else {
+                300_000
+            };
+            let n = rng.gen_range(most) as u64;
+            let (mut want, mut got) = (Vec::new(), Vec::new());
+            stock.by_ref().take(n).read_to_end(&mut want).unwrap();
+            ours.by_ref().take(n).read_to_end(&mut got).unwrap();
+            assert!(got == want, "{context}: other data");
+        }
+        assert_eq!(
+            ours.virtual_position(),
+            stock.virtual_position(),
+            "{context}"
+        );
+    }
+}
+
+#[test]
+fn a_seek_while_a_batch_has_left_bytes_unused_matches_stock() {
+    let f = dense_file();
+    let pos = VirtualPosition::new(f.blocks[40].0 as u64, 7).unwrap();
+    let want = &f.data[f.blocks[40].1 + 7..][..300_000];
+    // The batches end early from about 6 MiB of data on, and most of them then leave bytes.
+    for mib in 6..30 {
+        let mut reader = pbgzf::Builder::default()
+            .thread_pool(pool())
+            .build_from_reader(Cursor::new(&f.bytes[..]))
+            .unwrap();
+        let mut data = Vec::new();
+        let n = reader.by_ref().take(mib << 20).read_to_end(&mut data);
+        assert_eq!(n.unwrap(), (mib << 20) as usize);
+        reader.seek(pos).unwrap();
+        let mut got = vec![0; want.len()];
+        reader.read_exact(&mut got).unwrap();
+        assert!(got == want, "a seek after {mib} MiB: other data");
+    }
+}
+
+/// A source whose every other call is interrupted.
+struct InterruptedSource {
+    source: Source,
+    interrupt: bool,
+}
+
+impl Read for InterruptedSource {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.interrupt = !self.interrupt;
+        if self.interrupt {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        self.source.read(buf)
+    }
+}
+
+#[test]
+fn a_bgzf_reader_reads_on_after_interrupted_reads() {
+    let f = file();
+    for step in [17, 100_000, usize::MAX] {
+        let mut reader = pbgzf::Builder::default()
+            .thread_pool(pool())
+            .build_from_reader(InterruptedSource {
+                source: Source::new(&f.bytes, step),
+                interrupt: false,
+            })
+            .unwrap();
+        let mut data = Vec::new();
+        reader.read_to_end(&mut data).unwrap();
+        assert!(data == f.data, "{step} bytes per read: other data");
+    }
+}
+
+/// A source whose `call`-th call (from 1) says that it read one byte more than was asked for.
+struct LyingSource {
+    source: Source,
+    call: usize,
+}
+
+impl Read for LyingSource {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.source.read(buf)?;
+        let lies = self.source.calls == self.call;
+        Ok(if lies { buf.len() + 1 } else { n })
+    }
+}
+
+#[test]
+fn a_source_that_reports_too_many_bytes_panics_and_ends_a_bgzf_reader() {
+    let f = file();
+    for call in 1..=12 {
+        let mut reader = pbgzf::Builder::default()
+            .thread_pool(pool())
+            .build_from_reader(LyingSource {
+                source: Source::new(&f.bytes, usize::MAX),
+                call,
+            })
+            .unwrap();
+        let mut data = Vec::new();
+        let result = catch_unwind(AssertUnwindSafe(|| reader.read_to_end(&mut data)));
+        assert!(result.is_err(), "call {call}: {result:?}, no panic");
+        assert!(f.data.starts_with(&data), "call {call}: other data");
+        assert_eq!(reader.read(&mut [0; 10]).unwrap(), 0, "call {call}");
     }
 }
 
@@ -292,10 +505,8 @@ fn block_start(coffset: usize) -> VirtualPosition {
     VirtualPosition::new(coffset as u64, 0).unwrap()
 }
 
-#[test]
-fn a_bgzf_reader_gives_the_data_before_a_failing_read_and_then_its_error() {
-    let f = file();
-    for at in places(f) {
+fn assert_a_failing_read_comes_after_the_data_before_it(f: &File, places: Vec<usize>) {
+    for at in places {
         let (start, before) = f.block_at(at);
         let mut reader = bgzf_reader(Source::cut(&f.bytes, at, true));
         let (data, error) = data_of(&mut reader);
@@ -306,9 +517,17 @@ fn a_bgzf_reader_gives_the_data_before_a_failing_read_and_then_its_error() {
 }
 
 #[test]
-fn a_bgzf_reader_gives_the_data_before_an_early_end_and_then_an_error() {
-    let f = file();
-    for at in places(f) {
+fn a_bgzf_reader_gives_the_data_before_a_failing_read_and_then_its_error() {
+    assert_a_failing_read_comes_after_the_data_before_it(file(), places(file()));
+}
+
+#[test]
+fn a_bgzf_reader_gives_the_data_before_a_failing_read_when_batches_end_early() {
+    assert_a_failing_read_comes_after_the_data_before_it(dense_file(), dense_places(dense_file()));
+}
+
+fn assert_an_early_end_comes_after_the_data_before_it(f: &File, places: Vec<usize>) {
+    for at in places {
         let (start, before) = f.block_at(at);
         let mut reader = bgzf_reader(Source::cut(&f.bytes, at, false));
         let (data, error) = data_of(&mut reader);
@@ -318,4 +537,14 @@ fn a_bgzf_reader_gives_the_data_before_an_early_end_and_then_an_error() {
         assert!(data == f.data[..before], "byte {at}: other data");
         assert_eq!(reader.virtual_position(), block_start(start), "byte {at}");
     }
+}
+
+#[test]
+fn a_bgzf_reader_gives_the_data_before_an_early_end_and_then_an_error() {
+    assert_an_early_end_comes_after_the_data_before_it(file(), places(file()));
+}
+
+#[test]
+fn a_bgzf_reader_gives_the_data_before_an_early_end_when_batches_end_early() {
+    assert_an_early_end_comes_after_the_data_before_it(dense_file(), dense_places(dense_file()));
 }

@@ -35,19 +35,6 @@ use crate::{
 
 const BGZF_HEADER_MIN_LEN: usize = 18;
 
-pub(crate) fn read_up_to<R: Read>(reader: &mut R, dst: &mut [u8]) -> io::Result<usize> {
-    let mut filled = 0usize;
-    while filled < dst.len() {
-        match reader.read(&mut dst[filled..]) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(filled)
-}
-
 /// Ensures `buf.len() >= n` (zero-filling only on growth, so recycled buffers never re-zero).
 #[inline]
 pub(crate) fn ensure_len(buf: &mut Vec<u8>, n: usize) {
@@ -56,19 +43,65 @@ pub(crate) fn ensure_len(buf: &mut Vec<u8>, n: usize) {
     }
 }
 
+/// Reads from `reader` until `dst[..need]` is filled or the data ends, growing `dst` on demand.
+/// `dst[..*filled]` is filled already. If something is missing, the source is asked for everything
+/// up to `ahead`, where that is more.
+fn fill_to<R: Read>(
+    reader: &mut R,
+    dst: &mut Vec<u8>,
+    filled: &mut usize,
+    need: usize,
+    ahead: usize,
+) -> io::Result<()> {
+    if *filled >= need {
+        return Ok(());
+    }
+    let end = need.max(ahead);
+    ensure_len(dst, end);
+    while *filled < need {
+        let buf = &mut dst[*filled..end];
+        match reader.read(buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                // A `BufReader` passes large reads on without checking this.
+                assert!(n <= buf.len(), "the source read more than it was asked for");
+                *filled += n;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// Reads the next complete raw BGZF member frame from `reader` into `dst[base..]`, growing `dst`
 /// on demand (bytes of `dst` past the frame are left untouched).
 ///
 /// Returns `Ok(Some(frame_len))` if a block was read, or `Ok(None)` on clean EOF at a block
 /// boundary.
-pub(crate) fn read_bgzf_frame_into<R: Read>(
+fn read_bgzf_frame_into<R: Read>(
     reader: &mut R,
     dst: &mut Vec<u8>,
     base: usize,
     coffset: u64,
 ) -> io::Result<Option<usize>> {
-    ensure_len(dst, base + BGZF_HEADER_MIN_LEN);
-    let head_got = read_up_to(reader, &mut dst[base..base + BGZF_HEADER_MIN_LEN])?;
+    read_bgzf_frame_ahead(reader, dst, base, &mut { base }, 0, coffset)
+}
+
+/// Like [`read_bgzf_frame_into`], where `dst[base..*filled]` already holds the next bytes: a part
+/// of the frame, or the frame and bytes after it. The source is only read if a part of the frame is
+/// missing, and is then asked for everything up to `dst[..ahead]` (nothing more than the frame if
+/// that is less). Moves `filled` to the end of what was read.
+pub(crate) fn read_bgzf_frame_ahead<R: Read>(
+    reader: &mut R,
+    dst: &mut Vec<u8>,
+    base: usize,
+    filled: &mut usize,
+    ahead: usize,
+    coffset: u64,
+) -> io::Result<Option<usize>> {
+    fill_to(reader, dst, filled, base + BGZF_HEADER_MIN_LEN, ahead)?;
+    let head_got = *filled - base;
     if head_got == 0 {
         return Ok(None);
     }
@@ -95,11 +128,10 @@ pub(crate) fn read_bgzf_frame_into<R: Read>(
         ));
     }
 
-    let mut already_read = BGZF_HEADER_MIN_LEN;
-    if extra_end > BGZF_HEADER_MIN_LEN {
-        ensure_len(dst, base + extra_end);
-        reader.read_exact(&mut dst[base + BGZF_HEADER_MIN_LEN..base + extra_end])?;
-        already_read = extra_end;
+    let cut_off = || io::Error::new(io::ErrorKind::UnexpectedEof, "failed to fill whole buffer");
+    fill_to(reader, dst, filled, base + extra_end, ahead)?;
+    if *filled < base + extra_end {
+        return Err(cut_off());
     }
 
     let f = &dst[base..];
@@ -134,9 +166,9 @@ pub(crate) fn read_bgzf_frame_into<R: Read>(
         ));
     }
 
-    if block_total > already_read {
-        ensure_len(dst, base + block_total);
-        reader.read_exact(&mut dst[base + already_read..base + block_total])?;
+    fill_to(reader, dst, filled, base + block_total, ahead)?;
+    if *filled < base + block_total {
+        return Err(cut_off());
     }
     Ok(Some(block_total))
 }

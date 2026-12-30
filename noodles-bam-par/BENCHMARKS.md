@@ -554,13 +554,15 @@ this crate's rows beyond noise, except one `ergo_bench` row
 The `io::Reader` / `io::IndexedReader` rows of the fast API tables and the `io` API table are from
 the code that inflates each BGZF batch on one pool thread: 4 rounds in `target/bench_runs/r7-rerun/`
 ([Each BGZF batch is inflated on one pool thread](#each-bgzf-batch-is-inflated-on-one-pool-thread)),
-except the whole-file rows of the `io` API table and the whole-file and 1 x 64 Mbp light cells of
-the fast API table, which are from the code that keeps about 256 KiB in flight per pool thread: 4
-rounds in `target/bench_runs/r17-rerun/`
-([`bgzf::Reader` keeps about 256 KiB in flight per pool thread](#bgzfreader-keeps-about-256-kib-in-flight-per-pool-thread)).
+except the whole-file and 1 x 64 Mbp light cells of the fast API table, which are from the code that
+keeps about 256 KiB in flight per pool thread: 4 rounds in `target/bench_runs/r17-rerun/`
+([`bgzf::Reader` keeps about 256 KiB in flight per pool thread](#bgzfreader-keeps-about-256-kib-in-flight-per-pool-thread)),
+and the whole-file rows of the `io` API table, which are from the code that reads straight into the
+batches: 4 rounds in `tmp/bench/runs/r32-rerun/`, timed without `perf stat`
+([`bgzf::Reader` reads straight into its batches](#bgzfreader-reads-straight-into-its-batches)).
 The stream table and the streaming row of `bam_io_bench` are from the code that reads the source of
-a `StreamReader` in pieces of 64 KiB: 4 rounds in `tmp/bench/runs/r30-rerun/`, and runs without `perf
-stat`
+a `StreamReader` in pieces of 64 KiB: 4 rounds without `perf stat` in
+`tmp/bench/runs/r31-stream-rerun/` (stream table) and 4 rounds in `tmp/bench/runs/r30-rerun/`
 ([`StreamReader` reads its source in pieces of 64 KiB](#streamreader-reads-its-source-in-pieces-of-64-kib)).
 The `pull_bench` table is from the code that syncs the whole-file planner's oversized chunks in one
 pass: 2 rounds in `target/bench_runs/r13/`
@@ -579,9 +581,9 @@ compresses each `ParallelWriter` batch on one pool thread: 4 rounds in `target/b
   `ParallelReader::records()` 305.7-321.0 ms
   ([the fast API table](#the-fast-api-against-stock-noodles-bam-12-threads-vs-12-threads)). In
   `ergo_bench` the rounds overlap: stock 267.59-335.14 ms, `bam_records()` 291.59-360.29 ms,
-  `bam_records().next_into()` 211.70-268.46 ms. `io::Reader::records()` takes 283.5-302.0 ms
-  against 268.0-275.6 ms for stock, and `read_record()` 192.7-199.0 against 172.6-182.5 ms
-  (`io_api_bench`, `r17-rerun`). With heavy work the two are about equal (stock
+  `bam_records().next_into()` 211.70-268.46 ms. `io::Reader::records()` takes 278.2-286.8 ms
+  against 261.6-277.2 ms for stock, and `read_record()` 183.3-187.6 against 170.7-180.5 ms
+  (`io_api_bench`, `r32-rerun`). With heavy work the two are about equal (stock
   2573.0-2677.3 ms, `records()` 2583.2-2658.1 ms). The same work on the workers
   (`par_records()`, `par_fold_records`) takes 107.6-155.4 ms light and 387.0-462.9 ms heavy.
   Noted in `TODO.md`.
@@ -945,14 +947,14 @@ Source: `target/bench_runs/r7-rerun/io_new_{1..4}.txt` (4 rounds of
 [Each BGZF batch is inflated on one pool thread](#each-bgzf-batch-is-inflated-on-one-pool-thread), light work).
 Median ms, rounds 1 to 4. The stock 12-thread query rows read 4-7% higher in this binary than in
 the one before it, with the same instruction count (see that entry). The two whole-file rows are
-from `target/bench_runs/r17-rerun/io_new_{1..4}.tsv` (4 rounds, the build of
-[`bgzf::Reader` keeps about 256 KiB in flight per pool thread](#bgzfreader-keeps-about-256-kib-in-flight-per-pool-thread),
+from `tmp/bench/runs/r32-rerun/io_new_{1..4}.tsv` (4 rounds without `perf stat`, the build of
+[`bgzf::Reader` reads straight into its batches](#bgzfreader-reads-straight-into-its-batches),
 every column).
 
 | Workload | stock, 1 thread | stock, 12 threads | `io::Reader` | `io::IndexedReader` |
 |---|---:|---:|---:|---:|
-| Whole file, `records()` | 1202.0 / 1199.9 / 1197.3 / 1195.7 | 268.0 / 275.6 / 271.6 / 270.5 | 286.4 / 283.5 / 302.0 / 291.3 | 285.5 / 289.4 / 286.6 / 282.1 |
-| Whole file, `read_record()` | 1081.6 / 1084.7 / 1086.2 / 1084.9 | 182.5 / 172.6 / 178.0 / 180.7 | 192.7 / 198.7 / 199.0 / 198.5 | not measured |
+| Whole file, `records()` | 1151.3 / 1182.7 / 1151.6 / 1168.8 | 261.8 / 264.7 / 261.6 / 277.2 | 286.8 / 285.0 / 283.1 / 278.2 | 276.0 / 269.3 / 283.7 / 262.2 |
+| Whole file, `read_record()` | 1031.0 / 1050.3 / 1041.4 / 1097.1 | 170.7 / 180.5 / 172.7 / 172.6 | 187.6 / 183.6 / 183.8 / 183.3 | not measured |
 | 300 x 1 kbp, `query().records()` | 331.6 / 330.9 / 328.5 / 331.1 | 3471.5 / 3465.9 / 3464.3 / 3462.1 | 275.3 / 273.4 / 272.6 / 276.4 | 143.3 / 143.9 / 143.2 / 144.5 |
 | 100 x 100 kbp, `query().records()` | 348.1 / 355.7 / 349.7 / 347.4 | 1313.6 / 1310.9 / 1309.7 / 1308.5 | 195.1 / 194.1 / 196.6 / 200.8 | 155.0 / 158.8 / 156.8 / 156.7 |
 | 10 x 5 Mbp, `query().records()` | 707.8 / 722.7 / 709.7 / 707.9 | 361.0 / 361.1 / 360.1 / 360.1 | 268.2 / 275.3 / 268.5 / 269.1 | 269.8 / 272.2 / 267.4 / 269.4 |
@@ -2283,3 +2285,47 @@ faster by more than the spread between runs (`stream_bench`, 12 threads, 4 runs 
 | 8, 24 | 113.6 / 116.5 / 116.2 / 116.8 | 261.4 / 257.7 / 258.4 / 256.9 |
 | 16, 12 | 127.6 / 129.2 / 126.7 / 126.8 | 316.6 / 318.5 / 322.7 / 321.5 |
 | 1, 96 | 129.3 / 128.3 / 131.0 / 131.2 | 415.2 / 427.6 / 400.7 / 430.2 |
+
+### `bgzf::Reader` reads straight into its batches
+
+`bgzf::Reader` (behind `io::Reader` and `io::IndexedReader`) read its source into a 64 KiB buffer and
+copied every block from there into the batch that a pool thread inflates. Now a batch of at least 64
+KiB (they grow to 512 KiB) is read straight into its own memory, as stock does, and only the end of its
+last block goes through the buffer. Smaller batches, which short region queries use, are read as before.
+A pass over `chr20_slice.bam` takes 1,201 `read` calls instead of 4,755, with about the same peak
+memory (54.5-62.9 against 58.5-60.4 MiB, `tmp/r6/r32/reads_and_memory.txt`). The data, the positions and
+the errors are the same.
+
+Before is build `ac4661426a22-d90be709e` (the code of `b88826e79`; round 31 changed no code of the
+crate), after is `c0657a63957c-d587962e0` (this change on `c0657a639`), both built by
+`benchmarks/bench_cycle.sh build` with 12 layouts and rustc 1.100.1. After the build only Markdown files
+and `history.csv` changed. Full run: `tmp/bench/runs/r32` (every program, 12 threads, 2 rounds in ABBA
+order, the first full run without `perf stat`; `history.csv` round `r32-2026-12-30`). Rerun of the
+flagged rows and of `io::Reader` `records()`: `tmp/bench/runs/r32-rerun` (4 rounds). Outcomes in
+`tmp/r6/r32/compare2.txt`.
+
+The rule for keeping the change was set before the run: the three whole-file rows with light work at
+least 3% faster on average, and at least one of them moved. They are 3.6% faster. `io_api_bench`, whole
+file, light work, median ms, the 2 rounds of the full run, then the 4 of the rerun:
+
+| Row | before | after | change | outcome |
+|---|---:|---:|---:|---|
+| `io::Reader` `read_record()` | 188.3 / 184.8 / 195.3 / 199.8 / 189.8 / 190.6 | 181.6 / 178.3 / 187.6 / 183.6 / 183.8 / 183.3 | -4.4% | moved |
+| `io::Reader` `records()` | 276.7 / 269.4 / 295.7 / 295.8 / 282.3 / 288.4 | 261.3 / 270.0 / 286.8 / 285.0 / 283.1 / 278.2 | -2.6% | noise |
+| `io::IndexedReader` `records()` | 272.5 / 287.2 / 281.2 / 282.8 / 280.6 / 280.5 | 262.2 / 265.7 / 276.0 / 269.3 / 283.7 / 262.2 | -3.9% | unresolved |
+| stock, 12 threads, `read_record()` (same code) | 173.9 / 162.3 / 170.1 / 167.1 / 166.7 / 162.6 | 174.8 / 171.4 / 170.7 / 180.5 / 172.7 / 172.6 | +4.0% | noise |
+| stock, 12 threads, `records()` (same code) | 259.8 / 259.8 / 264.1 / 261.9 / 258.0 / 254.6 | 260.2 / 258.1 / 261.8 / 264.7 / 261.6 / 277.2 | +1.6% | noise |
+
+The query of 1 x 64 Mbp through `io::IndexedReader` was 6-9% faster in the full run. With the rerun it is
+-4.1% in `fast_api_bench` and +0.4% in `io_api_bench`, both noise.
+
+Three rows that don't run the changed code are past the moved test too, with the same instructions
+(within 0.11%): the stock row `io_api_bench` 1 x 64 Mbp, light, 12 threads, `query().records()` +3.0%,
+`trait_route` 100 x 100 kbp `same, read_record()` -4.8% (it has a BGZF reader of its own) and
+`batched_pileup_bench` WORKLOAD B `par_fetch_regions` -4.0%. They are not counted as an effect of the
+change.
+
+Unresolved, besides the row in the table: `ergo_bench` whole file, heavy, `bam_records().next_into()`
++2.7%; `write_bench` level 1, 1000 regions, `par_query_to_writer` +3.0%; and the control `write_bench`
+level 1, 1000 regions, rust-htslib +2.3%. None of them runs the changed code, and all execute the same
+instructions in both builds, within 0.05%. The other benchmarks were run and did not move.

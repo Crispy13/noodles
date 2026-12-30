@@ -599,6 +599,12 @@
     reads its source in pieces of 64 KiB). `StreamReader::into_inner` documents that the source is
     at an unspecified position once records were read; it can now be up to 64 KiB further along.
 
+  * bam-par/bgzf: `bgzf::Reader` reads its source straight into the batches that are inflated, in
+    pieces of up to 512 KiB, instead of copying every block out of a 64 KiB buffer. With 12 threads
+    `io::Reader::read_record()` over a whole file takes 4% less time (`BENCHMARKS.md`,
+    `bgzf::Reader` reads straight into its batches). A source of your own gets larger buffers to
+    fill than before.
+
 ### Deprecated
 
   * bam-par: `ParallelReader::bam_records` (use `records`), `ParallelBamRecords::next_into`
