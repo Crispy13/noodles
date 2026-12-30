@@ -535,6 +535,37 @@ stock or htslib rows were not rerun either: `write_bench` level 1 stock raw writ
 past the moved test because of one slow run each, `bam_io_bench` stock `MultithreadedReader` -22.3%,
 `write_bench` level 1 stock `write_alignment_record` -10.9% and rust-htslib +10.0%.
 
+**Against the oldest build (round 33).** Round 32's build `c0657a63957c-d587962e0` (the crate code of
+`9eae18390`; round 33 changed none) against `f80e3f4bd973`, every program, 2 rounds, 12 threads, for
+the first time without `perf stat`: `tmp/bench/runs/r33-oldest`, `tmp/r6/r33/oldest_compare1.txt`,
+`history.csv` round `r33-oldest-2026-12-30`. The rows that round 29 added to or renamed in
+`longread_bench`, and the newer section of `io_api_bench`, are allowed by `--allow-rows`
+(`tmp/r6/r33/compare.sh` has the command). The one hard error left, in both long-read programs, is
+the text line of the renamed row, so the comparison ran with `--ignore-errors`.
+
+58 of 384 rows were flagged, 36 past the moved test: 46 faster and 8 slower rows of this crate, and 4
+stock or htslib rows. The faster ones were not rerun, so none of them is called moved here; most are
+the changes recorded since: `StreamReader` -38% to -59% (`stream_bench`, `bam_io_bench`),
+`io::Reader` and `io::IndexedReader` with light work -9% to -34%, the long-read rows -8% to -48%, 7
+`write_bench` rows -9% to -48%, `io::Writer` -5%, `pull_bench` -6% to -9%.
+
+The 8 slower rows, one of them past the moved test, and the one slower stock row got a 4-round rerun
+with the control rows of their sections (`tmp/bench/runs/r33-oldest-rerun`,
+`tmp/r6/r33/oldest_compare2.txt`). All are noise, so no row of this crate is slower than in the oldest
+build beyond noise:
+
+| Row | First pass | The rerun alone | Pooled | Outcome |
+|---|---:|---:|---:|---|
+| `chunk_sweep` 30 x 1 Mbp, 512 KiB, `pileup().for_each` | +4.3% | -0.1% | +1.3% | noise |
+| `chunk_sweep` 1 x 64 Mbp, 128 KiB, `pileup().for_each` | +2.5% | +0.1% | +0.9% | noise |
+| `fast_api_bench` whole file, heavy, `bam_records()` | +5.6% | -0.9% | +1.2% | noise |
+| `fast_api_bench` 100 x 100 kbp, heavy, `query().par_records()` | +5.7% | -2.5% | +0.2% | noise |
+| `fast_api_bench` 1 x 64 Mbp, heavy, `query().records()` | +4.8% | -3.4% | -0.8% | noise |
+| `one_mbp_bench` explicit 4 MiB+1 `par_depth` | +7.6% | +0.5% | +2.7% | noise |
+| `trait_route` 10 x 5 Mbp, stock `Reader` on our BGZF layer, `query().records()` | +9.7% | -1.6% | +1.8% | noise |
+| `trait_route` 1 x 64 Mbp, stock `Reader` on our BGZF layer, `query().records()` | +10.1% | -1.3% | +2.3% | noise |
+| `trait_route` 100 x 100 kbp, stock `Reader`, 1 thread, `query().records()` (stock) | +4.2% | -0.8% | +0.8% | noise |
+
 ## Current state
 
 Every benchmark of the full run (`tmp/c8_bench_all.sh`), input `tmp/bench_data/chr20_slice.bam`
