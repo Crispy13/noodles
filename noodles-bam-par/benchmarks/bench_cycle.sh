@@ -106,6 +106,7 @@ mid|multi_mid_bench|$B $T 5
 csi|csi_bench|$B $C $T 5
 long|longread_bench|$L $T 5
 long30|longread_bench|$L30 $T 5
+short|longread_bench|$B $T 5
 write|write_bench|$B $W $T 5
 bamio|bam_io_bench|$B $W $T 3
 EOF

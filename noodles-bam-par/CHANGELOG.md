@@ -338,6 +338,22 @@
     order, after the records before the bad place (before, the call could fail without any record).
     The peak memory of `raw_records()` is up to 11 MB higher at 12 threads. Numbers in `BENCHMARKS.md`.
 
+  * bam-par/perf: without an index, the jobs of `raw_records()`, `records()`, `bam_records()` and
+    `query_unmapped()` follow the size of the records, not the length of the file: 512 KiB compressed
+    at first, then what 64 records take, 4 MiB at most (or `PlanConfig::target_chunk_bytes`, if that
+    is less). Before, they grew with the file to 8 MiB, so a file of several GB was read slowly and
+    with much memory: at the start of a 5 GB file of short reads (`longread_bench`)
+    `raw_records().next_into` takes 831.6-874.6 instead of 1957.5-2054.3 ms and 71 instead of 701 MB,
+    and the first record comes after 3.6-3.9 instead of 94.2-97.4 ms. With reads of 280-300 kb a small
+    file takes 130.3-134.4 instead of 169.7-183.2 ms, but 166-183 instead of 71 MB with 12 threads.
+    `par_records()` without an index splits a file of up to 2 GiB in 8 jobs per thread, of 512 KiB to
+    4 MiB, and takes 110.4-116.4 instead of 153.4-165.2 ms with these reads. Records, order and errors
+    are unchanged. Numbers in `BENCHMARKS.md`.
+
+  * bam-par/bench: `longread_bench` also runs on short reads (`short` in `bench_cycle.sh`), and a new
+    section reads the start of a file of at least 5 GB, which repeats the records of the input without
+    needing space for them. No benchmark had read a file larger than 509 MB.
+
   * bam-par/perf: `ParallelWriter` keeps `max(8 x pool threads, 64)` blocks in flight as batches
     of 4 blocks by default (`batch_blocks`; before, 4 batches of `max(2 x threads, 16)` blocks,
     the same number of blocks) and compresses each batch on one pool thread when at least as many

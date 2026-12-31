@@ -14,7 +14,7 @@ use crate::{
     planner::RegionTask,
     progress::CancelToken,
     raw_record::raw_bytes_to_bam_record_owned,
-    reader::{PULL_TARGET_BYTES, PullFactory, PullJob, ScanEnd, plan_pull_file, scan_job},
+    reader::{FileJobsFor, PullFactory, PullJob, ScanEnd, plan_pull_file, scan_job},
 };
 
 /// What a [`ParRecords`] reads.
@@ -39,7 +39,8 @@ enum Source {
 /// - `collect` returns the records in file order, and so does `collect::<io::Result<Vec<_>>>()`.
 /// - `any`, `find_any`, `try_for_each` and similar stop the reading early.
 /// - Work is split in file chunks (or region tasks) of about 512 KiB compressed, so records are
-///   decoded, and your closures run, on every thread of the pool.
+///   decoded, and your closures run, on every thread of the pool. A file without an index is split
+///   in about 8 parts per thread, of 512 KiB to 4 MiB (up to 8 MiB in a file over 2 GiB).
 ///
 /// For work that is lighter than reading a record, use [`ParallelReader::par_fold_records`] or
 /// [`ParallelReader::par_query_fold`], which never copy a record. For plain loops use
@@ -112,6 +113,17 @@ impl<'a> ParRecords<'a> {
             reader,
             source: Source::Tasks { tasks, unplaced },
         }
+    }
+}
+
+#[cfg(test)]
+impl ParRecords<'_> {
+    /// The number of jobs of a read of the whole file.
+    pub(crate) fn file_jobs(&self) -> usize {
+        plan_pull_file(self.reader, FileJobsFor::ParRecords, &CancelToken::new())
+            .unwrap()
+            .into_pull_jobs()
+            .len()
     }
 }
 
@@ -263,7 +275,7 @@ impl ParallelIterator for ParRecords<'_> {
                 None => {
                     // Planning is the first item if it fails.
                     reader.source_ref().advise_sequential();
-                    match plan_pull_file(reader, PULL_TARGET_BYTES, &call_cancel) {
+                    match plan_pull_file(reader, FileJobsFor::ParRecords, &call_cancel) {
                         Ok(file) => file.into_pull_jobs(),
                         Err(e) => return consumer.into_folder().consume(Err(e)).complete(),
                     }

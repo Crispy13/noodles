@@ -1,10 +1,12 @@
 //! Round 29: whole-file reading without an index searches for the start of a chunk in the job
 //! that reads the chunk, not for all chunks before the first record.
 //!
+//! Round 35: the size of the jobs follows the size of the records, not that of the file.
+//!
 //! The expected records come from stock `noodles-bam`'s linear scan of the same bytes.
 
 use std::{
-    io::Read,
+    io::{Read, Write as _},
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -22,7 +24,7 @@ use crate::{
     raw_record::raw_bytes_to_bam_record_owned,
     reader::ScanEnd,
     sync::{CutSyncer, SyncScratch},
-    unindexed_jobs::{UnindexedJob, UnindexedJobs},
+    unindexed_jobs::{JobSizer, UnindexedJob, UnindexedJobs},
     writer::BGZF_EOF,
 };
 use noodles_bam::Index as BamIndex;
@@ -165,6 +167,258 @@ fn with_empty_blocks(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
+/// 20,000 mapped reads of 150 bases, about 2 MB as a BAM file.
+fn short_reads() -> &'static [u8] {
+    static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+    BYTES.get_or_init(|| {
+        let mut rng = TestRng::new(0x0035_0001);
+        let records: Vec<RecordBuf> = (0..20_000)
+            .map(|i| {
+                let bases = (0..150)
+                    .map(|_| b"ACGT"[rng.gen_range(4)])
+                    .collect::<Vec<_>>();
+                let qual = (0..150)
+                    .map(|_| [2, 12, 23, 37][rng.gen_range(4)])
+                    .collect::<Vec<_>>();
+                RecordBuf::builder()
+                    .set_name(format!("short_{i}"))
+                    .set_flags(Flags::empty())
+                    .set_reference_sequence_id(0)
+                    .set_alignment_start(Position::try_from(1 + i).unwrap())
+                    .set_mapping_quality(MappingQuality::new(60).unwrap())
+                    .set_cigar([Op::new(Kind::Match, 150)].into_iter().collect())
+                    .set_sequence(Sequence::from(bases))
+                    .set_quality_scores(QualityScores::from(qual))
+                    .build()
+            })
+            .collect();
+        write(&records)
+    })
+}
+
+/// A file with the records of another one, repeated, that takes no memory for the copies. It
+/// counts the bytes read from it.
+struct Repeated {
+    /// The header, in blocks of its own.
+    header: Vec<u8>,
+    /// The records, in blocks of their own.
+    records: Vec<u8>,
+    copies: u64,
+    read: AtomicU64,
+}
+
+impl Repeated {
+    /// The records of `bytes` as often as it takes for `len` bytes.
+    fn new(bytes: &[u8], len: u64) -> Arc<Self> {
+        let inflate = |bytes: &[u8]| {
+            let mut data = Vec::new();
+            bgzf::io::Reader::new(bytes).read_to_end(&mut data).unwrap();
+            data
+        };
+        let header = write(&[]);
+        let mut writer = bgzf::io::Writer::new(Vec::new());
+        writer
+            .write_all(&inflate(bytes)[inflate(&header).len()..])
+            .unwrap();
+        let without_marker = |bytes: Vec<u8>| bytes.strip_suffix(&BGZF_EOF[..]).unwrap().to_vec();
+        let records = without_marker(writer.finish().unwrap());
+        Arc::new(Self {
+            header: without_marker(header),
+            copies: len.div_ceil(records.len() as u64),
+            records,
+            read: AtomicU64::new(0),
+        })
+    }
+
+    fn builder(self: &Arc<Self>, threads: usize) -> ParallelReaderBuilder {
+        ParallelReaderBuilder::from_source(Arc::clone(self) as Arc<dyn ReadAt>).threads(threads)
+    }
+
+    fn reader(self: &Arc<Self>, threads: usize) -> ParallelReader {
+        self.builder(threads).build().unwrap()
+    }
+
+    /// The compressed bytes from the first record to the end of the file.
+    fn span(&self) -> u64 {
+        self.len() - self.header.len() as u64
+    }
+
+    /// The most data that the blocks starting in `window` bytes of the records hold.
+    fn most_data(&self, window: usize) -> usize {
+        let twice = self.records.repeat(2);
+        let blocks: Vec<(usize, usize)> = bgzf_blocks(&twice)
+            .into_iter()
+            .map(|(at, len)| {
+                let size = &twice[at + len - 4..at + len];
+                (at, u32::from_le_bytes(size.try_into().unwrap()) as usize)
+            })
+            .collect();
+        blocks
+            .iter()
+            .map(|&(from, _)| {
+                blocks
+                    .iter()
+                    .filter(|(at, _)| (from..from + window).contains(at))
+                    .map(|(_, size)| size)
+                    .sum()
+            })
+            .max()
+            .unwrap()
+    }
+}
+
+impl ReadAt for Repeated {
+    fn len(&self) -> u64 {
+        let records = self.records.len() as u64 * self.copies;
+        self.header.len() as u64 + records + BGZF_EOF.len() as u64
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        let header = self.header.len() as u64;
+        let records = self.records.len() as u64;
+        let n = if offset < header {
+            self.header.read_at(offset, buf)?
+        } else if (offset - header) / records < self.copies {
+            self.records.read_at((offset - header) % records, buf)?
+        } else {
+            BGZF_EOF
+                .to_vec()
+                .read_at(offset - header - records * self.copies, buf)?
+        };
+        self.read.fetch_add(n as u64, Ordering::SeqCst);
+        Ok(n)
+    }
+}
+
+const LARGE: u64 = 5_000_000_000;
+const KIB: u64 = 1024;
+const MIB: u64 = 1024 * 1024;
+
+// ---------------------------------------------------------------------------------------------
+// The size of the jobs
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn a_job_of_a_large_file_of_short_reads_is_small() {
+    let file = Repeated::new(short_reads(), LARGE);
+    let want = stock_records(short_reads()).1;
+    let mut longest = 0;
+    let reader = file.reader(4);
+    let mut records = reader.raw_records().unwrap();
+    for (i, want) in want.iter().cycle().take(4 * want.len()).enumerate() {
+        let got = records.next().unwrap().unwrap();
+        assert_eq!(&got.to_bam_record().unwrap(), want, "record {i}");
+        longest = longest.max(got.as_bytes().len());
+    }
+    let limit = file.most_data(512 * 1024) + 64 * 1024 + longest;
+    assert!(
+        records.max_slab_len() <= limit,
+        "a job holds {} bytes of records, expected at most {limit}",
+        records.max_slab_len()
+    );
+}
+
+#[test]
+fn the_first_record_of_a_large_file_comes_after_a_small_part_of_it() {
+    let file = Repeated::new(short_reads(), LARGE);
+    let reader = file.reader(1);
+    file.read.store(0, Ordering::SeqCst);
+    let mut records = reader.raw_records().unwrap();
+    records.next().unwrap().unwrap();
+    // Three jobs at most: one that runs, one in the queue and one more after the first is taken.
+    let read = file.read.load(Ordering::SeqCst);
+    assert!(read <= 3 * MIB, "read {read} bytes");
+}
+
+/// 64 reads of 280 to 300 kb take more than 4 MiB. The three jobs that one thread starts
+/// before the first of them has returned its records are of one range.
+#[test]
+fn jobs_of_long_reads_cover_eight_ranges_once_their_size_is_known() {
+    let file = Repeated::new(long_reads(), 30_000_000);
+    let reader = file.reader(1);
+    let mut records = reader.raw_records().unwrap();
+    assert_eq!(records.by_ref().count() as u64, 24 * file.copies);
+    let ranges = file.span().div_ceil(512 * KIB);
+    assert_eq!(
+        records.jobs_dispatched() as u64,
+        3 + (ranges - 3).div_ceil(8)
+    );
+}
+
+#[test]
+fn the_next_job_covers_the_ranges_that_64_records_take() {
+    for (jobs, want) in [
+        (&[][..], 1),
+        (&[(1, 5_000)], 1),
+        (&[(1, 64)], 1),
+        (&[(1, 63)], 2),
+        (&[(1, 27)], 3),
+        (&[(1, 27), (3, 81)], 3),
+        (&[(1, 8)], 8),
+        (&[(1, 2), (1, 0), (1, 1)], 8),
+        (&[(1, 0)], 8),
+    ] {
+        let mut sizer = JobSizer::default();
+        for &(ranges, records) in jobs {
+            sizer.add(ranges, records);
+        }
+        assert_eq!(sizer.next(8), want, "after {jobs:?}");
+        assert_eq!(sizer.next(1), 1, "after {jobs:?}, one range at most");
+    }
+}
+
+#[test]
+fn jobs_of_short_reads_cover_one_range_also_if_a_filter_drops_every_read() {
+    let file = Repeated::new(short_reads(), 10_000_000);
+    let ranges = file.span().div_ceil(512 * KIB);
+    let all = 20_000 * file.copies;
+    let none = RecordFilter::default().require_flags(Flags::UNMAPPED);
+    for (filter, want) in [(RecordFilter::default(), all), (none, 0)] {
+        let reader = file.builder(1).filter(filter).build().unwrap();
+        let mut records = reader.raw_records().unwrap();
+        assert_eq!(records.by_ref().count() as u64, want);
+        assert_eq!(records.jobs_dispatched() as u64, ranges, "{want} records");
+    }
+}
+
+#[test]
+fn target_chunk_bytes_limits_the_jobs_of_long_reads() {
+    let file = Repeated::new(long_reads(), 30_000_000);
+    for (target, want) in [
+        (200_000, file.span().div_ceil(200_000)),
+        (512 * KIB, file.span().div_ceil(512 * KIB)),
+        (MIB, 3 + (file.span().div_ceil(512 * KIB) - 3).div_ceil(2)),
+    ] {
+        let config = PlanConfig::default().with_target_chunk_bytes(target);
+        let reader = file.builder(1).plan_config(config).build().unwrap();
+        let mut records = reader.raw_records().unwrap();
+        assert_eq!(records.by_ref().count() as u64, 24 * file.copies);
+        assert_eq!(records.jobs_dispatched() as u64, want, "target {target}");
+    }
+}
+
+/// Eight jobs per thread, of 512 KiB to 4 MiB. From 2 GiB on they are a 512th of the file, up to
+/// 8 MiB, as before round 35.
+#[test]
+fn par_records_reads_a_file_without_an_index_in_jobs_that_suit_its_size() {
+    for (len, threads, size) in [
+        (10_000_000, 4, |_| 512 * KIB),
+        (64_000_000, 4, |span: u64| span.div_ceil(32)),
+        (64_000_000, 1, |_| 4 * MIB),
+        (3_000_000_000, 4, |span: u64| span.div_ceil(512)),
+        (LARGE, 4, |_| 8 * MIB),
+    ] as [(u64, usize, fn(u64) -> u64); 5]
+    {
+        let file = Repeated::new(short_reads(), len);
+        let reader = file.reader(threads);
+        assert_eq!(
+            reader.par_records().file_jobs() as u64,
+            file.span().div_ceil(size(file.span())),
+            "{len} bytes, {threads} threads"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // What is read, and when
 // ---------------------------------------------------------------------------------------------
@@ -265,7 +519,8 @@ fn short_reads_without_an_index_are_those_of_stock() {
 
 #[test]
 fn long_reads_without_an_index_are_those_of_stock() {
-    assert_reads_as_stock("long reads", long_reads(), &[60_000, 512 * 1024]);
+    let targets = [60_000, 512 * KIB, 4 * MIB];
+    assert_reads_as_stock("long reads", long_reads(), &targets);
 }
 
 #[test]
@@ -358,9 +613,13 @@ impl Jobs {
         }
     }
 
-    /// Runs the jobs on this thread in the order that `order` gives for their number. Returns
-    /// their records in file order up to the first error, and its kind.
-    fn run(&self, order: fn(usize) -> Vec<usize>) -> (Vec<Record>, Option<io::ErrorKind>) {
+    /// Runs jobs of `sizes` ranges (repeated) on this thread in the order that `order` gives for
+    /// their number. Returns their records in file order up to the first error, and its kind.
+    fn run(
+        &self,
+        sizes: &[usize],
+        order: impl FnOnce(usize) -> Vec<usize>,
+    ) -> (Vec<Record>, Option<io::ErrorKind>) {
         let reader = &self.reader;
         let end = VirtualPosition::new(self.file_len, 0).unwrap();
         let jobs = Arc::new(UnindexedJobs::new(
@@ -375,11 +634,19 @@ impl Jobs {
             .pull_factory(false, CancelToken::new())
             .stream()
             .unwrap();
-        let mut parts = vec![(Vec::new(), None); jobs.len()];
-        assert!(parts.len() > 3);
-        for k in order(parts.len()) {
-            let (records, error) = &mut parts[k];
-            let end = UnindexedJob::new(&jobs, k).run(&mut stream, |raw| {
+        let mut to_run = Vec::new();
+        let mut k = 0;
+        for &n in sizes.iter().cycle() {
+            if k >= jobs.len() {
+                break;
+            }
+            to_run.push(UnindexedJob::new(&jobs, k, n));
+            k += n;
+        }
+        let mut results = vec![(Vec::new(), None); to_run.len()];
+        for i in order(results.len()) {
+            let (records, error) = &mut results[i];
+            let end = to_run[i].run(&mut stream, |raw| {
                 records.push(raw_bytes_to_bam_record_owned(raw)?);
                 Ok(true)
             });
@@ -389,13 +656,30 @@ impl Jobs {
             }
         }
         let mut all = Vec::new();
-        for (records, error) in parts {
+        for (records, error) in results {
             all.extend(records);
             if error.is_some() {
                 return (all, error);
             }
         }
         (all, None)
+    }
+
+    /// Runs the jobs in all [`SIZES`] and [`ORDERS`]: they must give the records `want`, and then
+    /// the error `error`.
+    #[track_caller]
+    fn assert_in_every_order(&self, label: &str, want: &[Record], error: Option<io::ErrorKind>) {
+        for sizes in SIZES {
+            for (order, f) in ORDERS {
+                let label = format!("{label}, jobs of {sizes:?} ranges, {order}");
+                let (got, got_error) = self.run(sizes, |n| {
+                    assert!(n > 3, "{label}: only {n} jobs");
+                    f(n)
+                });
+                assert_eq!(got_error, error, "{label}");
+                assert_same(&label, &got, want);
+            }
+        }
     }
 
     /// For every range but the first: the start that the search finds, and the first record start
@@ -428,13 +712,19 @@ impl Jobs {
 }
 
 fn shuffled(n: usize) -> Vec<usize> {
-    let mut rng = TestRng::new(0x0029_0002);
+    shuffle(&mut TestRng::new(0x0029_0002), n)
+}
+
+fn shuffle(rng: &mut TestRng, n: usize) -> Vec<usize> {
     let mut order: Vec<usize> = (0..n).collect();
     for i in (1..n).rev() {
         order.swap(i, rng.gen_range(i + 1));
     }
     order
 }
+
+/// The numbers of ranges of the jobs, repeated.
+const SIZES: [&[usize]; 2] = [&[1], &[1, 4, 2, 1, 1, 7, 3]];
 
 type Order = (&'static str, fn(usize) -> Vec<usize>);
 
@@ -460,11 +750,7 @@ fn the_records_are_those_of_stock_in_every_order_of_the_jobs() {
     ] {
         let want = stock_records(bytes).1;
         let jobs = Jobs::new(bytes, size);
-        for (order, f) in ORDERS {
-            let (got, error) = jobs.run(f);
-            assert_eq!(error, None, "{label}, {order}");
-            assert_same(&format!("{label}, {order}"), &got, &want);
-        }
+        jobs.assert_in_every_order(label, &want, None);
     }
 }
 
@@ -482,11 +768,7 @@ fn records_before_a_start_that_the_search_finds_late_are_read_in_every_order_of_
     assert!(late > 5, "only {late} starts are found late");
 
     let want = stock_records(&bytes).1;
-    for (order, f) in ORDERS {
-        let (got, error) = jobs.run(f);
-        assert_eq!(error, None, "{order}");
-        assert_same(order, &got, &want);
-    }
+    jobs.assert_in_every_order("late starts", &want, None);
 }
 
 #[test]
@@ -496,10 +778,33 @@ fn ranges_without_a_start_are_read_in_every_order_of_the_jobs() {
     assert!(jobs.starts(&bytes).iter().all(|(found, _)| found.is_none()));
 
     let want = stock_records(&bytes).1;
-    for (order, f) in ORDERS {
-        let (got, error) = jobs.run(f);
-        assert_eq!(error, None, "{order}");
-        assert_same(order, &got, &want);
+    jobs.assert_in_every_order("no starts", &want, None);
+}
+
+/// Files where the search finds the first record of a range, a later one or none, read in jobs of
+/// random sizes in a random order.
+#[test]
+fn random_jobs_in_a_random_order_give_the_records_of_stock() {
+    for seed in 0x0035_1000..0x0035_1080 {
+        let mut rng = TestRng::new(seed);
+        let mut records = Vec::new();
+        for _ in 0..1 + rng.gen_range(8) {
+            let n = 1 + rng.gen_range(80);
+            records.extend(if rng.gen_range(2) == 0 {
+                plain(n)
+            } else {
+                odd_mates(n)
+            });
+        }
+        let bytes = small_blocks(&records);
+        let range = 100 + rng.gen_range(1_500) as u64;
+        let sizes: Vec<usize> = (0..1 + rng.gen_range(6))
+            .map(|_| 1 + rng.gen_range(8))
+            .collect();
+        let label = format!("seed {seed:#x}, jobs of {sizes:?} ranges of {range} bytes");
+        let (got, error) = Jobs::new(&bytes, range).run(&sizes, |n| shuffle(&mut rng, n));
+        assert_eq!(error, None, "{label}");
+        assert_same(&label, &got, &stock_records(&bytes).1);
     }
 }
 
@@ -526,9 +831,5 @@ fn a_start_inside_a_record_is_an_error_after_that_record_in_every_order_of_the_j
 
     let want = stock_records(&bytes).1;
     assert_eq!(want.len(), 41);
-    for (order, f) in ORDERS {
-        let (got, error) = jobs.run(f);
-        assert_eq!(error, Some(io::ErrorKind::InvalidData), "{order}");
-        assert_same(order, &got, &want[..21]);
-    }
+    jobs.assert_in_every_order("early start", &want[..21], Some(io::ErrorKind::InvalidData));
 }

@@ -19,6 +19,7 @@ commit `5fe581b32` has them.
   - [Deep sites, about 8000x](#deep-sites-about-8000x)
   - [Many BAMs](#many-bams)
   - [Reading records](#reading-records)
+  - [Files without an index](#files-without-an-index)
   - [Region queries](#region-queries)
   - [Writing](#writing)
   - [Chunk target sweep](#chunk-target-sweep)
@@ -51,6 +52,7 @@ commit `5fe581b32` has them.
   - [A chunk of a whole-file read must end where the next one starts: no confirmed effect](#a-chunk-of-a-whole-file-read-must-end-where-the-next-one-starts-no-confirmed-effect)
   - [A job of an unindexed read finds its own first record](#a-job-of-an-unindexed-read-finds-its-own-first-record)
   - [`StreamReader` reads its source in pieces of 64 KiB](#streamreader-reads-its-source-in-pieces-of-64-kib)
+  - [The jobs of an unindexed read follow the size of the records](#the-jobs-of-an-unindexed-read-follow-the-size-of-the-records)
 
 ## How benchmarks are run and compared
 
@@ -118,7 +120,8 @@ $benchmarks/bench_compare.py record tmp/bench/runs/<round> --round <id>
   the layout) and profiling. Heap, stack and data-section placement are not randomized (ASLR
   already moves heap and stack from run to run).
 - **Runs.** The 18 program runs of the earlier full runs (17 programs; `depth_cap_bench` runs on
-  chr20 and on the deep sites), with the same inputs and arguments, 12 threads on both sides
+  chr20 and on the deep sites) and two more of `longread_bench` (reads of 10-30 kb since round 29,
+  short reads since round 35), with the same inputs and arguments, 12 threads on both sides
   (`one_mbp_bench` 4), CRC32 on. The thread count is one setting for the whole suite,
   `BENCH_THREADS` (default 12; round 18 measured 8 and kept 12, see Thread count below);
   `meta.json` and `history.csv` record it, and `bench_cycle.sh` refuses another count for a build
@@ -598,9 +601,9 @@ a `StreamReader` in pieces of 64 KiB: 4 rounds without `perf stat` in
 The `pull_bench` table is from the code that syncs the whole-file planner's oversized chunks in one
 pass: 2 rounds in `target/bench_runs/r13/`
 ([Whole-file planning syncs its oversized chunks in one pass](#whole-file-planning-syncs-its-oversized-chunks-in-one-pass)).
-The long-read table is from the code whose unindexed jobs find their own first record: 4 rounds in
-`tmp/bench/runs/r29-rerun/`
-([A job of an unindexed read finds its own first record](#a-job-of-an-unindexed-read-finds-its-own-first-record)).
+The tables of files without an index are from the code whose unindexed jobs follow the size of the
+records: 4 rounds in `tmp/bench/runs/r35-rerun/`
+([The jobs of an unindexed read follow the size of the records](#the-jobs-of-an-unindexed-read-follow-the-size-of-the-records)).
 The `write_bench` table and the writing rows of the `io` API table are from the code that
 compresses each `ParallelWriter` batch on one pool thread: 4 rounds in `target/bench_runs/r16-rerun/`
 ([`ParallelWriter` compresses each batch on one pool thread](#parallelwriter-compresses-each-batch-on-one-pool-thread)).
@@ -620,9 +623,10 @@ compresses each `ParallelWriter` batch on one pool thread: 4 rounds in `target/b
   Noted in `TODO.md`.
 - **`bam_records().par_bridge()`** takes 2563.79-2705.99 ms on the whole file: rayon's bridge pulls
   one record at a time through a lock. Use `par_records()` or a `par_fold_*` call.
-- **Unindexed long reads**: with reads of 280-300 kb, `par_fold_records` takes 95.8-97.6 ms,
-  `par_records()` 122.0-125.9 ms and `raw_records()` 145.7-146.7 ms against stock 91.2-93.6 ms. With
-  reads of 10-30 kb only `raw_records()` is slower, 106.4-114.0 against 101.4-105.8 ms (`TODO.md`).
+- **Files without an index**: `raw_records()` is 19% slower than stock with reads of 280-300 kb
+  (130.3-134.4 against 107.3-114.4 ms), and 2-7% slower with shorter reads and on files of 5 GB.
+  `par_fold_records` and `par_records()` are about equal to stock with these reads and faster with
+  shorter ones ([Files without an index](#files-without-an-index), `TODO.md`).
 - **`io::IndexedReader` on large regions**: 1 x 64 Mbp with light work takes 475.9-506.0 ms
   against 478.8-513.3 ms for stock in the same runs (`fast_api_bench`, `r17-rerun`), about equal;
   `ParallelReader::query(..).records()` takes 301.8-329.7 ms there.
@@ -792,18 +796,29 @@ Streaming from a `Read` with `StreamReader` (`stream_bench`, 4 runs, median ms o
 | File | 208.3 / 206.9 / 204.9 / 203.2 | 125.9 / 124.6 / 120.5 / 122.9 |
 | Pipe | 323.1 / 324.4 / 317.2 / 319.7 | 219.9 / 230.8 / 220.8 / 224.3 |
 
-Long reads without an index (`longread_bench`; `tmp/bench/runs/r29-rerun/long_new_{1..4}.tsv` and
-`long30_new_{1..4}.tsv`, 4 rounds, median ms). Both files are made by `gen_longread`, 300.9 MiB each:
-`tmp/bench_data/longread.bam` has 1,128 reads of 280-300 kb, `longread30.bam` 15,258 reads of 10-30
-kb:
+### Files without an index
 
-| Run | 280-300 kb | 10-30 kb |
-|---|---:|---:|
-| stock `MultithreadedReader` + `read_record` | 91.5 / 92.3 / 93.6 / 91.2 | 105.8 / 101.4 / 103.1 / 104.5 |
-| `par_fold_records` | 95.8 / 97.5 / 97.6 / 96.1 | 104.0 / 98.8 / 101.3 / 102.6 |
-| `par_records()` | 124.7 / 125.9 / 123.5 / 122.0 | 94.9 / 106.5 / 97.8 / 91.0 |
-| `raw_records().next_into` | 146.7 / 146.3 / 146.0 / 145.7 | 109.1 / 109.6 / 114.0 / 106.4 |
-| `raw_records()` to the first record | 3.8 / 3.8 / 4.1 / 4.1 | 2.7 / 2.6 / 2.7 / 2.6 |
+`longread_bench` (`tmp/bench/runs/r35-rerun/{short,long30,long}_new_{1..4}.tsv`, 4 rounds, median ms).
+The short reads are `chr20_slice.bam` with its index ignored. The long reads are made by
+`gen_longread`, 300.9 MiB each: `tmp/bench_data/longread30.bam` has 15,258 reads of 10-30 kb,
+`longread.bam` 1,128 reads of 280-300 kb. The whole file:
+
+| Run | short reads | 10-30 kb | 280-300 kb |
+|---|---:|---:|---:|
+| stock `MultithreadedReader` + `read_record` | 200.2 / 195.1 / 208.8 / 207.6 | 115.9 / 114.6 / 114.6 / 114.1 | 112.7 / 110.6 / 107.3 / 114.4 |
+| `par_fold_records` | 114.6 / 112.7 / 112.7 / 118.7 | 103.4 / 103.7 / 103.6 / 102.1 | 108.2 / 106.4 / 108.3 / 105.5 |
+| `par_records()` | 145.2 / 150.1 / 142.5 / 144.4 | 100.5 / 108.1 / 98.3 / 97.7 | 116.4 / 112.3 / 110.4 / 112.7 |
+| `raw_records().next_into` | 208.5 / 235.1 / 209.5 / 213.1 | 117.1 / 133.7 / 117.3 / 121.7 | 131.9 / 134.0 / 134.4 / 130.3 |
+| `raw_records()` to the first record | 4.3 / 4.2 / 4.5 / 4.0 | 2.4 / 2.4 / 2.3 / 2.3 | 3.2 / 3.0 / 3.3 / 2.7 |
+
+The first 1.3 GB of a file of 5.0-5.3 GB, which repeats the records of the same input (the program makes
+it up while reading, so it needs no space):
+
+| Run | short reads | 10-30 kb | 280-300 kb |
+|---|---:|---:|---:|
+| stock `MultithreadedReader` + `read_record` | 804.4 / 815.9 / 807.0 / 790.7 | 452.1 / 443.2 / 443.0 / 441.2 | 425.1 / 416.6 / 428.1 / 413.1 |
+| `raw_records().next_into` | 874.6 / 838.2 / 831.6 / 872.8 | 470.0 / 458.0 / 463.9 / 433.4 | 448.5 / 443.6 / 461.9 / 444.1 |
+| `raw_records()` to the first record | 3.9 / 3.7 / 3.6 / 3.7 | 2.2 / 2.3 / 2.3 / 2.2 | 2.7 / 2.9 / 3.4 / 2.9 |
 
 ### Region queries
 
@@ -2360,3 +2375,85 @@ Unresolved, besides the row in the table: `ergo_bench` whole file, heavy, `bam_r
 +2.7%; `write_bench` level 1, 1000 regions, `par_query_to_writer` +3.0%; and the control `write_bench`
 level 1, 1000 regions, rust-htslib +2.3%. None of them runs the changed code, and all execute the same
 instructions in both builds, within 0.05%. The other benchmarks were run and did not move.
+
+### The jobs of an unindexed read follow the size of the records
+
+Without an index, `raw_records()`, `records()`, `bam_records()` and `query_unmapped()` read a file in
+ranges of a 512th of its length, 512 KiB at least and 8 MiB at most. That limit was from the time when
+all range starts were searched before the first record. It made the size of a job depend on the length
+of the file, not on what is in it:
+
+- From about 4.3 GB on, a job of short reads held more than 32 MiB of records. Buffers of that size are
+  not kept for the next job, so every job allocated new memory (one run before the change: 410,000 page
+  faults per 312 MB of input instead of 7,000).
+- In a small file of 280-300 kb reads a job held one or two records, and a fifth of the file was inflated
+  twice, by the job and by the one before it.
+
+Now a range is 512 KiB whatever the length of the file, and a job reads as many ranges as 64 records
+take, 4 MiB at most, going by the records returned so far (`JobSizer` in `src/unindexed_jobs.rs`).
+`par_records()`, which keeps no records, cuts the file into 8 jobs per thread, of 512 KiB to 4 MiB; above
+2 GiB its jobs are as before. The records, their order and the errors are the same.
+
+`longread_bench` is new in two ways: it also runs on short reads (`short` in `bench_cycle.sh`), and it has
+a section with the start of a file of at least 5 GB, since no benchmark file was larger than 509 MB.
+Before is `1c24c7f4e` with the changed benchmark program (build `1c24c7f4e39e-d96762c7d`), after is this
+change (build `1c24c7f4e39e-da3623c12`), both built by `benchmarks/bench_cycle.sh build` with 12 layouts
+and rustc 1.100.1. After the build only Markdown files and `history.csv` changed. Full run:
+`tmp/bench/runs/r35` (every program, 12 threads, 2 rounds in ABBA order, halted once and resumed;
+`history.csv` round `r35-2026-12-31`). Rerun of the flagged rows and of every row of `longread_bench`:
+`tmp/bench/runs/r35-rerun` (4 rounds, halted twice). Outcomes in `tmp/r6/r35/compare2.txt`. Median ms, the
+2 rounds of the full run, then the 4 of the rerun. These rows moved:
+
+| Row | before | after | change | instructions |
+|---|---:|---:|---:|---:|
+| short reads, 5 GB: `raw_records().next_into` | 1647.3 / 1625.6 / 2054.3 / 1985.0 / 2023.0 / 1957.5 | 639.0 / 637.4 / 874.6 / 838.2 / 831.6 / 872.8 | -58.6% | -3.6% |
+| short reads, 5 GB: `raw_records()` to the first record | 84.2 / 83.4 / 97.4 / 94.2 / 94.7 / 96.6 | 3.2 / 2.7 / 3.9 / 3.7 / 3.6 / 3.7 | -96.2% | -94.1% |
+| short reads: `raw_records()` to the first record | 4.2 / 4.3 / 5.0 / 4.5 / 5.0 / 5.2 | 3.3 / 3.5 / 4.3 / 4.2 / 4.5 / 4.0 | -16.1% | -15.1% |
+| 10-30 kb, 5 GB: `raw_records()` to the first record | 29.9 / 29.5 / 32.1 / 33.7 / 32.7 / 33.0 | 2.1 / 2.2 / 2.2 / 2.3 / 2.3 / 2.2 | -93.1% | -94.1% |
+| 10-30 kb: `raw_records()` to the first record | 2.6 / 2.6 / 2.7 / 2.7 / 2.9 / 2.8 | 2.4 / 2.2 / 2.4 / 2.4 / 2.3 / 2.3 | -13.9% | -17.2% |
+| 280-300 kb: `raw_records().next_into` | 151.8 / 152.3 / 180.4 / 182.0 / 183.2 / 169.7 | 123.1 / 121.1 / 131.9 / 134.0 / 134.4 / 130.3 | -23.8% | -17.7% |
+| 280-300 kb: `par_records()` | 131.7 / 132.4 / 161.3 / 165.2 / 153.4 / 154.4 | 97.8 / 99.1 / 116.4 / 112.3 / 110.4 / 112.7 | -27.7% | -18.3% |
+| 280-300 kb, 5 GB: `raw_records()` to the first record | 28.1 / 28.3 / 30.2 / 32.3 / 30.6 / 30.2 | 2.8 / 2.7 / 2.7 / 2.9 / 3.4 / 2.9 | -90.3% | -91.6% |
+| 280-300 kb: `raw_records()` to the first record | 4.4 / 4.5 / 4.3 / 4.3 / 4.4 / 4.5 | 2.6 / 2.7 / 3.2 / 3.0 / 3.3 / 2.7 | -34.5% | -7.2% |
+
+Reading a whole file did not move with reads of 10-30 kb (small file: `raw_records()` -3.3%,
+`par_records()` -3.0%; 5 GB: `raw_records()` +1.5%) and with the small file of short reads (-2.5% and
++1.6%). `raw_records()` on the 5 GB file of 280-300 kb reads is unresolved, +2.7%: 393.7 / 391.6 / 437.0 /
+452.8 / 428.5 / 431.3 against 404.5 / 400.8 / 448.5 / 443.6 / 461.9 / 444.1 ms. Its jobs were 8 MiB and are
+4 MiB now, so it may be a small real loss.
+
+Peak memory (12 threads, 2 runs per build, `ru_maxrss` of a process that runs only this row,
+`tmp/r6/r35/memory.txt`; 1 MB is 1,000 KB):
+
+| `raw_records()`, MB | before | after |
+|---|---:|---:|
+| short reads, 0.3 GB | 97.5 / 94.5 | 66.3 / 66.7 |
+| short reads, 5 GB | 677.1 / 700.8 | 70.4 / 71.4 |
+| 10-30 kb, 0.3 GB | 35.1 / 33.6 | 60.9 / 64.3 |
+| 10-30 kb, 5 GB | 225.3 / 230.1 | 58.8 / 57.7 |
+| 280-300 kb, 0.3 GB | 71.0 / 70.8 | 166.1 / 183.2 |
+| 280-300 kb, 5 GB | 267.6 / 260.9 | 167.3 / 166.2 |
+
+**With 280-300 kb reads in a small file it needs more than twice the memory**, about 14 MB per thread instead
+of 6. `par_records()` stays at 18-21 MB, and at 63-65 MB with these reads.
+
+Two limits were tried in short runs before the full one (12 threads, 3-4 runs per setting,
+`tmp/r6/r35/sweep.txt`). With jobs of 16 records instead of 64, files of 10-30 kb reads took 3%
+(small file) and 8% (large file) longer than before. With jobs of 2 MiB at most, the reads of 280-300 kb
+need 104 instead of 166 MB in the small file, for the same time, but take 8-10% longer than before in the
+large file. 3 MiB is in between (143 MB, +3%).
+
+With 4 threads (2 runs per build, not compared by the tool, `tmp/r6/r35/threads4.txt`) `raw_records()` on the
+large file of short reads takes 1125.1-1228.6 instead of 2611.0-2640.1 ms. On the small file of 280-300 kb
+reads it takes 286.1-304.8 instead of 322.2-343.8 ms, and `par_records()` 255.6-285.9 instead of
+315.4-335.3 ms. `par_records()` on the small file of short reads reads 5.4% slower (349.6 and 377.2 against
+355.3 and 334.5 ms), with runs that overlap.
+
+Also unresolved, none of which runs the changed code: `fast_api_bench` 10 x 5 Mbp, heavy,
+`query().records()` +3.2%; `batched_pileup_bench` WORKLOAD B, `par_fetch_regions` at 1 bp +2.3% and at 2,000
+bp +4.4%; `chunk_sweep` 30 x 1 Mbp, 256 KiB, `par_query_fold` +2.7%; `depth_cap_bench` WORKLOAD C,
+`par-windows-500` -2.9%; `multi_mid_bench` 2 BAMs, 50 kbp regions -6.3%; `pull_bench` (with an index)
+`raw_records().next_into` -2.4%; `trait_route` stock `Reader` on our BGZF layer, `read_record()`, 100 x 100
+kbp -2.9% and 1 x 64 Mbp -4.5%; and the controls `fast_api_bench` whole file, heavy, stock `records()`
++4.4%, `ergo_bench` 1 x 64 Mbp, rust-htslib -3.5% and `depth_cap_bench` TILED-hts -2.4%. The other
+benchmarks were run and did not move.

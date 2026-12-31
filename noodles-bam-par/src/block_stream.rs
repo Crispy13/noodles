@@ -870,6 +870,8 @@ pub struct BlockStream {
     pending_cache_hits: u64,
     pending_passed: u64,
     pending_filtered: u64,
+    /// Records read since the stream was created, also those that the filter dropped.
+    records_read: u64,
     comp_buf: Vec<u8>,
     comp_file_pos: u64,
     comp_valid: usize,
@@ -1094,6 +1096,7 @@ impl BlockStream {
             pending_cache_hits: 0,
             pending_passed: 0,
             pending_filtered: 0,
+            records_read: 0,
             comp_buf,
             comp_file_pos: 0,
             comp_valid: 0,
@@ -1181,6 +1184,7 @@ impl BlockStream {
             pending_cache_hits: 0,
             pending_passed: 0,
             pending_filtered: 0,
+            records_read: 0,
             comp_buf: bufs.comp_buf,
             comp_file_pos: bufs.comp_file_pos,
             comp_valid: bufs.comp_valid,
@@ -1856,6 +1860,12 @@ impl BlockStream {
         }
     }
 
+    /// The records read since the stream was created, up to the last [`Self::flush_progress`]
+    /// (every scan ends with one), also those that the filter dropped.
+    pub(crate) fn records_read(&self) -> u64 {
+        self.records_read
+    }
+
     #[inline]
     pub(crate) fn flush_progress(&mut self) {
         if (self.pending_comp_bytes
@@ -1876,6 +1886,7 @@ impl BlockStream {
                     self.pending_filtered,
                 );
             }
+            self.records_read += self.pending_passed + self.pending_filtered;
             self.pending_comp_bytes = 0;
             self.pending_uncomp_bytes = 0;
             self.pending_blocks = 0;

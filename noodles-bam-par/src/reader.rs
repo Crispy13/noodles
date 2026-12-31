@@ -48,7 +48,7 @@ use crate::{
     raw_record::BamRecordDecoder,
     stream_reader::{JobResult, spawn_catching, wait_pool_job},
     sync::{PieceSplitter, plan_unindexed_range},
-    unindexed_jobs::{UnindexedJob, UnindexedJobs},
+    unindexed_jobs::{JobSizer, UnindexedJob, UnindexedJobs, range_bytes},
     writer::{ParallelWriter, parse_compression_level},
 };
 
@@ -3147,7 +3147,7 @@ impl ParallelReader {
             let start = index
                 .last_first_record_start_position()
                 .map_or(self.header_end, |p| p.max(self.header_end));
-            plan_pull_tail(self, start, PULL_TARGET_BYTES)?
+            plan_pull_tail(self, start)?
         };
         Ok(ParallelBamRecords::new(ParallelRawRecords::for_file(
             self, jobs, filter,
@@ -4958,6 +4958,9 @@ type RangeVec = Vec<(usize, usize)>;
 struct ChunkBatch {
     slab: Vec<u8>,
     ranges: Vec<(usize, usize)>,
+    /// At the end of a job of a file without an index: the ranges that it covered, and the records
+    /// that it read, also those that the filter dropped.
+    size: Option<(usize, u64)>,
     /// Whether the job goes on (a part) or how it ended (the last message of the job).
     end: ChunkEnd,
 }
@@ -4979,14 +4982,23 @@ const PULL_JOBS_PER_THREAD: usize = 1;
 
 /// Largest compressed span a pull-iterator job reads, unless no record boundary can be proven
 /// inside it. Planned chunks and region tasks beyond it (oversized index chunks are planned in at
-/// most 512 pieces, so they grow with the file) are split lazily when dispatched. The ranges of a
-/// file without an index are never larger.
+/// most 512 pieces, so they grow with the file) are split lazily when dispatched.
 const PULL_PIECE_BYTES: u64 = 8 * 1024 * 1024;
 
-/// Target compressed size of the jobs of a pull iterator (whole file or region).
-pub(crate) const PULL_TARGET_BYTES: u64 = 512 * 1024;
+/// Target compressed size of the jobs of a pull iterator (whole file or region). Without an index
+/// it is the size of a range, and a job is one or more of them.
+const PULL_TARGET_BYTES: u64 = 512 * 1024;
 
-/// Smallest compressed size [`ParallelReader::query`] cuts a mid-size region into.
+/// Largest compressed size of a job of several ranges ([`JobSizer`]), and of the jobs that
+/// `par_records()` reads a file without an index in, up to 2 GiB.
+const MAX_GROWN_JOB_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Jobs per thread of `par_records()` on a file without an index, if they get neither smaller than
+/// [`PULL_TARGET_BYTES`] nor larger than [`MAX_GROWN_JOB_BYTES`] that way.
+const PAR_FILE_JOBS_PER_THREAD: u64 = 8;
+
+/// Smallest compressed size [`ParallelReader::query`] cuts a mid-size region into, and up to which
+/// a long file raises a smaller [`PlanConfig::target_chunk_bytes`] of a pull iterator.
 const MIN_QUERY_TASK_BYTES: u64 = 64 * 1024;
 
 /// Record bytes after which a region job hands over its first part (see [`ParallelRawRecords`]).
@@ -5002,7 +5014,8 @@ const RECHECK_PART_BYTES: usize = 32 * 1024;
 pub(crate) const MAX_PART_BYTES: usize = 1024 * 1024;
 
 /// Most capacity of one recycled buffer that is kept (a buffer that grew beyond it, for a job
-/// with huge records, is freed). A job of the default size grows its buffer to a few MiB.
+/// with huge records, is freed). The jobs grow their buffers to a few MiB, unless they are pieces
+/// of [`PULL_PIECE_BYTES`].
 const FREE_BUF_BYTES: usize = 32 * 1024 * 1024;
 
 /// One job of the pull pipeline: the records of a file chunk, or the hits of a region task.
@@ -5225,6 +5238,7 @@ impl PullFactory {
                 .saturating_mul(2)
                 .min(4 * 1024 * 1024),
         });
+        let read_before = stream.records_read();
         let res = match parts {
             // A job that sends one message: nothing but the copy per record.
             None => scan_job(&mut stream, &job, self.unplaced, |raw| {
@@ -5257,6 +5271,7 @@ impl PullFactory {
                     let part = ChunkBatch {
                         slab: std::mem::replace(&mut out.slab, slab),
                         ranges: std::mem::replace(&mut out.ranges, ranges),
+                        size: None,
                         end: ChunkEnd::More,
                     };
                     #[cfg(test)]
@@ -5266,6 +5281,9 @@ impl PullFactory {
                 })
             }
         };
+        if let PullJob::Unindexed(job) = &job {
+            out.size = Some((job.ranges(), stream.records_read() - read_before));
+        }
         out.end = match res {
             Ok(ScanEnd::Done | ScanEnd::Stopped) => ChunkEnd::Complete,
             Ok(ScanEnd::Cancelled) => ChunkEnd::Cancelled,
@@ -5292,39 +5310,68 @@ pub(crate) enum FileJobs {
     Unindexed(Arc<UnindexedJobs>),
 }
 
+/// Who runs the jobs of a file read. It decides how a file without an index is cut.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FileJobsFor {
+    /// A pull iterator: it keeps the records of a job per thread in memory, and returns the first
+    /// record when the first job is done. The jobs start small and grow with the records.
+    Iterator,
+    /// `par_records()`: it hands every record on at once, so larger jobs only leave the threads
+    /// less even work at the end.
+    ParRecords,
+}
+
 impl FileJobs {
     /// The jobs from `start` on, found without an index.
     fn unindexed(
         reader: &ParallelReader,
         start: VirtualPosition,
         end: VirtualPosition,
-        target: u64,
+        jobs_for: FileJobsFor,
     ) -> Self {
+        let span = end
+            .compressed()
+            .min(reader.file_len)
+            .saturating_sub(start.compressed());
+        let target = reader.plan_config.target_chunk_bytes;
+        let size = match jobs_for {
+            FileJobsFor::Iterator => {
+                range_bytes(span, target.min(PULL_TARGET_BYTES), MIN_QUERY_TASK_BYTES)
+            }
+            FileJobsFor::ParRecords => {
+                let jobs = PAR_FILE_JOBS_PER_THREAD * reader.pool_num_threads() as u64;
+                let even = span
+                    .div_ceil(jobs)
+                    .clamp(PULL_TARGET_BYTES, MAX_GROWN_JOB_BYTES);
+                range_bytes(span, target.min(even), PULL_PIECE_BYTES)
+            }
+        };
         Self::Unindexed(Arc::new(UnindexedJobs::new(
             &reader.header,
             start,
             end,
             reader.file_len,
-            reader.plan_config.target_chunk_bytes.min(target),
-            PULL_PIECE_BYTES,
+            size,
+            target.min(MAX_GROWN_JOB_BYTES),
         )))
     }
 
+    /// The jobs for `par_records()`: every range is a job.
     pub(crate) fn into_pull_jobs(self) -> Vec<PullJob> {
         match self {
             Self::Chunks(chunks) => chunks.into_iter().map(PullJob::Chunk).collect(),
             Self::Unindexed(jobs) => (0..jobs.len())
-                .map(|k| PullJob::Unindexed(UnindexedJob::new(&jobs, k)))
+                .map(|k| PullJob::Unindexed(UnindexedJob::new(&jobs, k, 1)))
                 .collect(),
         }
     }
 }
 
-/// The jobs of the whole file, of about `target` compressed bytes (more for a large file without
-/// an index). Without an index this reads nothing.
+/// The jobs of the whole file: with an index chunks of about [`PULL_TARGET_BYTES`] compressed, without
+/// one as `jobs_for` says. Without an index this reads nothing.
 pub(crate) fn plan_pull_file(
     reader: &ParallelReader,
-    target: u64,
+    jobs_for: FileJobsFor,
     call_cancel: &CancelToken,
 ) -> io::Result<FileJobs> {
     let Some(index) = &reader.index else {
@@ -5334,11 +5381,11 @@ pub(crate) fn plan_pull_file(
             reader,
             reader.header_end,
             eof_vpos,
-            target,
+            jobs_for,
         ));
     };
     let cfg = PlanConfig {
-        target_chunk_bytes: reader.plan_config.target_chunk_bytes.min(target),
+        target_chunk_bytes: reader.plan_config.target_chunk_bytes.min(PULL_TARGET_BYTES),
         ..reader.plan_config
     };
     let mut chunks = reader.install(|| {
@@ -5377,15 +5424,16 @@ fn tail_end(file_len: u64, start: VirtualPosition) -> io::Result<VirtualPosition
     Ok(end)
 }
 
-/// The jobs of the end of the file, from `start` on, of about `target` compressed bytes. Fails if
-/// `start` lies past the end ([`tail_end`]).
-fn plan_pull_tail(
-    reader: &ParallelReader,
-    start: VirtualPosition,
-    target: u64,
-) -> io::Result<FileJobs> {
+/// The jobs of a pull iterator over the end of the file, from `start` on. Fails if `start` lies past
+/// the end ([`tail_end`]).
+fn plan_pull_tail(reader: &ParallelReader, start: VirtualPosition) -> io::Result<FileJobs> {
     let end = tail_end(reader.file_len, start)?;
-    Ok(FileJobs::unindexed(reader, start, end, target))
+    Ok(FileJobs::unindexed(
+        reader,
+        start,
+        end,
+        FileJobsFor::Iterator,
+    ))
 }
 
 /// Pull-based bounded-memory iterator yielding owned [`RawRecord`]s in strict file order,
@@ -5404,16 +5452,23 @@ fn plan_pull_tail(
 /// through a free list shared by the jobs and the consumer (at most `2 * (read_ahead + 1)` pairs
 /// are kept, none whose buffer grew beyond 32 MiB). Resident memory is therefore bounded by about
 /// `read_ahead` buffers (in-flight plus the one being consumed), i.e. roughly `read_ahead` times
-/// the uncompressed size of one job (a few MiB for the default 512 KiB compressed jobs),
-/// independent of the file size: planned chunks and tasks larger than about 8 MiB compressed
-/// (oversized index chunks) are cut into pieces of that size as they are dispatched, each piece
-/// boundary synchronized to a record start. A region that is one small task (up to 128 KiB
-/// compressed) is read on the calling thread, without the pool.
+/// the uncompressed size of one job (a few MiB for jobs of 512 KiB compressed), independent of the
+/// file size: planned chunks and tasks larger than about 8 MiB compressed (oversized index chunks)
+/// are cut into pieces of that size as they are dispatched, each piece boundary synchronized to a
+/// record start. A region that is one small task (up to 128 KiB compressed) is read on the calling
+/// thread, without the pool.
 ///
-/// Without an index the file is cut at fixed offsets, 512 KiB to 8 MiB compressed apart, and each
-/// job first searches for the record start after its offset. It keeps the blocks that it inflated
-/// for that (up to about 5 MiB) and reads its records from them. Records that no job can claim
-/// this way, because the search found no start or a later one, are read by the job before or after.
+/// Without an index the file is cut at fixed offsets, 512 KiB compressed apart, and each job first
+/// searches for the record start after its offset. It keeps the blocks that it inflated for that
+/// (up to about 5 MiB) and reads its records from them. Records that no job can claim this way,
+/// because the search found no start or a later one, are read by the job before or after.
+///
+/// The first jobs of a file without an index read 512 KiB each. The later ones read as much as 64
+/// records take, going by the records returned so far, and 4 MiB at most (or
+/// [`PlanConfig::target_chunk_bytes`], if that is less): long reads need larger jobs, because the
+/// blocks around a job's first record are inflated twice. With 12 threads, reading a file took about
+/// 65 MB of memory with short reads, 60 MB with reads of 10-30 kb and 170 MB with reads of
+/// 280-300 kb, whatever the size of the file. Only files of more than 128 GiB get larger ranges.
 ///
 /// A file chunk sends its records in one message when it is done. A region job whose turn has
 /// come (it is the one being consumed, or an earlier job is) hands its records over in parts, so
@@ -5465,6 +5520,8 @@ pub struct ParallelRawRecords<'a> {
     file: FileJobs,
     /// Index of the next planned chunk or range of `file` to dispatch.
     next_chunk_idx: usize,
+    /// Chooses how many ranges of `file` the next job covers.
+    sizer: JobSizer,
     /// Unsplit remainder of the planned chunk being dispatched piece by piece.
     rest: Option<(VirtualPosition, VirtualPosition)>,
     /// The region tasks still to dispatch (a source has chunks or tasks, never both).
@@ -5519,7 +5576,7 @@ impl<'a> ParallelRawRecords<'a> {
     fn new(reader: &'a ParallelReader) -> io::Result<Self> {
         reader.source.advise_sequential();
         let call_cancel = CancelToken::new();
-        let file = plan_pull_file(reader, PULL_TARGET_BYTES, &call_cancel)?;
+        let file = plan_pull_file(reader, FileJobsFor::Iterator, &call_cancel)?;
         Ok(Self::with_jobs(
             reader,
             reader.filter,
@@ -5606,6 +5663,7 @@ impl<'a> ParallelRawRecords<'a> {
             )),
             file,
             next_chunk_idx: 0,
+            sizer: JobSizer::default(),
             rest: None,
             tasks,
             rest_task: None,
@@ -5657,6 +5715,12 @@ impl<'a> ParallelRawRecords<'a> {
     #[cfg(test)]
     pub(crate) fn max_slab_len(&self) -> usize {
         self.max_slab_len
+    }
+
+    /// Number of jobs dispatched so far.
+    #[cfg(test)]
+    pub(crate) fn jobs_dispatched(&self) -> usize {
+        self.dispatched
     }
 
     /// Number of non-final parts the jobs have sent so far.
@@ -5720,8 +5784,12 @@ impl<'a> ParallelRawRecords<'a> {
         }
         if let FileJobs::Unindexed(jobs) = &self.file {
             let k = self.next_chunk_idx;
-            self.next_chunk_idx += 1;
-            return (k < jobs.len()).then(|| PullJob::Unindexed(UnindexedJob::new(jobs, k)));
+            if k >= jobs.len() {
+                return None;
+            }
+            let job = UnindexedJob::new(jobs, k, self.sizer.next(jobs.max_ranges()));
+            self.next_chunk_idx += job.ranges();
+            return Some(PullJob::Unindexed(job));
         }
         self.next_piece().map(PullJob::Chunk)
     }
@@ -5863,6 +5931,7 @@ impl<'a> ParallelRawRecords<'a> {
                 let mut out = ChunkBatch {
                     slab,
                     ranges,
+                    size: None,
                     end: ChunkEnd::Complete,
                 };
                 let parts = part_tx.as_ref().map(|(tx, first, seq)| (tx, *first, *seq));
@@ -5929,6 +5998,9 @@ impl<'a> ParallelRawRecords<'a> {
                 self.pending_err = Some(interrupted_err());
                 return Ok(());
             }
+        }
+        if let Some((ranges, records)) = batch.size {
+            self.sizer.add(ranges, records);
         }
         #[cfg(test)]
         {
