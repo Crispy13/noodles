@@ -16,6 +16,7 @@ use crate::{
     },
     planner::{ByteChunk, PlanConfig},
     progress::CancelToken,
+    unindexed_jobs::range_bytes,
 };
 
 /// Initial capacity of the per-thread lookahead buffer, in BGZF blocks.
@@ -44,6 +45,38 @@ pub(crate) const MAX_UNINDEXED_CHUNKS: usize = 512;
 pub(crate) fn effective_unindexed_target(span: u64, target: u64) -> u64 {
     let target = target.max(1);
     target.max(span.div_ceil(MAX_UNINDEXED_CHUNKS as u64))
+}
+
+/// Largest compressed size of an ordered chunk that is due to the length of the file, up to
+/// [`MAX_ORDERED_CHUNKS`] of them. With 4 MiB, a 5 GB file of 280-300 kb reads took 8-16% longer:
+/// the search for a start inflates about 700 KB (compressed) there, and the chunk again.
+const MAX_ORDERED_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Most chunks of an ordered read (512 GiB in chunks of 8 MiB); beyond it the chunks get larger.
+const MAX_ORDERED_CHUNKS: u64 = 1 << 16;
+
+/// What a call does with the results of its chunks. It decides how large the chunks of a long
+/// range are that is cut without the help of an index.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ChunkResults {
+    /// All of them are kept until the end, so there are at most [`MAX_UNINDEXED_CHUNKS`], and
+    /// the chunks grow with the range. The pull iterators use it too: they split large chunks
+    /// themselves.
+    Kept,
+    /// They are consumed in order, and only a few are in memory at a time. A result can be as large
+    /// as its chunk, so the chunks stay small.
+    Ordered,
+}
+
+impl ChunkResults {
+    /// The compressed size of the chunks of a range of `span` bytes, for a configured `target`.
+    pub(crate) fn chunk_bytes(self, span: u64, target: u64) -> u64 {
+        match self {
+            Self::Kept => effective_unindexed_target(span, target),
+            Self::Ordered => range_bytes(span, target.max(1), MAX_ORDERED_CHUNK_BYTES)
+                .max(span.div_ceil(MAX_ORDERED_CHUNKS)),
+        }
+    }
 }
 
 /// Splits an unindexed or unsorted BAM file over `[header_end, eof)` into compressed-byte-balanced chunks.
@@ -82,10 +115,20 @@ pub fn plan_unindexed_file(
     let source = BlockSource::open(file, file_len, io_mode)?;
     let eof_c = file_len.min((1u64 << 48) - 1);
     let eof_vpos = VirtualPosition::new(eof_c, 0).unwrap_or(VirtualPosition::MAX);
-    plan_unindexed_range(header, header_end, eof_vpos, &source, verify_crc, cfg, None)
+    plan_unindexed_range(
+        header,
+        header_end,
+        eof_vpos,
+        &source,
+        verify_crc,
+        cfg,
+        ChunkResults::Kept,
+        None,
+    )
 }
 
 /// Splits `[start_vpos, end_vpos)` into compressed-byte-balanced BAM chunks without a `.bai`/`.csi` index.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_unindexed_range(
     header: &sam::Header,
     start_vpos: VirtualPosition,
@@ -93,9 +136,11 @@ pub(crate) fn plan_unindexed_range(
     source: &BlockSource,
     _verify_crc: bool,
     cfg: PlanConfig,
+    results: ChunkResults,
     cancel: Option<&CancelToken>,
 ) -> io::Result<Vec<ByteChunk>> {
-    let range = match range_plan(start_vpos, end_vpos, source.file_len(), cfg, cancel) {
+    let file_len = source.file_len();
+    let range = match range_plan(start_vpos, end_vpos, file_len, cfg, results, cancel) {
         RangePlan::Done(chunks) => return Ok(chunks),
         RangePlan::Guesses(range) => range,
     };
@@ -136,6 +181,7 @@ pub(crate) fn range_plan(
     end_vpos: VirtualPosition,
     file_len: u64,
     cfg: PlanConfig,
+    results: ChunkResults,
     cancel: Option<&CancelToken>,
 ) -> RangePlan {
     if start_vpos >= end_vpos {
@@ -148,7 +194,7 @@ pub(crate) fn range_plan(
     let span = end_vpos
         .compressed()
         .saturating_sub(start_vpos.compressed());
-    let target = effective_unindexed_target(span, cfg.target_chunk_bytes);
+    let target = results.chunk_bytes(span, cfg.target_chunk_bytes);
     if span <= target {
         return RangePlan::Done(vec![ByteChunk {
             chunk_index: 0,

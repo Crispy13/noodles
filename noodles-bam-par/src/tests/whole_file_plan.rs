@@ -19,7 +19,7 @@ use crate::{
     ParallelReaderBuilder,
     block_stream::BlockSource,
     planner::{ByteChunk, plan_whole_file, plan_whole_file_with_tail_sync},
-    sync::{SYNC_PASSES, plan_unindexed_range},
+    sync::{ChunkResults, SYNC_PASSES, plan_unindexed_range},
 };
 
 const TARGETS: [u64; 3] = [4 * 1024, 8 * 1024, 16 * 1024];
@@ -99,6 +99,7 @@ fn oracle(
                     source,
                     true,
                     cfg,
+                    ChunkResults::Kept,
                     cancel,
                 )
                 .unwrap(),
@@ -187,6 +188,7 @@ fn oversized_chunks_are_synced_in_one_parallel_pass() {
         &big.bai,
         true,
         config(target),
+        ChunkResults::Kept,
         None,
     )
     .unwrap();
@@ -215,6 +217,7 @@ fn an_index_plan_with_no_oversized_chunk_makes_no_sync_pass() {
         &big.bai,
         true,
         config(target),
+        ChunkResults::Kept,
         None,
     )
     .unwrap();
@@ -242,6 +245,7 @@ fn a_cancelled_whole_file_plan_equals_the_cancelled_plan_built_one_chunk_at_a_ti
                 index,
                 true,
                 config(target),
+                ChunkResults::Kept,
                 Some(&cancel),
             )
             .unwrap();

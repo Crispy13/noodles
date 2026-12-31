@@ -53,6 +53,7 @@ commit `5fe581b32` has them.
   - [A job of an unindexed read finds its own first record](#a-job-of-an-unindexed-read-finds-its-own-first-record)
   - [`StreamReader` reads its source in pieces of 64 KiB](#streamreader-reads-its-source-in-pieces-of-64-kib)
   - [The jobs of an unindexed read follow the size of the records](#the-jobs-of-an-unindexed-read-follow-the-size-of-the-records)
+  - [The chunks of the ordered calls don't grow with the file](#the-chunks-of-the-ordered-calls-dont-grow-with-the-file)
 
 ## How benchmarks are run and compared
 
@@ -602,8 +603,11 @@ The `pull_bench` table is from the code that syncs the whole-file planner's over
 pass: 2 rounds in `target/bench_runs/r13/`
 ([Whole-file planning syncs its oversized chunks in one pass](#whole-file-planning-syncs-its-oversized-chunks-in-one-pass)).
 The tables of files without an index are from the code whose unindexed jobs follow the size of the
-records: 4 rounds in `tmp/bench/runs/r35-rerun/`
-([The jobs of an unindexed read follow the size of the records](#the-jobs-of-an-unindexed-read-follow-the-size-of-the-records)).
+records, 4 rounds in `tmp/bench/runs/r35-rerun/`
+([The jobs of an unindexed read follow the size of the records](#the-jobs-of-an-unindexed-read-follow-the-size-of-the-records)),
+and for the files of 5 GB from the code whose ordered calls use chunks of at most 8 MiB, 4 rounds in
+`tmp/bench/runs/r36-rerun/`
+([The chunks of the ordered calls don't grow with the file](#the-chunks-of-the-ordered-calls-dont-grow-with-the-file)).
 The `write_bench` table and the writing rows of the `io` API table are from the code that
 compresses each `ParallelWriter` batch on one pool thread: 4 rounds in `target/bench_runs/r16-rerun/`
 ([`ParallelWriter` compresses each batch on one pool thread](#parallelwriter-compresses-each-batch-on-one-pool-thread)).
@@ -624,7 +628,7 @@ compresses each `ParallelWriter` batch on one pool thread: 4 rounds in `target/b
 - **`bam_records().par_bridge()`** takes 2563.79-2705.99 ms on the whole file: rayon's bridge pulls
   one record at a time through a lock. Use `par_records()` or a `par_fold_*` call.
 - **Files without an index**: `raw_records()` is 19% slower than stock with reads of 280-300 kb
-  (130.3-134.4 against 107.3-114.4 ms), and 2-7% slower with shorter reads and on files of 5 GB.
+  (130.3-134.4 against 107.3-114.4 ms), and up to 7% slower with shorter reads and on files of 5 GB.
   `par_fold_records` and `par_records()` are about equal to stock with these reads and faster with
   shorter ones ([Files without an index](#files-without-an-index), `TODO.md`).
 - **`io::IndexedReader` on large regions**: 1 x 64 Mbp with light work takes 475.9-506.0 ms
@@ -811,14 +815,17 @@ The short reads are `chr20_slice.bam` with its index ignored. The long reads are
 | `raw_records().next_into` | 208.5 / 235.1 / 209.5 / 213.1 | 117.1 / 133.7 / 117.3 / 121.7 | 131.9 / 134.0 / 134.4 / 130.3 |
 | `raw_records()` to the first record | 4.3 / 4.2 / 4.5 / 4.0 | 2.4 / 2.4 / 2.3 / 2.3 | 3.2 / 3.0 / 3.3 / 2.7 |
 
-The first 1.3 GB of a file of 5.0-5.3 GB, which repeats the records of the same input (the program makes
-it up while reading, so it needs no space):
+A file of 5.0-5.3 GB, which repeats the records of the same input (the program makes it up while reading,
+so it needs no space). The output of `par_filter_to_writer` is discarded.
+`tmp/bench/runs/r36-rerun/{short,long30,long}_new_{1..4}.tsv`:
 
 | Run | short reads | 10-30 kb | 280-300 kb |
 |---|---:|---:|---:|
-| stock `MultithreadedReader` + `read_record` | 804.4 / 815.9 / 807.0 / 790.7 | 452.1 / 443.2 / 443.0 / 441.2 | 425.1 / 416.6 / 428.1 / 413.1 |
-| `raw_records().next_into` | 874.6 / 838.2 / 831.6 / 872.8 | 470.0 / 458.0 / 463.9 / 433.4 | 448.5 / 443.6 / 461.9 / 444.1 |
-| `raw_records()` to the first record | 3.9 / 3.7 / 3.6 / 3.7 | 2.2 / 2.3 / 2.3 / 2.2 | 2.7 / 2.9 / 3.4 / 2.9 |
+| stock `MultithreadedReader` + `read_record`, first 1.3 GB | 693.7 / 657.0 / 638.2 / 699.1 | 402.6 / 399.6 / 389.2 / 388.7 | 388.4 / 385.5 / 387.7 / 394.5 |
+| `raw_records().next_into`, first 1.3 GB | 656.9 / 625.6 / 656.1 / 650.2 | 392.3 / 382.3 / 383.4 / 389.7 | 410.7 / 408.8 / 418.4 / 418.4 |
+| `raw_records()` to the first record | 3.0 / 2.7 / 2.9 / 3.0 | 2.2 / 2.2 / 2.2 / 2.1 | 3.2 / 2.9 / 3.1 / 2.9 |
+| `par_chunks_ordered`, the whole file, counting | 1678.1 / 1662.2 / 1664.0 / 1661.7 | 1377.0 / 1314.2 / 1277.7 / 1372.4 | 1397.3 / 1396.0 / 1390.8 / 1402.3 |
+| `par_filter_to_writer`, the whole file, keeping all records | 2049.6 / 2005.1 / 2011.5 / 1991.4 | 1522.7 / 1469.7 / 1426.5 / 1597.2 | 1559.0 / 1534.9 / 1545.7 / 1554.0 |
 
 ### Region queries
 
@@ -2457,3 +2464,88 @@ bp +4.4%; `chunk_sweep` 30 x 1 Mbp, 256 KiB, `par_query_fold` +2.7%; `depth_cap_
 kbp -2.9% and 1 x 64 Mbp -4.5%; and the controls `fast_api_bench` whole file, heavy, stock `records()`
 +4.4%, `ergo_bench` 1 x 64 Mbp, rust-htslib -3.5% and `depth_cap_bench` TILED-hts -2.4%. The other
 benchmarks were run and did not move.
+
+### The chunks of the ordered calls don't grow with the file
+
+`par_chunks_ordered` and `par_filter_to_writer` keep the results of up to `max_in_flight` chunks in memory
+(24 in `par_filter_to_writer` with 12 threads). Without an index a file was cut into at most 512 chunks,
+so above 2 GiB the chunks grew with the file, and the memory with them: a chunk of a 100 GB file has 195 MB.
+Now the length of the file makes a chunk 8 MiB at most; only above 512 GiB do the chunks grow again, so that
+there are never more than 65,536 (`ChunkResults` in `src/sync.rs`). The same holds for a large part of a file
+that its index does not cover, such as the unmapped reads at the end. The calls that return one result per
+chunk (`par_map_chunks`, `par_fold_records` and others) keep the limit of 512 chunks, because they keep all
+results until the end.
+
+`longread_bench` has two new rows, which read the whole virtual file of 5 GB. Before is `a174aefba` with the
+changed benchmark program (build `a174aefba04c-da404fddb`), after is this change (build
+`a174aefba04c-d5e44f70f`), both built by `benchmarks/bench_cycle.sh build` with 12 layouts and rustc 1.100.1.
+After the build only Markdown files and `history.csv` changed. Full run: `tmp/bench/runs/r36` (every program,
+12 threads, 2 rounds in ABBA order; `history.csv` round `r36-2026-12-31`). Rerun of the flagged rows and of
+every row on the 5 GB files: `tmp/bench/runs/r36-rerun` (4 rounds). Outcomes in `tmp/r6/r36/compare2.txt`.
+
+**A file of 100 GB** (12 threads, 2 runs per setting in the order before, after, after, before, one binary
+in which an environment variable sets the limit, `tmp/r6/r36/huge.txt`; not compared by the tool). The file
+is virtual, so no disk was read. Memory is `ru_maxrss`, 1 MB is 1,000 KB:
+
+| Call, reads | before | after | change |
+|---|---:|---:|---:|
+| `par_filter_to_writer`, short | 48.3 / 48.0 s, 2430 / 2361 MB | 38.1 / 37.7 s, 222 / 222 MB | -21.3% |
+| `par_filter_to_writer`, 10-30 kb | 41.6 / 42.8 s, 2290 / 2345 MB | 30.4 / 30.3 s, 221 / 221 MB | -28.0% |
+| `par_filter_to_writer`, 280-300 kb | 39.0 / 39.2 s, 2335 / 2419 MB | 30.9 / 30.8 s, 256 / 255 MB | -21.0% |
+| `par_chunks_ordered` (counting), short | 32.6 / 32.2 s | 32.1 / 32.0 s | -0.9% |
+| `par_chunks_ordered` (counting), 10-30 kb | 26.9 / 27.0 s | 27.2 / 27.3 s | +1.2% |
+| `par_chunks_ordered` (counting), 280-300 kb | 25.8 / 25.4 s | 27.4 / 27.4 s | **+7.2%** |
+
+Why the writer call is faster was not measured. Its output buffers above 16 MiB are not kept for the next
+chunk (`BufPool`), so before, every chunk allocated new memory.
+
+Peak memory of `par_filter_to_writer` on smaller files of short reads (`tmp/r6/r36/memory.txt`; one run per
+build with a filter, `bam_io_bench`, output to `/dev/null`):
+
+| File | before | after |
+|---|---:|---:|
+| 0.3 GB | 79 MB | 71 MB |
+| 5.0 GB | 145 MB | 134 MB |
+| 10.0 GB | 219 MB | 134 MB |
+
+With a predicate that keeps every record, the 5 GB file takes 179-193 instead of 264-265 MB.
+
+**These rows moved in the run and its rerun** (median ms, the 2 rounds of the full run, then the 4 of the
+rerun):
+
+| Row | before | after | change | instructions |
+|---|---:|---:|---:|---:|
+| 280-300 kb, 5 GB: `par_chunks_ordered`, the whole file | 1392.5 / 1379.1 / 1370.5 / 1356.9 / 1368.6 / 1373.0 | 1422.0 / 1419.4 / 1397.3 / 1396.0 / 1390.8 / 1402.3 | +2.3% | +1.2% |
+| `ergo_bench` whole file, heavy: `bam_records().par_bridge()` | 3092.6 / 2975.2 / 2874.0 / 2849.1 / 2824.6 / 2866.4 | 3071.3 / 3412.4 / 2916.1 / 2944.1 / 3008.4 / 2928.7 | +4.5% | -0.01% |
+| short reads: `raw_records()` to the first record | 4.0 / 4.1 / 3.4 / 3.4 / 3.5 / 3.5 | 3.6 / 3.5 / 3.2 / 3.3 / 3.4 / 3.1 | -6.6% | -0.4% |
+
+The first is the cost of the change: every chunk start is searched for before the first chunk is read, and
+with these reads a search inflates about 700 KB (compressed) that the chunk inflates again. A 5 GB file
+has 85 more chunks than before, a 100 GB file about 11,400 more. The other two rows don't use the new
+limit, and their instruction counts differ by less than 0.4%; the `par_bridge()` row is where it was in
+the table of the current state (2878.86-3021.43 ms).
+
+The other rows of the ordered calls on the 5 GB file did not move: `par_chunks_ordered` -0.3% (short) and
+-1.1% (10-30 kb), `par_filter_to_writer` +0.5% (10-30 kb) and +1.4% (280-300 kb). `par_filter_to_writer`
+on short reads is unresolved, +2.9%: 2006.9 / 2010.6 / 1908.7 / 1995.8 / 1999.6 / 1990.6 against 2134.6 /
+2067.7 / 2049.6 / 2005.1 / 2011.5 / 1991.4 ms.
+
+A limit of 4 MiB was tried in short runs before the full one (`tmp/r6/r36/sweep.txt`, 5 GB files, 4 runs per
+setting): it needs 123-161 MB instead of 214-260 when every record is kept, but with 280-300 kb reads
+`par_chunks_ordered` took 8% and `par_filter_to_writer` 16% longer than before the change.
+
+With 4 threads (2 runs per build, not compared by the tool, `tmp/r6/r36/threads4.txt`) the two calls take
+-1.6% to +1.2% on the three 5 GB files.
+
+Not measured: a spinning disk or a network drive. There the searches cost more, because they are small reads
+spread over the whole file, about 12,000 of 128 KB for 100 GB.
+
+Also unresolved, none of which uses the new limit: `batched_pileup_bench` WORKLOAD B, `par_pileup_windows`
++2.2%; `depth_cap_bench` WORKLOAD B, `par-windows-500` -4.1%; `io_api_bench` whole file, light,
+`io::Reader::read_record()` -3.5%; `one_mbp_bench` 30 x 1 Mbp with an explicit target of 4 MiB + 1,
+`par_depth` +2.3%, `pileup` +2.5% and `par_query_fold` +2.9%; `pull_bench` `raw_records()` iterator +2.0%;
+`write_bench` raw, level 6, `write_raw_record` +2.7%; and the controls `batched_pileup_bench` WORKLOAD A,
+rust-htslib 500 bp -2.2%, `depth_cap_bench` WORKLOAD B `hts-batch-2000` -3.6%, WORKLOAD C `hts-batch-500`
+-3.2% and TILED-hts -2.5%, `ergo_bench` 300 x 1 kb, stock `MultithreadedReader` -3.1%, and `write_bench`
+record, level 6, stock `write_record` -3.9% and `write_alignment_record` -2.6%. The other benchmarks were run
+and did not move.

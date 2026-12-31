@@ -23,7 +23,10 @@ use crate::{
     admission::Seg,
     block_stream::BlockSource,
     progress::CancelToken,
-    sync::{CutSyncer, RangePlan, SyncScratch, note_sync_pass, range_plan, sort_largest_first},
+    sync::{
+        ChunkResults, CutSyncer, RangePlan, SyncScratch, note_sync_pass, range_plan,
+        sort_largest_first,
+    },
 };
 
 const BAI_LINEAR_SHIFT: usize = 14; // 16,384 bp per BAI linear index bin
@@ -51,6 +54,17 @@ pub struct PlanConfig {
     /// Target compressed byte budget per Rayon task (default: 4 MiB). Region tasks also never
     /// take a region shorter than an index leaf (`2^min_shift` bp) that starts in a leaf the task
     /// does not reach, unless it touches the task's last region.
+    ///
+    /// Without an index, the calls that read a whole file in chunks raise a target below a 512th
+    /// of the file, because they search the file for the start of every chunk before they read
+    /// it. The calls that return one result per chunk
+    /// ([`ParallelReader::par_map_chunks`](crate::ParallelReader::par_map_chunks) and those like it)
+    /// raise it to that size, so a chunk of a 100 GB file has about 195 MB.
+    /// [`ParallelReader::par_chunks_ordered`](crate::ParallelReader::par_chunks_ordered) and
+    /// [`ParallelReader::par_filter_to_writer`](crate::ParallelReader::par_filter_to_writer), which
+    /// keep some results in memory, raise it to 8 MiB at most (more only in files over 512 GiB).
+    /// The same holds for a large part of a file that its index does not cover, such as the unmapped
+    /// reads at the end.
     pub target_chunk_bytes: u64,
     /// Maximum compressed byte gap across which adjacent BED targets are grouped
     /// into a single sequential sweep (default: 512 KiB). Site planning
@@ -658,6 +672,7 @@ pub(crate) fn find_unmapped_start_vpos(
 /// The cut guesses of all oversized chunks are synced in one parallel pass. The plan is the same
 /// as planning each oversized chunk on its own with `plan_unindexed_range`: chunks are numbered
 /// in file order and returned largest first (ties in file order).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_whole_file_with_tail_sync(
     header: &sam::Header,
     header_end: VirtualPosition,
@@ -665,9 +680,11 @@ pub(crate) fn plan_whole_file_with_tail_sync(
     index: &BamIndex,
     _verify_crc: bool,
     cfg: PlanConfig,
+    results: ChunkResults,
     cancel: Option<&CancelToken>,
 ) -> io::Result<Vec<ByteChunk>> {
-    let base = plan_whole_file(header_end, source.file_len(), index, cfg);
+    let file_len = source.file_len();
+    let base = plan_whole_file(header_end, file_len, index, cfg);
     let split_threshold = cfg.target_chunk_bytes.max(1).saturating_mul(2);
     if !base
         .iter()
@@ -680,7 +697,7 @@ pub(crate) fn plan_whole_file_with_tail_sync(
     let mut ranges = Vec::new();
     for chunk in base {
         if chunk.estimated_comp_bytes > split_threshold {
-            match range_plan(chunk.start, chunk.end, source.file_len(), cfg, cancel) {
+            match range_plan(chunk.start, chunk.end, file_len, cfg, results, cancel) {
                 RangePlan::Done(sub) => ordered.extend(sub),
                 RangePlan::Guesses(range) => ranges.push(range),
             }

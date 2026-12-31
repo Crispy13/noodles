@@ -354,6 +354,19 @@
     section reads the start of a file of at least 5 GB, which repeats the records of the input without
     needing space for them. No benchmark had read a file larger than 509 MB.
 
+  * bam-par/perf: without an index, the chunks of `par_chunks_ordered` and `par_filter_to_writer` no
+    longer grow with the file. They were a 512th of it above 2 GiB; now the length of the file makes
+    them 8 MiB at most (files over 512 GiB: a 65,536th). The memory of these calls grew with them: on
+    a file of 100 GB `par_filter_to_writer` needs 221-256 MB instead of 2.3-2.4 GB with 12 threads, and
+    takes 21-28% less time. `par_chunks_ordered` with 280-300 kb reads takes 2% longer on 5 GB and 7%
+    longer on 100 GB, because it searches for more chunk starts. On a large file the closures of
+    `par_chunks_ordered` are called more often, with smaller chunks. The calls that return one result
+    per chunk still use at most 512. `PlanConfig::target_chunk_bytes` documents both limits. Numbers in
+    `BENCHMARKS.md`.
+
+  * bam-par/bench: `longread_bench` reads the whole file of 5 GB with `par_chunks_ordered` and
+    `par_filter_to_writer`.
+
   * bam-par/perf: `ParallelWriter` keeps `max(8 x pool threads, 64)` blocks in flight as batches
     of 4 blocks by default (`batch_blocks`; before, 4 batches of `max(2 x threads, 16)` blocks,
     the same number of blocks) and compresses each batch on one pool thread when at least as many

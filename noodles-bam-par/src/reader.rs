@@ -47,7 +47,7 @@ use crate::{
     progress::{CancelToken, CancelWatch, Progress},
     raw_record::BamRecordDecoder,
     stream_reader::{JobResult, spawn_catching, wait_pool_job},
-    sync::{PieceSplitter, plan_unindexed_range},
+    sync::{ChunkResults, PieceSplitter, plan_unindexed_range},
     unindexed_jobs::{JobSizer, UnindexedJob, UnindexedJobs, range_bytes},
     writer::{ParallelWriter, parse_compression_level},
 };
@@ -1138,8 +1138,18 @@ impl ParallelReader {
         Ok(out)
     }
 
+    /// The chunks of the calls that keep one result per chunk until the end, largest first.
     pub(crate) fn plan_whole_file_chunks(
         &self,
+        cancel: &CancelToken,
+    ) -> io::Result<Vec<ByteChunk>> {
+        self.plan_file_chunks(ChunkResults::Kept, cancel)
+    }
+
+    /// The chunks of a read of the whole file for `results`, largest first.
+    fn plan_file_chunks(
+        &self,
+        results: ChunkResults,
         cancel: &CancelToken,
     ) -> io::Result<Vec<ByteChunk>> {
         let eof_c = self.file_len.min((1u64 << 48) - 1);
@@ -1153,6 +1163,7 @@ impl ParallelReader {
                 idx,
                 self.verify_crc,
                 self.plan_config,
+                results,
                 Some(cancel),
             ),
             None => plan_unindexed_range(
@@ -1162,6 +1173,7 @@ impl ParallelReader {
                 &self.source,
                 self.verify_crc,
                 self.plan_config,
+                results,
                 Some(cancel),
             ),
         })
@@ -1169,6 +1181,10 @@ impl ParallelReader {
 
     /// Processes all BAM records across balanced whole-file chunks in parallel, returning
     /// per-chunk results sorted in deterministic file order.
+    ///
+    /// All results are in memory at the end. A file without an index is cut into at most 512
+    /// chunks, so they are large in a large file (see [`PlanConfig::target_chunk_bytes`]). If `f`
+    /// collects much data per chunk, use [`Self::par_chunks_ordered`].
     ///
     /// # Examples
     ///
@@ -2409,6 +2425,14 @@ impl ParallelReader {
     /// `producer` runs on the Rayon pool; `consumer` runs on the calling thread (so it needs no
     /// `Send` bound and may itself use the reader's pool without risking a deadlock).
     ///
+    /// # Memory
+    ///
+    /// A result can be as large as the records of its chunk. A chunk has about
+    /// [`PlanConfig::target_chunk_bytes`] compressed (default 4 MiB), in a large file without an
+    /// index up to 8 MiB, but not more because of the length of the file (up to 512 GiB). A smaller
+    /// `max_in_flight` limits the memory further. Without an index the whole file is searched for
+    /// the starts of its chunks before the first of them is read.
+    ///
     /// # Cancellation
     ///
     /// When the reader's [`CancelToken`] is cancelled the call stops early and still returns
@@ -2479,7 +2503,7 @@ impl ParallelReader {
     {
         self.source.advise_sequential();
         let watch = CancelWatch::new([&self.cancel_token]);
-        let mut chunks = self.plan_whole_file_chunks(&self.cancel_token)?;
+        let mut chunks = self.plan_file_chunks(ChunkResults::Ordered, &self.cancel_token)?;
         if watch.tripped() {
             // Planning observed the cancellation and may have produced a truncated plan.
             return Ok(false);
@@ -2683,6 +2707,9 @@ impl ParallelReader {
     ///
     /// Call `writer.write_header(reader.header())` before invoking this method, and call
     /// `writer.finish()` or `writer.try_finish()` when finished writing to `writer`.
+    ///
+    /// The compressed output of up to two chunks per thread (at least 8) waits in memory for its
+    /// turn (see [`Self::par_chunks_ordered`] for the size of a chunk).
     ///
     /// # Block pass-through
     ///
@@ -3614,6 +3641,7 @@ impl ParallelReader {
                 &self.source,
                 self.verify_crc,
                 self.plan_config,
+                ChunkResults::Kept,
                 Some(&self.cancel_token),
             )
         })?;
@@ -5396,6 +5424,7 @@ pub(crate) fn plan_pull_file(
             index,
             reader.verify_crc,
             cfg,
+            ChunkResults::Kept,
             Some(call_cancel),
         )
     })?;

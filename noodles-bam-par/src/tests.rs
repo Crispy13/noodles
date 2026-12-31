@@ -21492,6 +21492,7 @@ mod cycle8_stream_cancel;
 mod depth_per_region;
 mod malformed_records;
 mod multi_sites_plan;
+mod ordered_chunk_size;
 mod reader_from_bgzf;
 mod record_decoder;
 mod record_sync;

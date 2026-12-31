@@ -6,12 +6,14 @@
 //!
 //! The second section reads the first part of a file of at least 5 GB: the records of the input,
 //! repeated ([`Repeated`]), so it takes no more disk space or memory than the input. Only the time
-//! to the last record of that part is measured, not the end of the jobs that read ahead.
+//! to the last record of that part is measured, not the end of the jobs that read ahead. The two
+//! ordered calls at the end of the section read the whole of that file: they search it for all their
+//! chunks first.
 //!
 //! Usage: longread_bench <input.bam> [threads=12] [iters=5]
 //!
-//! `iters` is the least number of samples per row, except the first-record row, which takes exactly
-//! `4 * iters` (its timed region ends before the iterator is dropped and its jobs have stopped,
+//! `iters` is the least number of samples per row (3 at most for the whole large file), except the
+//! first-record row, which takes exactly `4 * iters` (its timed region ends before the iterator is dropped and its jobs have stopped,
 //! which a closure-based sampler can't express). The time budget and the row output are described
 //! in the package's `src/lib.rs`.
 //! Rows are the printed labels.
@@ -30,7 +32,7 @@ use std::{
 };
 
 use noodles_bam::{self as bam, Record};
-use noodles_bam_par::{ParallelReader, ParallelReaderBuilder, RawRecord, ReadAt};
+use noodles_bam_par::{ParallelReader, ParallelReaderBuilder, ParallelWriter, RawRecord, ReadAt};
 use noodles_bam_par_benchmarks as bench;
 use noodles_bgzf::{self as bgzf, VirtualPosition};
 use rayon::prelude::*;
@@ -119,11 +121,15 @@ fn large_file(path: &str, small: &ParallelReader, pool: &Arc<rayon::ThreadPool>,
     let stock_label = "stock MultithreadedReader + read_record";
     let first_label = "raw_records() to the first record";
     let next_label = "bam-par raw_records().next_into";
-    if !bench::want_any([stock_label, first_label, next_label]) {
+    let ordered_label = "bam-par par_chunks_ordered, the whole file";
+    let filter_label = "bam-par par_filter_to_writer, the whole file";
+    if !bench::want_any([stock_label, first_label, next_label, ordered_label, filter_label]) {
         return Ok(());
     }
     let source = Arc::new(Repeated::new(path, small.header_end())?);
-    let n = small.par_fold_records(|| 0u64, |acc, _| { *acc += 1; Ok(()) })?.iter().sum::<u64>() * COPIES_READ;
+    let per_copy = small.par_fold_records(|| 0u64, |acc, _| { *acc += 1; Ok(()) })?.iter().sum::<u64>();
+    let n = per_copy * COPIES_READ;
+    let n_all = per_copy * source.copies;
     println!(
         "=== The first {COPIES_READ} of {} copies of these records in a file of {:.1} GB {threads}T ===",
         source.copies,
@@ -167,6 +173,38 @@ fn large_file(path: &str, small: &ParallelReader, pool: &Arc<rayon::ThreadPool>,
         })?;
         bench::record(label, &ts, n);
         println!("{label}: {:8.1} ms  ({n} records)", ts[ts.len() / 2]);
+    }
+
+    if bench::want(ordered_label) {
+        let (ts, count) = bench::try_sample(iters.min(3), || {
+            let mut total = 0u64;
+            reader.par_chunks_ordered(
+                2 * threads,
+                || (),
+                |_, stream| {
+                    let mut n = 0u64;
+                    stream.for_each_record(|_| { n += 1; Ok(()) })?;
+                    Ok(n)
+                },
+                |_, n| { total += n; Ok(()) },
+            )?;
+            Ok::<_, io::Error>(total)
+        })?;
+        assert_eq!(count, n_all);
+        bench::record(ordered_label, &ts, count);
+        println!("{ordered_label}: {:8.1} ms  ({count} records)", ts[ts.len() / 2]);
+    }
+    if bench::want(filter_label) {
+        let (ts, count) = bench::try_sample(iters.min(3), || {
+            let mut writer = ParallelWriter::builder().thread_pool(Arc::clone(pool)).build(io::sink())?;
+            writer.write_header(reader.header())?;
+            let kept = reader.par_filter_to_writer(&mut writer, |_| Ok(true))?;
+            writer.finish()?;
+            Ok::<_, io::Error>(kept)
+        })?;
+        assert_eq!(count, n_all);
+        bench::record(filter_label, &ts, count);
+        println!("{filter_label}: {:8.1} ms  ({count} records)", ts[ts.len() / 2]);
     }
     Ok(())
 }

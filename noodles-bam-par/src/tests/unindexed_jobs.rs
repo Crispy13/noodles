@@ -168,7 +168,7 @@ fn with_empty_blocks(bytes: &[u8]) -> Vec<u8> {
 }
 
 /// 20,000 mapped reads of 150 bases, about 2 MB as a BAM file.
-fn short_reads() -> &'static [u8] {
+pub(super) fn short_reads() -> &'static [u8] {
     static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
     BYTES.get_or_init(|| {
         let mut rng = TestRng::new(0x0035_0001);
@@ -198,18 +198,18 @@ fn short_reads() -> &'static [u8] {
 
 /// A file with the records of another one, repeated, that takes no memory for the copies. It
 /// counts the bytes read from it.
-struct Repeated {
+pub(super) struct Repeated {
     /// The header, in blocks of its own.
-    header: Vec<u8>,
+    pub(super) header: Vec<u8>,
     /// The records, in blocks of their own.
-    records: Vec<u8>,
+    pub(super) records: Vec<u8>,
     copies: u64,
     read: AtomicU64,
 }
 
 impl Repeated {
     /// The records of `bytes` as often as it takes for `len` bytes.
-    fn new(bytes: &[u8], len: u64) -> Arc<Self> {
+    pub(super) fn new(bytes: &[u8], len: u64) -> Arc<Self> {
         let inflate = |bytes: &[u8]| {
             let mut data = Vec::new();
             bgzf::io::Reader::new(bytes).read_to_end(&mut data).unwrap();
@@ -230,16 +230,16 @@ impl Repeated {
         })
     }
 
-    fn builder(self: &Arc<Self>, threads: usize) -> ParallelReaderBuilder {
+    pub(super) fn builder(self: &Arc<Self>, threads: usize) -> ParallelReaderBuilder {
         ParallelReaderBuilder::from_source(Arc::clone(self) as Arc<dyn ReadAt>).threads(threads)
     }
 
-    fn reader(self: &Arc<Self>, threads: usize) -> ParallelReader {
+    pub(super) fn reader(self: &Arc<Self>, threads: usize) -> ParallelReader {
         self.builder(threads).build().unwrap()
     }
 
     /// The compressed bytes from the first record to the end of the file.
-    fn span(&self) -> u64 {
+    pub(super) fn span(&self) -> u64 {
         self.len() - self.header.len() as u64
     }
 
@@ -290,9 +290,9 @@ impl ReadAt for Repeated {
     }
 }
 
-const LARGE: u64 = 5_000_000_000;
-const KIB: u64 = 1024;
-const MIB: u64 = 1024 * 1024;
+pub(super) const LARGE: u64 = 5_000_000_000;
+pub(super) const KIB: u64 = 1024;
+pub(super) const MIB: u64 = 1024 * 1024;
 
 // ---------------------------------------------------------------------------------------------
 // The size of the jobs
